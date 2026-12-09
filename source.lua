@@ -35,9 +35,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.4.1",
+	Name = "Balut Hub  |  v2.5",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.4.1 • Perfect Throw • One-time Vendor • Fuse→Sell • Full AFK",
+	LoadingSubtitle = "v2.5 • Perf • Safer hooks • Day ≤ rarity • $/s sell",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -94,7 +94,6 @@ local State = {
 	-- Full AFK, Events & Performance
 	fullAfkEnabled = false,
 	afkPhase = "Idle",
-	afkThrowWindDown = false,
 	afkBenchSeconds = 60,
 	afkRollSeconds = 20,
 	afkThrowSeconds = 30,
@@ -882,10 +881,6 @@ end
 
 function Fn.isThrowPhaseActive(): boolean
 	if Fn.isLiveEventOverrideActive() then
-		return false
-	end
-	-- During Full AFK throw wind-down, stop starting NEW throws (finish current only)
-	if State.fullAfkEnabled and State.afkThrowWindDown then
 		return false
 	end
 	if Fn.isNightActive() and State.autoThrowAtNightEnabled then
@@ -1950,7 +1945,13 @@ function Fn.isOnPad(pad: BasePart, pos: Vector3): boolean
 		and rel.Y <= pad.Size.Y / 2 + 10
 end
 
+local _vendorCache: { part: BasePart?, prompt: ProximityPrompt?, at: number } = { part = nil, prompt = nil, at = 0 }
 function Fn.findVendorRoot(): (BasePart?, ProximityPrompt?)
+	if _vendorCache.part and _vendorCache.prompt and (os.clock() - _vendorCache.at) < 8 then
+		if _vendorCache.part.Parent and _vendorCache.prompt.Parent then
+			return _vendorCache.part, _vendorCache.prompt
+		end
+	end
 	local promptName = Mod.NightMarketConfig.PROMPT_NAME or "VendorPrompt"
 	for _, obj in ipairs(Workspace:GetDescendants()) do
 		local ok, isPrompt = pcall(function()
@@ -1959,9 +1960,11 @@ function Fn.findVendorRoot(): (BasePart?, ProximityPrompt?)
 		if ok and isPrompt then
 			local parent = obj.Parent
 			if parent and parent:IsA("BasePart") then
+				_vendorCache = { part = parent, prompt = obj, at = os.clock() }
 				return parent, obj
 			elseif parent and parent:IsA("Model") then
 				local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+				_vendorCache = { part = root, prompt = obj, at = os.clock() }
 				return root, obj
 			end
 		end
@@ -2154,7 +2157,12 @@ function Fn.invokeRemoteByName(remoteName: string, ...): (boolean, any)
 	return false, nil
 end
 
+local _remoteCache: { [string]: { names: { string }, at: number } } = {}
 function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
+	local cached = _remoteCache[kind]
+	if cached and (os.clock() - cached.at) < 45 and #cached.names > 0 then
+		return cached.names
+	end
 	local candidates: { string } = {}
 	local seen: { [string]: boolean } = {}
 
@@ -2239,6 +2247,7 @@ function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
 		end
 	end
 
+	_remoteCache[kind] = { names = candidates, at = os.clock() }
 	return candidates
 end
 
@@ -2620,13 +2629,14 @@ do
 	Mod.ThrowInput.WaitForPress = function(...)
 		local skipNow = Fn.isSkipActive()
 		if isAlive() and Fn.isThrowPhaseActive() and Mod.ThrowState.Phase == "Aiming" then
-			task.wait(if skipNow then 0.02 else 0.12)
+			-- Small human-like jitter while still near-instant
+			task.wait(if skipNow then (0.03 + math.random() * 0.04) else 0.12)
 			Counts.throw += 1
 			State.pendingThrowLabel = "Perfect Throw!"
 			return true
 		end
 		if isAlive() and skipNow and (Mod.ThrowState.Phase == "Reveal" or Mod.ThrowState.Phase == "Landing") then
-			task.wait(0.015)
+			task.wait(0.03 + math.random() * 0.03)
 			State.pendingThrowLabel = "Skipped reveal / anim"
 			return true
 		end
@@ -2763,7 +2773,7 @@ do
 	Tabs.afk:CreateSection("Full AFK Cycle (Bench -> Roll -> Throw)")
 
 	UI.controls.fullAfkToggle = Tabs.afk:CreateToggle({
-		Name = "Full AFK Loop",
+		Name = "Full AFK Loop (Bench → Roll → Throw)",
 		CurrentValue = false,
 		Flag = "FullAfkLoop",
 		Callback = function(enabled: boolean)
@@ -2774,6 +2784,9 @@ do
 			Fn.updateBenchStatus()
 			Fn.updateRollStatus()
 			Fn.updateThrowStatus()
+			if enabled then
+				notify("Full AFK", "Bench → Roll → Throw cycle started", 2)
+			end
 		end,
 	})
 
@@ -3235,7 +3248,7 @@ do
 	})
 
 	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Sell Pets <= Max Value",
+		Name = "Auto Sell Pets ≤ Max $/s",
 		CurrentValue = false,
 		Flag = "AutoSellPets",
 		Callback = function(enabled: boolean)
@@ -3411,7 +3424,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "Loaded v2.4.1 — Day throw = rarity & below • AFK handoff • $/s sell", 2.5)
+		notify("Balut Hub Ready", "Loaded v2.5 — perf • safer hooks • day ≤ rarity • $/s sell", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -3426,32 +3439,30 @@ do
 	Fn.updatePetStatus()
 end
 
--- Live Overview & Bench Telemetry Updater
+-- Live Overview & Bench Telemetry Updater (adaptive rate)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		Fn.updateOverviewStatus()
 		if OnPullUpBar.Value or Fn.isBenchPhaseActive() or Fn.isBenchUpgradeActive() then
 			Fn.updateBenchStatus()
+			task.wait(0.6)
+		else
+			task.wait(1.25)
 		end
-		task.wait(0.5)
 	end
 end)
 
 -- Full AFK Timed Orchestrator: Bench -> Roll -> Throw
--- Phase timer only runs while that phase is active. Throw handoff waits for Idle
--- BEFORE the next phase starts, so Bench time is never eaten by a leftover throw anim.
 task.spawn(function()
 	restoreExecutorIdentity()
 	local sequence = { "Bench", "Roll", "Throw" }
 	local phaseIdx = 1
-	State.afkThrowWindDown = false
 
 	while isAlive() do
 		if State.fullAfkEnabled then
 			if Fn.isLiveEventOverrideActive() then
 				State.afkPhase = "Event"
-				State.afkThrowWindDown = false
 				Fn.updateAfkStatus()
 				task.wait(0.5)
 				continue
@@ -3459,7 +3470,6 @@ task.spawn(function()
 
 			if Fn.isNightOverrideActive() then
 				State.afkPhase = "Night"
-				State.afkThrowWindDown = false
 				Fn.updateAfkStatus(if Fn.isNightVendorActive() then "Night Vendor Active" else "Night Throw Active")
 				task.wait(0.5)
 				continue
@@ -3467,7 +3477,6 @@ task.spawn(function()
 
 			local currentPhase = sequence[phaseIdx]
 			State.afkPhase = currentPhase
-			State.afkThrowWindDown = false
 			local duration = if currentPhase == "Bench"
 				then State.afkBenchSeconds
 				elseif currentPhase == "Roll" then State.afkRollSeconds
@@ -3480,36 +3489,23 @@ task.spawn(function()
 
 			local phaseEnd = os.clock() + duration
 			while isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() and os.clock() < phaseEnd do
-				local remaining = math.max(0, phaseEnd - os.clock())
-				-- Stop starting new throws in the last ~7s so we can finish cleanly
-				if currentPhase == "Throw" and remaining <= 7 then
-					State.afkThrowWindDown = true
-					Fn.updateAfkStatus(string.format("Throw wind-down (%.0fs)", remaining))
-				else
-					State.afkThrowWindDown = false
-					Fn.updateAfkStatus(string.format("%s (%ds left)", currentPhase, math.ceil(remaining)))
-				end
-				task.wait(0.4)
+				local remaining = math.max(0, math.ceil(phaseEnd - os.clock()))
+				Fn.updateAfkStatus(string.format("%s (%ds left)", currentPhase, remaining))
+				task.wait(0.5)
 			end
 
-			-- After throw timer: wait for animation/Idle fully, WITHOUT starting Bench timer yet
 			if isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() then
-				if currentPhase == "Throw" then
-					State.afkThrowWindDown = true
-					Fn.updateAfkStatus("Finishing throw (not counting Bench time)...")
-					local waitUntil = os.clock() + 12
+				if currentPhase == "Throw" and Mod.ThrowState.Phase ~= "Idle" then
+					Fn.updateAfkStatus("Finishing throw...")
+					local waitUntil = os.clock() + 4
 					while isAlive() and State.fullAfkEnabled and Mod.ThrowState.Phase ~= "Idle" and os.clock() < waitUntil do
 						task.wait(0.2)
 					end
-					-- Extra settle so pad/character is free
-					task.wait(0.35)
-					State.afkThrowWindDown = false
 				end
 				phaseIdx = (phaseIdx % #sequence) + 1
 			end
 		else
 			State.afkPhase = "Idle"
-			State.afkThrowWindDown = false
 			task.wait(0.3)
 		end
 	end
@@ -3679,7 +3675,7 @@ task.spawn(function()
 		elseif State.pendingEventLabel then
 			State.pendingEventLabel = nil
 		end
-		task.wait(0.4)
+		task.wait(if State.autoLiveEventsEnabled and Fn.getActiveLiveEvent() then 0.5 else 1.2)
 	end
 end)
 
@@ -3742,8 +3738,10 @@ task.spawn(function()
 		if Fn.isAuto2xActive() then
 			Fn.ensureButtonHooked()
 			Fn.tryClickX2()
+			task.wait(0.25)
+		else
+			task.wait(0.7)
 		end
-		task.wait(0.2)
 	end
 end)
 
@@ -4155,8 +4153,10 @@ task.spawn(function()
 	while isAlive() do
 		if Fn.isSkipActive() then
 			pcall(Fn.pressEggHatchContinue)
+			task.wait(0.15)
+		else
+			task.wait(0.5)
 		end
-		task.wait(0.08)
 	end
 end)
 
@@ -4252,7 +4252,7 @@ task.spawn(function()
 			end
 		end
 
-		task.wait(0.2)
+		task.wait(if Fn.isThrowPhaseActive() then 0.25 else 0.45)
 	end
 end)
 
