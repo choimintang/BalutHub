@@ -35,9 +35,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.3",
+	Name = "Balut Hub  |  v2.4.1",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.3 • Perfect Throw • One-time Vendor • Fuse→Sell • Full AFK",
+	LoadingSubtitle = "v2.4.1 • Perfect Throw • One-time Vendor • Fuse→Sell • Full AFK",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -94,6 +94,7 @@ local State = {
 	-- Full AFK, Events & Performance
 	fullAfkEnabled = false,
 	afkPhase = "Idle",
+	afkThrowWindDown = false,
 	afkBenchSeconds = 60,
 	afkRollSeconds = 20,
 	afkThrowSeconds = 30,
@@ -883,6 +884,10 @@ function Fn.isThrowPhaseActive(): boolean
 	if Fn.isLiveEventOverrideActive() then
 		return false
 	end
+	-- During Full AFK throw wind-down, stop starting NEW throws (finish current only)
+	if State.fullAfkEnabled and State.afkThrowWindDown then
+		return false
+	end
 	if Fn.isNightActive() and State.autoThrowAtNightEnabled then
 		if Fn.isNightVendorActive() and State.vendorBusy then
 			return false
@@ -1158,7 +1163,7 @@ function Fn.updatePetStatus(detail: string?)
 		State.petActionLabel = detail
 	end
 	Status.pet:Set(string.format(
-		"%s | Equip: %s (%ds) | Sell <= $%s: %s | Sold: %d | Fused: %d",
+		"%s | Equip: %s (%ds) | Sell <= $%s/s: %s | Sold: %d | Fused: %d",
 		State.petActionLabel,
 		if State.autoEquipBestPetsEnabled then "ON" else "OFF",
 		State.autoEquipInterval,
@@ -1319,7 +1324,7 @@ function Fn.updateThrowStatus(stateLabel: string?)
 			local isNight = Fn.isNightActive()
 			local modePrefix = if isNight
 				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
-				else string.format("[DAY: %s+] ", State.minDayThrowRarity)
+				else string.format("[DAY: ≤%s] ", State.minDayThrowRarity)
 			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. " (Skip ON)"
 		end
 	end
@@ -1773,7 +1778,9 @@ function Fn.pickBestBalutTool(): Tool?
 	local bestRank = -1
 
 	local isNight = Fn.isNightActive()
-	local minDayRank = if not isNight
+	-- Day: throw selected rarity and BELOW (e.g. Legendary → Common..Legendary)
+	-- Night + best: ignore reserve and pick highest score
+	local maxDayRank = if not isNight
 		then Fn.getRarityRank(State.minDayThrowRarity)
 		else nil
 	local ignoreReserve = isNight and State.throwBestAtNightEnabled
@@ -1789,9 +1796,9 @@ function Fn.pickBestBalutTool(): Tool?
 					if typeof(foodName) == "string" then
 						local rarity = Data.foodRarityMap[foodName] or "Common"
 						local rank = Fn.getRarityRank(rarity)
-						local passesMinDay = (not minDayRank) or (rank >= minDayRank)
+						local passesDayCap = (not maxDayRank) or (rank <= maxDayRank)
 						local passesReserve = (not reserveRank) or (rank < reserveRank)
-						if passesMinDay and passesReserve then
+						if passesDayCap and passesReserve then
 							local score = Data.foodScoreMap[foodName] or (rank * 10000000)
 							if score > bestScore or (score == bestScore and rank > bestRank) then
 								bestScore = score
@@ -2541,14 +2548,16 @@ function Fn.sellLowValuePets()
 		if cheapestValue == nil or pet.sellValue < cheapestValue then
 			cheapestValue = pet.sellValue
 		end
-		if pet.sellValue <= State.maxPetSellValue then
+		-- maxPetSellValue is $/s; game SellValue is ~60s of income
+		local petPerSec = pet.sellValue / math.max(1, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.PET_SECONDS_OF_INCOME) or 60)
+		if petPerSec <= State.maxPetSellValue then
 			table.insert(idsToSell, pet.id)
 		end
 	end
 
 	if #idsToSell == 0 then
 		if cheapestValue ~= nil then
-			Fn.updatePetStatus(string.format("Sell: 0/%d <= $%s (min $%s)", #pets, Fn.shortNum(State.maxPetSellValue), Fn.shortNum(cheapestValue)))
+			Fn.updatePetStatus(string.format("Sell: 0/%d <= $%s/s (cheapest ~$%s/s)", #pets, Fn.shortNum(State.maxPetSellValue), Fn.shortNum(cheapestValue / math.max(1, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.PET_SECONDS_OF_INCOME) or 60))))
 		else
 			Fn.updatePetStatus(string.format("Sell: 0/%d (all protected)", #pets))
 		end
@@ -2557,20 +2566,38 @@ function Fn.sellLowValuePets()
 
 	Fn.tryApproachPetStation("sell")
 
+	-- Prefer the real game remote: Inventory.SellSelected with an array of AnimalIds
+	local sellRemoteName = "SellSelected"
+	local invCfg = Mod.RemoteConfig and Mod.RemoteConfig.Inventory
+	if typeof(invCfg) == "table" and typeof(invCfg.SellSelected) == "table" and typeof(invCfg.SellSelected.Name) == "string" then
+		sellRemoteName = invCfg.SellSelected.Name
+	end
+
 	for i = 1, #idsToSell, Data.SELL_BATCH_SIZE do
 		if not isAlive() or not State.autoSellPetsEnabled then
 			break
 		end
 		local batch = table.move(idsToSell, i, math.min(i + Data.SELL_BATCH_SIZE - 1, #idsToSell), 1, {})
-		local ok, soldCount = Fn.executePetBatchAction("sell", batch, true)
-		if ok and soldCount > 0 then
+		local before = Fn.countRemainingPetIds(batch)
+
+		-- Try primary method first (array of ids)
+		local ok, res = Fn.invokeRemoteByName(sellRemoteName, table.clone(batch))
+		task.wait(0.25)
+		local after = Fn.countRemainingPetIds(batch)
+		local soldCount = before - after
+
+		if soldCount <= 0 then
+			-- Fallback to generic discovery
+			ok, soldCount = Fn.executePetBatchAction("sell", batch, true)
+		end
+
+		if soldCount and soldCount > 0 then
 			Counts.soldPets += soldCount
 			State.petsDirty = true
-			Fn.updatePetStatus(string.format("Sold %d pet(s)!", soldCount))
+			Fn.updatePetStatus(string.format("Sold %d pet(s)! (threshold $%s/s)", soldCount, Fn.shortNum(State.maxPetSellValue)))
 			task.wait(0.2)
 		else
-			local remList = Fn.findCandidateRemotes("sell")
-			Fn.updatePetStatus(string.format("Sell failed (%s)", table.concat(remList, ",")))
+			Fn.updatePetStatus(string.format("Sell failed — check station / threshold ($%s/s)", Fn.shortNum(State.maxPetSellValue)))
 			break
 		end
 	end
@@ -3067,7 +3094,7 @@ do
 	})
 
 	UI.dropdowns.minDayThrowRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Minimum Rarity to Throw (Day)",
+		Name = "Max Rarity to Throw (Day) — this & below",
 		Options = Data.RARITY_ORDER,
 		CurrentOption = { "Common" },
 		MultipleOptions = false,
@@ -3169,9 +3196,9 @@ do
 	Tabs.pets:CreateSection("Auto Sell & Safeguards")
 
 	UI.controls.maxPetSellInput = Tabs.pets:CreateInput({
-		Name = "Max Sell Value (use suffixes: 5K 10M 1B 500Sp 1e24)",
+		Name = "Max $/s to Sell (suffixes: 5K 10M 1B 500Sp)",
 		CurrentValue = "5000",
-		PlaceholderText = "5K / 10M / 500Sp / 1e24",
+		PlaceholderText = "e.g. 5000 or 5K or 10M",
 		RemoveTextAfterFocusLost = false,
 		Flag = "MaxPetSellValue",
 		Callback = function(text: string)
@@ -3384,7 +3411,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "Loaded v2.3 — Bench 2x • Fast Roll • One-time Vendor • Perfect Throw • Fuse→Sell • Full AFK", 2.5)
+		notify("Balut Hub Ready", "Loaded v2.4.1 — Day throw = rarity & below • AFK handoff • $/s sell", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -3412,15 +3439,19 @@ task.spawn(function()
 end)
 
 -- Full AFK Timed Orchestrator: Bench -> Roll -> Throw
+-- Phase timer only runs while that phase is active. Throw handoff waits for Idle
+-- BEFORE the next phase starts, so Bench time is never eaten by a leftover throw anim.
 task.spawn(function()
 	restoreExecutorIdentity()
 	local sequence = { "Bench", "Roll", "Throw" }
 	local phaseIdx = 1
+	State.afkThrowWindDown = false
 
 	while isAlive() do
 		if State.fullAfkEnabled then
 			if Fn.isLiveEventOverrideActive() then
 				State.afkPhase = "Event"
+				State.afkThrowWindDown = false
 				Fn.updateAfkStatus()
 				task.wait(0.5)
 				continue
@@ -3428,6 +3459,7 @@ task.spawn(function()
 
 			if Fn.isNightOverrideActive() then
 				State.afkPhase = "Night"
+				State.afkThrowWindDown = false
 				Fn.updateAfkStatus(if Fn.isNightVendorActive() then "Night Vendor Active" else "Night Throw Active")
 				task.wait(0.5)
 				continue
@@ -3435,6 +3467,7 @@ task.spawn(function()
 
 			local currentPhase = sequence[phaseIdx]
 			State.afkPhase = currentPhase
+			State.afkThrowWindDown = false
 			local duration = if currentPhase == "Bench"
 				then State.afkBenchSeconds
 				elseif currentPhase == "Roll" then State.afkRollSeconds
@@ -3447,23 +3480,36 @@ task.spawn(function()
 
 			local phaseEnd = os.clock() + duration
 			while isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() and os.clock() < phaseEnd do
-				local remaining = math.max(0, math.ceil(phaseEnd - os.clock()))
-				Fn.updateAfkStatus(string.format("%s (%ds left)", currentPhase, remaining))
-				task.wait(0.5)
+				local remaining = math.max(0, phaseEnd - os.clock())
+				-- Stop starting new throws in the last ~7s so we can finish cleanly
+				if currentPhase == "Throw" and remaining <= 7 then
+					State.afkThrowWindDown = true
+					Fn.updateAfkStatus(string.format("Throw wind-down (%.0fs)", remaining))
+				else
+					State.afkThrowWindDown = false
+					Fn.updateAfkStatus(string.format("%s (%ds left)", currentPhase, math.ceil(remaining)))
+				end
+				task.wait(0.4)
 			end
 
+			-- After throw timer: wait for animation/Idle fully, WITHOUT starting Bench timer yet
 			if isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() then
-				if currentPhase == "Throw" and Mod.ThrowState.Phase ~= "Idle" then
-					Fn.updateAfkStatus("Finishing throw...")
-					local waitUntil = os.clock() + 4
+				if currentPhase == "Throw" then
+					State.afkThrowWindDown = true
+					Fn.updateAfkStatus("Finishing throw (not counting Bench time)...")
+					local waitUntil = os.clock() + 12
 					while isAlive() and State.fullAfkEnabled and Mod.ThrowState.Phase ~= "Idle" and os.clock() < waitUntil do
 						task.wait(0.2)
 					end
+					-- Extra settle so pad/character is free
+					task.wait(0.35)
+					State.afkThrowWindDown = false
 				end
 				phaseIdx = (phaseIdx % #sequence) + 1
 			end
 		else
 			State.afkPhase = "Idle"
+			State.afkThrowWindDown = false
 			task.wait(0.3)
 		end
 	end
@@ -3486,22 +3532,63 @@ task.spawn(function()
 				end
 			end
 
-			if os.clock() - Timers.afkRewardCheck >= 3 then
+			-- Only check ~every 8s and ONLY claim tiers that are ready (no spam)
+			if os.clock() - Timers.afkRewardCheck >= 8 then
 				Timers.afkRewardCheck = os.clock()
 				local playtimeCfg = Mod.RemoteConfig.PlaytimeRewards or Mod.RemoteConfig.Playtime or Mod.RemoteConfig.AFKRewards
-				local claimDef = playtimeCfg and (playtimeCfg.ClaimReward or playtimeCfg.Claim or playtimeCfg.ClaimAll)
-				local resetDef = playtimeCfg and (playtimeCfg.ResetRewards or playtimeCfg.Reset)
+				local claimDef = playtimeCfg and (playtimeCfg.Claim or playtimeCfg.ClaimReward or playtimeCfg.ClaimAll)
+				local statusDef = playtimeCfg and (playtimeCfg.GetStatus or playtimeCfg.Status)
 
-				local maxTiers = 12
-				if typeof(Mod.PlaytimeRewardsConfig) == "table" then
-					if typeof(Mod.PlaytimeRewardsConfig.Rewards) == "table" then
-						maxTiers = #Mod.PlaytimeRewardsConfig.Rewards
-					elseif typeof(Mod.PlaytimeRewardsConfig.Tiers) == "table" then
-						maxTiers = #Mod.PlaytimeRewardsConfig.Tiers
+				local maxTiers = 8
+				if typeof(Mod.PlaytimeRewardsConfig) == "table" and typeof(Mod.PlaytimeRewardsConfig.Tiers) == "table" then
+					maxTiers = #Mod.PlaytimeRewardsConfig.Tiers
+				end
+
+				local readyTiers: { number } = {}
+				if statusDef then
+					local okSt, status = Fn.callRemoteDef(statusDef)
+					if okSt and typeof(status) == "table" then
+						-- Support common shapes: { Tiers = { {Ready=true}, ... } } or { [1]=true, ... } or { Ready = {1,3} }
+						local tiers = status.Tiers or status.tiers or status.Rewards or status
+						if typeof(tiers) == "table" then
+							if typeof(status.Ready) == "table" then
+								for _, t in ipairs(status.Ready) do
+									if typeof(t) == "number" then
+										table.insert(readyTiers, t)
+									end
+								end
+							else
+								for i, entry in pairs(tiers) do
+									local idx = if typeof(i) == "number" then i else tonumber(i)
+									if typeof(entry) == "boolean" and entry == true and idx then
+										table.insert(readyTiers, idx)
+									elseif typeof(entry) == "table" then
+										local isReady = entry.Ready == true or entry.ready == true or entry.CanClaim == true or entry.Claimable == true or entry.Available == true
+										if isReady and idx then
+											table.insert(readyTiers, idx)
+										end
+									end
+								end
+							end
+						end
 					end
 				end
 
-				if claimDef then
+				-- If status didn't give us a list, do NOT spam every tier — skip claim this cycle
+				if claimDef and #readyTiers > 0 then
+					for _, tier in ipairs(readyTiers) do
+						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
+							break
+						end
+						local ok, res = Fn.callRemoteDef(claimDef, tier)
+						if ok and res ~= false and res ~= nil then
+							Counts.claimedAfk += 1
+							Fn.updateAfkStatus(string.format("Claimed playtime tier %d", tier))
+						end
+						task.wait(0.15)
+					end
+				elseif claimDef and statusDef == nil then
+					-- Fallback only when GetStatus does not exist: try tiers slowly, stop after first failure
 					for tier = 1, maxTiers do
 						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
 							break
@@ -3509,15 +3596,11 @@ task.spawn(function()
 						local ok, res = Fn.callRemoteDef(claimDef, tier)
 						if ok and res ~= false and res ~= nil then
 							Counts.claimedAfk += 1
-							Fn.updateAfkStatus()
+							Fn.updateAfkStatus(string.format("Claimed playtime tier %d", tier))
+							task.wait(0.2)
+						else
+							break
 						end
-					end
-				end
-
-				if resetDef then
-					local okReset, resReset = Fn.callRemoteDef(resetDef)
-					if okReset and resReset ~= false and resReset ~= nil then
-						Fn.updateAfkStatus("Reset AFK Rewards!")
 					end
 				end
 			end
