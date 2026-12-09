@@ -1,0 +1,4178 @@
+local getIdentity = getthreadidentity or (syn and syn.get_thread_identity)
+local setIdentity = setthreadidentity or (syn and syn.set_thread_identity)
+local EXECUTOR_IDENTITY = (typeof(getIdentity) == "function" and select(2, pcall(getIdentity))) or 8
+if typeof(EXECUTOR_IDENTITY) ~= "number" or EXECUTOR_IDENTITY < 6 then
+	EXECUTOR_IDENTITY = 8
+end
+
+local function restoreExecutorIdentity()
+	if typeof(setIdentity) == "function" then
+		pcall(setIdentity, EXECUTOR_IDENTITY)
+	end
+end
+
+restoreExecutorIdentity()
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local ContextActionService = game:GetService("ContextActionService")
+local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local SharedFolder = ReplicatedStorage:WaitForChild("Shared")
+local NetFolder = SharedFolder:WaitForChild("Packages"):WaitForChild("Net")
+local PlayerData = LocalPlayer:WaitForChild("PlayerData")
+local OnPullUpBar = PlayerData:WaitForChild("OnPullUpBar") :: BoolValue
+local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolValue
+
+local CONFIG_FILE = "BalutHub_Config.json"
+
+local Window = Rayfield:CreateWindow({
+	Name = "Balut Hub  |  v2.3",
+	LoadingTitle = "Balut Hub",
+	LoadingSubtitle = "v2.3 • Perfect Throw • One-time Vendor • Fuse→Sell • Full AFK",
+	Theme = "Ocean",
+	ConfigurationSaving = {
+		Enabled = false,
+	},
+})
+
+local Tabs = {
+	afk = Window:CreateTab("AFK & Overview"),
+	bench = Window:CreateTab("Bench"),
+	roll = Window:CreateTab("Roll & Vendor"),
+	throw = Window:CreateTab("Throw"),
+	pets = Window:CreateTab("Pets"),
+	config = Window:CreateTab("Configs"),
+}
+
+local State = {
+	-- Merged Bench + 2x Boost + QoL
+	autoBenchPressEnabled = false,
+	autoUpgradeBenchEnabled = false,
+	unlockBenchShiftEnabled = true,
+
+	-- Roll & Buy
+	autoRollBuyEnabled = false,
+	autoUpgradeRollEnabled = false,
+	rollBuyMode = "Minimum Rarity",
+	minBuyRarity = "Rare",
+	targetBalutName = "Balut",
+
+	-- Night Vendor (One-time purchase per night stock)
+	autoBuyVendorEnabled = false,
+	vendorBusy = false,
+	vendorNightDone = false,
+	vendorSessionKey = "",
+	vendorPurchasedCounts = {} :: { [string]: number },
+	vendorInitialStock = {} :: { [string]: number },
+	vendorSoldOutItems = {} :: { [string]: boolean },
+	vendorBuyMode = "All Affordable",
+	minVendorRarity = "Rare",
+	targetVendorBalutName = "Admin Balut",
+
+	-- Merged Throw + Skip Animations + Telemetry
+	autoThrowEnabled = false,
+	autoThrowAtNightEnabled = false,
+	appliedSkipActive = false,
+	savedSkipSetting = nil :: boolean?,
+	reserveBalutRarity = "None (Throw All)",
+	throwBestAtNightEnabled = true,
+	minDayThrowRarity = "Common",
+	fallbackBenchWhenNoBalut = true,
+	rearmingThrowPad = false,
+	lastLandedLuck = nil :: number?,
+	lastLandedRecord = false,
+
+	-- Full AFK, Events & Performance
+	fullAfkEnabled = false,
+	afkPhase = "Idle",
+	afkBenchSeconds = 60,
+	afkRollSeconds = 20,
+	afkThrowSeconds = 30,
+	autoClaimAfkRewardsEnabled = false,
+	autoLiveEventsEnabled = false,
+	autoRebirthEnabled = false,
+	noLevelUpShakeEnabled = true,
+	antiAfkEnabled = true,
+	autoLoadConfigEnabled = false,
+
+	-- Pets
+	autoEquipBestPetsEnabled = false,
+	autoEquipInterval = 25,
+	petsDirty = true,
+	petStationBusy = false,
+	autoSellPetsEnabled = false,
+	maxPetSellText = "5000",
+	maxPetSellValue = 5000,
+	protectMutatedPets = true,
+	minPetKeepRarity = "Mythic",
+	autoFusePetsEnabled = false,
+	maxFuseRarity = "Legendary",
+	petActionLabel = "Idle",
+	resolvedSellMethod = nil :: { remoteName: string, mode: string }?,
+	resolvedFuseMethod = nil :: { remoteName: string, mode: string }?,
+
+	-- Runtime Labels
+	benchUpgradePhase = nil :: string?,
+	pendingRollLabel = nil :: string?,
+	pendingThrowLabel = nil :: string?,
+	pendingVendorLabel = nil :: string?,
+	pendingEventLabel = nil :: string?,
+	running = true,
+	hookedButton = nil :: GuiObject?,
+}
+
+local Counts = {
+	click = 0,
+	throw = 0,
+	roll = 0,
+	bought = 0,
+	vendorBought = 0,
+	rebirth = 0,
+	soldPets = 0,
+	fusedPets = 0,
+	claimedAfk = 0,
+}
+
+local Timers = {
+	trigger = 0,
+	benchMountedAt = 0,
+	x2ActivatedAt = 0,
+	x2EndedAt = 0,
+	benchUpgrade = 0,
+	rollUpgrade = 0,
+	vendorCheck = 0,
+	rebirthCheck = 0,
+	equipBest = 0,
+	sellPets = 0,
+	fusePets = 0,
+	afkRewardCheck = 0,
+	afkPing = 0,
+	revealClick = 0,
+	onPadIdleSince = 0,
+}
+
+local UI = {
+	controls = {} :: { [string]: any },
+	dropdowns = {} :: { [string]: any },
+}
+
+local connections: { RBXScriptConnection } = {}
+local liveState = (getfenv() :: { [string]: any }).STATE
+
+local function trackConnection(signal: RBXScriptSignal, fn: (...any) -> ())
+	if liveState and liveState.connect then
+		return liveState.connect(signal, fn)
+	end
+	local conn = signal:Connect(fn)
+	table.insert(connections, conn)
+	return conn
+end
+
+local function isAlive(): boolean
+	if liveState and liveState.alive then
+		return liveState.alive()
+	end
+	return State.running
+end
+
+local function notify(title: string, content: string, duration: number?)
+	restoreExecutorIdentity()
+	pcall(function()
+		Rayfield:Notify({
+			Title = title,
+			Content = content,
+			Duration = duration or 3,
+		})
+	end)
+end
+
+local Status: { [string]: any } = {}
+do
+	local function createStatusParagraph(tab: any, title: string, initialContent: string)
+		restoreExecutorIdentity()
+		local para = tab:CreateParagraph({
+			Title = title,
+			Content = initialContent,
+		})
+		return {
+			Set = function(_, newContent: string)
+				if para and typeof(para.Set) == "function" then
+					restoreExecutorIdentity()
+					pcall(function()
+						para:Set({
+							Title = title,
+							Content = newContent,
+						})
+					end)
+				end
+			end,
+		}
+	end
+
+	Status.overview = createStatusParagraph(Tabs.afk, "Live Player & World Overview", "Cash: $0 | Lv 1 | Rebirths: 0 | Day")
+	Status.afk = createStatusParagraph(Tabs.afk, "AFK & Events Status", "Idle | Rebirths: 0 | AFK Claims: 0 | Anti-AFK: ON")
+	Status.bench = createStatusParagraph(Tabs.bench, "Bench & 2x Boost Telemetry", "Disabled | 0 XP/s | Upgrade: OFF")
+	Status.roll = createStatusParagraph(Tabs.roll, "Roll Station Status", "Disabled | Rolls: 0 | Bought: 0")
+	Status.vendor = createStatusParagraph(Tabs.roll, "Night Vendor Status", "Disabled | Bought: 0")
+	Status.throw = createStatusParagraph(Tabs.throw, "Throw & Area Telemetry", "Disabled | Throws: 0")
+	Status.pet = createStatusParagraph(Tabs.pets, "Pet Manager Status", "Idle | Sold: 0 | Fused: 0")
+	Status.config = createStatusParagraph(Tabs.config, "Config Status", "Ready (" .. CONFIG_FILE .. ")")
+end
+
+-- Require game modules inside a separate coroutine so the main thread keeps full executor capabilities
+local Mod: { [string]: any } = {}
+do
+	local modulesLoaded = false
+	local loadErr: any = nil
+
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local dynRequire = require :: any
+			local ConfigsFolder = SharedFolder:WaitForChild("Configs")
+			local ClientFolder = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client")
+			local ThrowFolder = ClientFolder:WaitForChild("Throw")
+
+			Mod.RequestX2 = NetFolder:WaitForChild("RE/RequestPullUpBarX2Boost") :: RemoteEvent
+			Mod.StopTraining = NetFolder:WaitForChild("RE/RequestPullUpBarStopTraining") :: RemoteEvent
+			Mod.RequestUpgrade = NetFolder:WaitForChild("RE/RequestPullUpBarUpgrade") :: RemoteEvent
+			Mod.RollFood = NetFolder:WaitForChild("RF/RollFood") :: RemoteFunction
+			Mod.BuyRolledFood = NetFolder:WaitForChild("RF/BuyRolledFood") :: RemoteFunction
+			Mod.UpgradeFoodRoll = NetFolder:WaitForChild("RF/UpgradeFoodRoll") :: RemoteFunction
+
+			Mod.NetModule = dynRequire(SharedFolder:WaitForChild("Packages"):WaitForChild("Net"))
+			Mod.RemoteConfig = dynRequire(ConfigsFolder:WaitForChild("RemoteConfig"))
+			Mod.FoodConfig = dynRequire(ConfigsFolder:WaitForChild("FoodConfig"))
+			Mod.FoodRollConfig = dynRequire(ConfigsFolder:WaitForChild("FoodRollConfig"))
+			Mod.PullUpBarConfig = dynRequire(ConfigsFolder:WaitForChild("PullUpBarConfig"))
+			Mod.RebirthConfig = dynRequire(ConfigsFolder:WaitForChild("RebirthConfig"))
+			Mod.InventoryConfig = dynRequire(ConfigsFolder:WaitForChild("InventoryConfig"))
+			Mod.ThrowConfig = dynRequire(ConfigsFolder:WaitForChild("ThrowConfig"))
+			Mod.NightMarketConfig = dynRequire(ConfigsFolder:WaitForChild("NightMarketConfig"))
+
+			local okLevelUp, lvlCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("LevelUpConfig"))
+			end)
+			Mod.LevelUpConfig = if okLevelUp then lvlCfg else nil
+			if typeof(Mod.LevelUpConfig) == "table" then
+				Mod.origLevelUp = {
+					FOV_PUNCH = Mod.LevelUpConfig.FOV_PUNCH,
+					SHAKE = Mod.LevelUpConfig.SHAKE,
+					BANNER_SPARKS = Mod.LevelUpConfig.BANNER_SPARKS,
+					BAR_SPARKS = Mod.LevelUpConfig.BAR_SPARKS,
+				}
+			end
+
+			if typeof(Mod.ThrowConfig) == "table" then
+				Mod.origThrowEffects = {
+					PRESS_FOV_PUNCH = Mod.ThrowConfig.PRESS_FOV_PUNCH,
+					PRESS_SHAKE = Mod.ThrowConfig.PRESS_SHAKE,
+					SPEED_FOV_WIDEN = Mod.ThrowConfig.SPEED_FOV_WIDEN,
+					SLOWMO_FOV_ZOOM = Mod.ThrowConfig.SLOWMO_FOV_ZOOM,
+					LAND_SHAKE = Mod.ThrowConfig.LAND_SHAKE,
+					FOOTSTEP_SHAKE = Mod.ThrowConfig.FOOTSTEP_SHAKE,
+					REVEAL_FOV_PUNCH = Mod.ThrowConfig.REVEAL_FOV_PUNCH,
+					REVEAL_SHAKE = Mod.ThrowConfig.REVEAL_SHAKE,
+				}
+				Mod.origThrowSkipTimers = {
+					STANCE_HOLD = Mod.ThrowConfig.STANCE_TRANSITION and Mod.ThrowConfig.STANCE_TRANSITION.Hold or 0.25,
+					ATTRACT_HOLD = Mod.ThrowConfig.ATTRACT_TRANSITION and Mod.ThrowConfig.ATTRACT_TRANSITION.Hold or 0.15,
+					REVEAL_HOLD = Mod.ThrowConfig.REVEAL_TRANSITION and Mod.ThrowConfig.REVEAL_TRANSITION.Hold or 0.15,
+					LANDED_PAUSE = Mod.ThrowConfig.LANDED_PAUSE,
+					REVEAL_EAT_TIME = Mod.ThrowConfig.REVEAL_EAT_TIME,
+					REVEAL_HOP_CROUCH_TIME = Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME,
+					REVEAL_HOP_TIME = Mod.ThrowConfig.REVEAL_HOP_TIME,
+					REVEAL_HOP_SETTLE_TIME = Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME,
+					REVEAL_DETAIL_STAGGER = Mod.ThrowConfig.REVEAL_DETAIL_STAGGER,
+					REVEAL_INCOME_COUNT_TIME = Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME,
+				}
+			end
+
+			local okAFK, afkCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("AFKConfig"))
+			end)
+			Mod.AFKConfig = if okAFK then afkCfg else nil
+
+			local okPlaytime, ptCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("PlaytimeRewardsConfig"))
+			end)
+			Mod.PlaytimeRewardsConfig = if okPlaytime then ptCfg else nil
+
+			local okAnimals, animCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("AnimalsConfig"))
+			end)
+			Mod.AnimalsConfig = if okAnimals then animCfg else nil
+
+			local okFuse, fuseCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("FuseConfig"))
+			end)
+			Mod.FuseConfig = if okFuse then fuseCfg else nil
+
+			local okSell, sellCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("SellConfig"))
+			end)
+			Mod.SellConfig = if okSell then sellCfg else nil
+
+			local okTags, tagsCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("Tags"))
+			end)
+			Mod.Tags = if okTags then tagsCfg else nil
+
+			Mod.ThrowInput = dynRequire(ThrowFolder:WaitForChild("ThrowInput"))
+			Mod.ThrowTimingBar = dynRequire(ThrowFolder:WaitForChild("ThrowTimingBar"))
+			Mod.ThrowRevealChoices = dynRequire(ThrowFolder:WaitForChild("ThrowRevealChoices"))
+			Mod.ThrowState = dynRequire(ThrowFolder:WaitForChild("ThrowState"))
+
+			local okThrowWorld, twMod = pcall(function()
+				return dynRequire(ThrowFolder:WaitForChild("ThrowWorld"))
+			end)
+			Mod.ThrowWorld = if okThrowWorld then twMod else nil
+
+			local okPowerChoice, tpcMod = pcall(function()
+				return dynRequire(ThrowFolder:WaitForChild("ThrowPowerChoice"))
+			end)
+			Mod.ThrowPowerChoice = if okPowerChoice then tpcMod else nil
+
+			local okLuckCounter, tlcMod = pcall(function()
+				return dynRequire(ThrowFolder:WaitForChild("ThrowLuckCounter"))
+			end)
+			Mod.ThrowLuckCounter = if okLuckCounter then tlcMod else nil
+
+			Mod.SkipSetting = dynRequire(ClientFolder:WaitForChild("Settings"):WaitForChild("SkipSetting"))
+			Mod.origSkipPressed = Mod.SkipSetting.Pressed
+			Mod.origSkipScale = Mod.SkipSetting.Scale
+		end)
+		if not ok then
+			loadErr = err
+		end
+		modulesLoaded = true
+	end)
+
+	while not modulesLoaded do
+		task.wait()
+	end
+	restoreExecutorIdentity()
+	if loadErr then
+		error(loadErr)
+	end
+end
+
+local Data: { [string]: any } = {}
+do
+	local x2Cfg = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.X2Boost) or {}
+	Data.PERFECT_SECTION = (typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.TIMING_SECTIONS) == "table")
+		and #Mod.ThrowConfig.TIMING_SECTIONS
+		or 7
+	Data.UPGRADE_BUY_RANGE = 6
+	Data.BENCH_TRIGGER_RADIUS = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.TRIGGER_RADIUS) or 6.24
+	Data.BENCH_UPGRADE_OFFSET = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.UPGRADE_PAD_OFFSET) or Vector3.new(0, -5.208, 11)
+	Data.BENCH_RING_Y_OFFSET = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.RANGE_RING_HEIGHT_OFFSET) or -5.17
+	Data.X2_MULTIPLIER = x2Cfg.MULTIPLIER or 2
+	Data.X2_DURATION = x2Cfg.DURATION or 5
+	Data.X2_FIRST_DELAY = x2Cfg.FIRST_APPEAR_DELAY or 6
+	Data.X2_REAPPEAR_DELAY = x2Cfg.REAPPEAR_DELAY or 6
+	Data.X2_RETRY_DELAY = x2Cfg.RETRY_DELAY or 1
+	Data.X2_COOLDOWN_TOLERANCE = x2Cfg.SERVER_COOLDOWN_TOLERANCE or 0.25
+
+	Data.ROLL_STATION_RANGE = math.max(10, (Mod.FoodRollConfig.LEVER_PROMPT_DISTANCE or 11) - 1)
+	Data.FUSE_REQUIRED_COUNT = (typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.PETS_REQUIRED) or 3
+	Data.FUSE_STATION_NAME = (typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.STATION_NAME) or "Fuse"
+	Data.FUSE_STATION_RANGE = math.max(8, ((typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.STATION_SLACK) or 15) - 2)
+	Data.SELL_MAX_DISTANCE = (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.MAX_SELL_DISTANCE) or 30
+	Data.SELL_STATION_RANGE = math.min(8, math.max(6, Data.SELL_MAX_DISTANCE - 4))
+	Data.SELL_BATCH_SIZE = math.min(100, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.MAX_ITEMS_PER_SELL) or 100)
+
+	Data.RARITY_ORDER = {
+		"Common",
+		"UnCommon",
+		"Rare",
+		"Epic",
+		"Legendary",
+		"Mythic",
+		"Divine",
+		"Cosmic",
+		"Eternal",
+		"Secret",
+	}
+
+	Data.KEEP_RARITY_OPTIONS = { "None (Sell All Below $)" }
+	Data.RESERVE_BALUT_OPTIONS = { "None (Throw All)" }
+	Data.RARITY_RANK = {}
+	Data.RARITY_RANK_LOWER = {}
+	for idx, rarityName in ipairs(Data.RARITY_ORDER) do
+		Data.RARITY_RANK[rarityName] = idx
+		Data.RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		table.insert(Data.KEEP_RARITY_OPTIONS, rarityName)
+		table.insert(Data.RESERVE_BALUT_OPTIONS, rarityName)
+	end
+
+	Data.SUFFIX_LIST = {
+		{ suffix = "Dd", mult = 1e39 },
+		{ suffix = "Ud", mult = 1e36 },
+		{ suffix = "Dc", mult = 1e33 },
+		{ suffix = "No", mult = 1e30 },
+		{ suffix = "Oc", mult = 1e27 },
+		{ suffix = "Sp", mult = 1e24 },
+		{ suffix = "Sx", mult = 1e21 },
+		{ suffix = "Qi", mult = 1e18 },
+		{ suffix = "Qa", mult = 1e15 },
+		{ suffix = "T", mult = 1e12 },
+		{ suffix = "B", mult = 1e9 },
+		{ suffix = "M", mult = 1e6 },
+		{ suffix = "K", mult = 1e3 },
+	}
+
+	Data.SUFFIX_MAP = {}
+	for _, item in ipairs(Data.SUFFIX_LIST) do
+		Data.SUFFIX_MAP[string.lower(item.suffix)] = item.mult
+	end
+
+	Data.foodScoreMap = {}
+	Data.foodRarityMap = {}
+	Data.buyableBalutNames = {}
+	for _, food in ipairs(Mod.FoodConfig.Foods) do
+		Data.foodScoreMap[food.Name] = (food.AttractionPower or 0) * 10000000 + (food.Odds or 0)
+		Data.foodRarityMap[food.Name] = food.Rarity or "Common"
+		if not food.RobuxOnly and not food.EventOnly and not food.CreatorOnly and not food.Hidden then
+			table.insert(Data.buyableBalutNames, food.Name)
+		end
+	end
+
+	Data.vendorBalutNames = {}
+	for _, item in ipairs(Mod.NightMarketConfig.Items or {}) do
+		if not item.RobuxOnly and not item.Hidden and (item.Price or 0) > 0 then
+			table.insert(Data.vendorBalutNames, item.Name)
+		end
+	end
+	if #Data.vendorBalutNames == 0 then
+		Data.vendorBalutNames = table.clone(Data.buyableBalutNames)
+	end
+end
+
+local Fn: { [string]: any } = {}
+
+function Fn.getRarityRank(rarityName: string?): number
+	if typeof(rarityName) ~= "string" or rarityName == "" then
+		return 1
+	end
+	return Data.RARITY_RANK[rarityName] or Data.RARITY_RANK_LOWER[string.lower(rarityName)] or 1
+end
+
+function Fn.parseSuffixNumber(rawText: string): number?
+	local cleaned = rawText:gsub("[,%$%s]", "")
+	if cleaned == "" then
+		return nil
+	end
+	local direct = tonumber(cleaned)
+	if direct and direct >= 0 then
+		return direct
+	end
+	local numPart, suffixPart = cleaned:match("^([%+%-]?%d*%.?%d+[eE]?[%+%-]?%d*)([a-zA-Z]+)$")
+	if numPart and suffixPart then
+		local base = tonumber(numPart)
+		local mult = Data.SUFFIX_MAP[string.lower(suffixPart)]
+		if base and mult and base >= 0 then
+			return base * mult
+		end
+	end
+	return nil
+end
+
+function Fn.shortNum(value: number): string
+	if value < 1000 then
+		return tostring(math.floor(value))
+	end
+	for _, item in ipairs(Data.SUFFIX_LIST) do
+		if value >= item.mult then
+			local scaled = value / item.mult
+			if scaled >= 100 then
+				return string.format("%.0f%s", scaled, item.suffix)
+			elseif scaled >= 10 then
+				return string.format("%.1f%s", scaled, item.suffix):gsub("%.0" .. item.suffix, item.suffix)
+			else
+				return string.format("%.2f%s", scaled, item.suffix):gsub("%.00" .. item.suffix, item.suffix)
+			end
+		end
+	end
+	return string.format("%.2e", value)
+end
+
+function Fn.resetVendorSession(sessionKey: string?)
+	table.clear(State.vendorPurchasedCounts)
+	table.clear(State.vendorInitialStock)
+	table.clear(State.vendorSoldOutItems)
+	State.vendorNightDone = false
+	State.vendorSessionKey = sessionKey or ""
+end
+
+function Fn.syncNoShakeEffects()
+	if typeof(Mod.LevelUpConfig) == "table" and typeof(Mod.origLevelUp) == "table" then
+		if State.noLevelUpShakeEnabled then
+			Mod.LevelUpConfig.FOV_PUNCH = 0
+			Mod.LevelUpConfig.SHAKE = ""
+			Mod.LevelUpConfig.BANNER_SPARKS = 0
+			Mod.LevelUpConfig.BAR_SPARKS = 0
+		else
+			Mod.LevelUpConfig.FOV_PUNCH = Mod.origLevelUp.FOV_PUNCH
+			Mod.LevelUpConfig.SHAKE = Mod.origLevelUp.SHAKE
+			Mod.LevelUpConfig.BANNER_SPARKS = Mod.origLevelUp.BANNER_SPARKS
+			Mod.LevelUpConfig.BAR_SPARKS = Mod.origLevelUp.BAR_SPARKS
+		end
+	end
+
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.origThrowEffects) == "table" then
+		if State.noLevelUpShakeEnabled then
+			Mod.ThrowConfig.PRESS_FOV_PUNCH = 0
+			Mod.ThrowConfig.PRESS_SHAKE = ""
+			Mod.ThrowConfig.SPEED_FOV_WIDEN = 0
+			Mod.ThrowConfig.SLOWMO_FOV_ZOOM = 0
+			Mod.ThrowConfig.LAND_SHAKE = ""
+			Mod.ThrowConfig.FOOTSTEP_SHAKE = ""
+			Mod.ThrowConfig.REVEAL_FOV_PUNCH = 0
+			Mod.ThrowConfig.REVEAL_SHAKE = ""
+		else
+			Mod.ThrowConfig.PRESS_FOV_PUNCH = Mod.origThrowEffects.PRESS_FOV_PUNCH
+			Mod.ThrowConfig.PRESS_SHAKE = Mod.origThrowEffects.PRESS_SHAKE
+			Mod.ThrowConfig.SPEED_FOV_WIDEN = Mod.origThrowEffects.SPEED_FOV_WIDEN
+			Mod.ThrowConfig.SLOWMO_FOV_ZOOM = Mod.origThrowEffects.SLOWMO_FOV_ZOOM
+			Mod.ThrowConfig.LAND_SHAKE = Mod.origThrowEffects.LAND_SHAKE
+			Mod.ThrowConfig.FOOTSTEP_SHAKE = Mod.origThrowEffects.FOOTSTEP_SHAKE
+			Mod.ThrowConfig.REVEAL_FOV_PUNCH = Mod.origThrowEffects.REVEAL_FOV_PUNCH
+			Mod.ThrowConfig.REVEAL_SHAKE = Mod.origThrowEffects.REVEAL_SHAKE
+		end
+	end
+end
+
+function Fn.syncThrowSkipTimers(shouldSkip: boolean)
+	if typeof(Mod.ThrowConfig) ~= "table" or typeof(Mod.origThrowSkipTimers) ~= "table" then
+		return
+	end
+	if shouldSkip then
+		if typeof(Mod.ThrowConfig.STANCE_TRANSITION) == "table" then
+			Mod.ThrowConfig.STANCE_TRANSITION.Hold = 0
+		end
+		if typeof(Mod.ThrowConfig.ATTRACT_TRANSITION) == "table" then
+			Mod.ThrowConfig.ATTRACT_TRANSITION.Hold = 0
+		end
+		if typeof(Mod.ThrowConfig.REVEAL_TRANSITION) == "table" then
+			Mod.ThrowConfig.REVEAL_TRANSITION.Hold = 0
+		end
+		Mod.ThrowConfig.LANDED_PAUSE = 0
+		Mod.ThrowConfig.REVEAL_EAT_TIME = 0
+		Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME = 0
+		Mod.ThrowConfig.REVEAL_HOP_TIME = 0
+		Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME = 0
+		Mod.ThrowConfig.REVEAL_DETAIL_STAGGER = 0
+		Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME = 0
+	else
+		if typeof(Mod.ThrowConfig.STANCE_TRANSITION) == "table" then
+			Mod.ThrowConfig.STANCE_TRANSITION.Hold = Mod.origThrowSkipTimers.STANCE_HOLD
+		end
+		if typeof(Mod.ThrowConfig.ATTRACT_TRANSITION) == "table" then
+			Mod.ThrowConfig.ATTRACT_TRANSITION.Hold = Mod.origThrowSkipTimers.ATTRACT_HOLD
+		end
+		if typeof(Mod.ThrowConfig.REVEAL_TRANSITION) == "table" then
+			Mod.ThrowConfig.REVEAL_TRANSITION.Hold = Mod.origThrowSkipTimers.REVEAL_HOLD
+		end
+		Mod.ThrowConfig.LANDED_PAUSE = Mod.origThrowSkipTimers.LANDED_PAUSE
+		Mod.ThrowConfig.REVEAL_EAT_TIME = Mod.origThrowSkipTimers.REVEAL_EAT_TIME
+		Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_CROUCH_TIME
+		Mod.ThrowConfig.REVEAL_HOP_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_TIME
+		Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_SETTLE_TIME
+		Mod.ThrowConfig.REVEAL_DETAIL_STAGGER = Mod.origThrowSkipTimers.REVEAL_DETAIL_STAGGER
+		Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME = Mod.origThrowSkipTimers.REVEAL_INCOME_COUNT_TIME
+	end
+end
+
+function Fn.enforceBenchShiftUnlock(charOverride: Model?)
+	if not State.unlockBenchShiftEnabled then
+		return
+	end
+	local character = charOverride or LocalPlayer.Character
+	if not character then
+		return
+	end
+	local benchAttr = character:GetAttribute("BenchPress")
+	if benchAttr ~= nil and benchAttr ~= false then
+		pcall(function()
+			ContextActionService:UnbindAction("BenchBlockShift")
+		end)
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid.AutoRotate = true
+		end
+	end
+end
+
+function Fn.bindCharacterBenchWatcher(character: Model)
+	trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
+		task.defer(function()
+			if isAlive() then
+				Fn.enforceBenchShiftUnlock(character)
+			end
+		end)
+	end)
+	task.defer(function()
+		if isAlive() then
+			Fn.enforceBenchShiftUnlock(character)
+		end
+	end)
+end
+
+function Fn.getOwnPlot(): Instance?
+	local functional = Workspace:FindFirstChild("Functional")
+	local spawns = functional and functional:FindFirstChild("Spawns")
+	local plots = spawns and spawns:FindFirstChild("Plots")
+	if not plots then
+		return nil
+	end
+	for _, plot in ipairs(plots:GetChildren()) do
+		if plot:GetAttribute("Owner") == LocalPlayer.UserId then
+			return plot
+		end
+	end
+	return nil
+end
+
+function Fn.getPullUpBarMarker(): BasePart?
+	local plot = Fn.getOwnPlot()
+	local functional = Workspace:FindFirstChild("Functional")
+	local markers = functional and functional:FindFirstChild("BaseItemsSpawnCFrames")
+	local digits = plot and plot.Name:match("%d+")
+	local marker = digits and markers and markers:FindFirstChild(digits)
+	local barCFrame = marker and marker:FindFirstChild("PullUpBarCFrame")
+	if barCFrame and barCFrame:IsA("BasePart") then
+		return barCFrame
+	end
+	return nil
+end
+
+function Fn.getAnimalConfigEntry(animalName: string): any
+	if typeof(Mod.AnimalsConfig) ~= "table" or typeof(animalName) ~= "string" or animalName == "" then
+		return nil
+	end
+	if typeof(Mod.AnimalsConfig.Pets) == "table" and typeof(Mod.AnimalsConfig.Pets[animalName]) == "table" then
+		return Mod.AnimalsConfig.Pets[animalName]
+	end
+	if typeof(Mod.AnimalsConfig.Get) == "function" then
+		local ok, info = pcall(Mod.AnimalsConfig.Get, animalName)
+		if ok and typeof(info) == "table" then
+			return info
+		end
+	end
+	for _, subKey in ipairs({ "Animals", "Items", "List" }) do
+		local tbl = Mod.AnimalsConfig[subKey]
+		if typeof(tbl) == "table" then
+			if typeof(tbl[animalName]) == "table" then
+				return tbl[animalName]
+			end
+			for _, entry in ipairs(tbl) do
+				if typeof(entry) == "table" and entry.Name == animalName then
+					return entry
+				end
+			end
+		end
+	end
+	if typeof(Mod.AnimalsConfig[animalName]) == "table" then
+		return Mod.AnimalsConfig[animalName]
+	end
+	return nil
+end
+
+function Fn.getPetRarity(tool: Tool, baseName: string): string
+	for _, attrName in ipairs({ "Rarity", "Tier", "PetRarity", "AnimalRarity" }) do
+		local attrRarity = tool:GetAttribute(attrName)
+		if typeof(attrRarity) == "string" and attrRarity ~= "" then
+			return attrRarity
+		end
+	end
+	local info = Fn.getAnimalConfigEntry(baseName)
+	if typeof(info) == "table" and typeof(info.Rarity) == "string" and info.Rarity ~= "" then
+		return info.Rarity
+	end
+	return "Common"
+end
+
+function Fn.getPetMutation(tool: Tool): string
+	for _, attrName in ipairs({ "Mutation", "MutationName", "Variant", "Modifier", "Trait" }) do
+		local val = tool:GetAttribute(attrName)
+		if typeof(val) == "string" and val ~= "" then
+			local lower = string.lower(val)
+			if lower ~= "none" and lower ~= "normal" and lower ~= "default" and lower ~= "regular" and lower ~= "basic" and lower ~= "standard" then
+				return val
+			end
+		end
+	end
+	for _, boolAttr in ipairs({ "Mutated", "IsMutated", "Shiny", "Golden", "Rainbow", "Diamond", "Toxic", "Galactic" }) do
+		if tool:GetAttribute(boolAttr) == true then
+			return boolAttr
+		end
+	end
+	return ""
+end
+
+function Fn.getEquippedPetIdSet(): { [string]: boolean }
+	local equippedSet: { [string]: boolean } = {}
+	local plot = Fn.getOwnPlot()
+	if plot then
+		for _, child in ipairs(plot:GetChildren()) do
+			local lower = string.lower(child.Name)
+			if lower:find("animal") or lower:find("pet") or lower:find("spawn") or lower:find("placed") then
+				local v = child:GetAttribute("AnimalId")
+				if typeof(v) == "string" and v ~= "" then
+					equippedSet[v] = true
+				end
+				for _, desc in ipairs(child:GetDescendants()) do
+					local dv = desc:GetAttribute("AnimalId")
+					if typeof(dv) == "string" and dv ~= "" then
+						equippedSet[dv] = true
+					end
+				end
+			end
+		end
+	end
+	return equippedSet
+end
+
+function Fn.getPetSellValue(tool: Tool): number
+	local rawSellVal = tool:GetAttribute("SellValue")
+	if typeof(rawSellVal) == "number" then
+		return rawSellVal
+	elseif typeof(rawSellVal) == "string" then
+		local parsed = Fn.parseSuffixNumber(rawSellVal)
+		if parsed ~= nil then
+			return parsed
+		end
+	end
+	return 0
+end
+
+function Fn.collectPlayerPets(): { any }
+	local results = {}
+	local character = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local equippedSet = Fn.getEquippedPetIdSet()
+
+	local catAttr = if typeof(Mod.InventoryConfig) == "table" then Mod.InventoryConfig.CATEGORY_ATTRIBUTE else nil
+	local petsCategory = if typeof(Mod.InventoryConfig) == "table" and typeof(Mod.InventoryConfig.Categories) == "table"
+		then Mod.InventoryConfig.Categories.Pets
+		else nil
+
+	local function scanContainer(container: Instance?, isHeld: boolean)
+		if not container then
+			return
+		end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then
+				local petId = item:GetAttribute("AnimalId")
+				local rawName = item:GetAttribute("AnimalName")
+				if typeof(petId) == "string" and petId ~= "" and typeof(rawName) == "string" and rawName ~= "" then
+					if typeof(catAttr) == "string" and petsCategory ~= nil then
+						local itemCat = item:GetAttribute(catAttr)
+						if itemCat ~= nil and itemCat ~= petsCategory then
+							continue
+						end
+					end
+
+					local weightKg = item:GetAttribute("WeightKg")
+					local w = if typeof(weightKg) == "number" then weightKg else 0
+					local rarity = Fn.getPetRarity(item, rawName)
+					local mutation = Fn.getPetMutation(item)
+					local equipped = isHeld
+						or equippedSet[petId] == true
+						or (item:GetAttribute("Equipped") == true)
+						or (item:GetAttribute("IsEquipped") == true)
+						or (item:GetAttribute("Placed") == true)
+
+					table.insert(results, {
+						tool = item,
+						id = petId,
+						name = rawName,
+						weightKg = w,
+						rarity = rarity,
+						rarityRank = Fn.getRarityRank(rarity),
+						mutation = mutation,
+						sellValue = Fn.getPetSellValue(item),
+						equipped = equipped,
+					})
+				end
+			end
+		end
+	end
+
+	scanContainer(backpack, false)
+	scanContainer(character, true)
+	return results
+end
+
+function Fn.isNightActive(): boolean
+	return Workspace:GetAttribute("IsNight") == true
+end
+
+function Fn.getActiveLiveEvent(): string?
+	for _, container in { Workspace, ReplicatedStorage } do
+		local activeEv = container:GetAttribute("ActiveEvent") or container:GetAttribute("CurrentEvent")
+		if typeof(activeEv) == "string" and activeEv ~= "" and string.lower(activeEv) ~= "none" then
+			return activeEv
+		end
+		if container:GetAttribute("UFOEventActive") == true or container:GetAttribute("IsUFOEvent") == true or container:GetAttribute("UFOActive") == true then
+			return "UFO"
+		end
+		if container:GetAttribute("DiscoPartyActive") == true or container:GetAttribute("IsDiscoParty") == true or container:GetAttribute("DiscoActive") == true then
+			return "DiscoParty"
+		end
+	end
+	for _, child in ipairs(Workspace:GetChildren()) do
+		local lower = string.lower(child.Name)
+		if lower == "ufoevent" or lower == "ufo" or lower == "discoparty" or lower == "discopartyevent" then
+			return child.Name
+		end
+	end
+	return nil
+end
+
+function Fn.isLiveEventOverrideActive(): boolean
+	return State.autoLiveEventsEnabled and (Fn.getActiveLiveEvent() ~= nil)
+end
+
+function Fn.isNightVendorActive(): boolean
+	return Fn.isNightActive() and State.autoBuyVendorEnabled and not State.vendorNightDone
+end
+
+function Fn.isNightOverrideActive(): boolean
+	return Fn.isNightActive() and (State.autoThrowAtNightEnabled or Fn.isNightVendorActive())
+end
+
+function Fn.isBenchPhaseActive(): boolean
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+		return false
+	end
+	return if State.fullAfkEnabled then (State.afkPhase == "Bench") else State.autoBenchPressEnabled
+end
+
+function Fn.isBenchUpgradeActive(): boolean
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+		return false
+	end
+	return if State.fullAfkEnabled then (State.afkPhase == "Bench" and State.autoUpgradeBenchEnabled) else State.autoUpgradeBenchEnabled
+end
+
+function Fn.isRollPhaseActive(): boolean
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+		return false
+	end
+	return if State.fullAfkEnabled then (State.afkPhase == "Roll") else State.autoRollBuyEnabled
+end
+
+function Fn.isRollUpgradeActive(): boolean
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+		return false
+	end
+	return if State.fullAfkEnabled then (State.afkPhase == "Roll" and State.autoUpgradeRollEnabled) else State.autoUpgradeRollEnabled
+end
+
+function Fn.isThrowPhaseActive(): boolean
+	if Fn.isLiveEventOverrideActive() then
+		return false
+	end
+	if Fn.isNightActive() and State.autoThrowAtNightEnabled then
+		if Fn.isNightVendorActive() and State.vendorBusy then
+			return false
+		end
+		return true
+	end
+	return if State.fullAfkEnabled then (State.afkPhase == "Throw") else State.autoThrowEnabled
+end
+
+function Fn.isBenchFallbackActive(): boolean
+	return Fn.isThrowPhaseActive() and State.fallbackBenchWhenNoBalut and (Fn.pickBestBalutTool() == nil)
+end
+
+function Fn.isAuto2xActive(): boolean
+	return State.autoBenchPressEnabled or Fn.isBenchPhaseActive() or Fn.isBenchFallbackActive()
+end
+
+function Fn.isSkipActive(): boolean
+	return Fn.isThrowPhaseActive()
+end
+
+function Fn.syncSkipSetting()
+	local shouldSkip = Fn.isSkipActive()
+	if shouldSkip and not State.appliedSkipActive then
+		pcall(function()
+			State.savedSkipSetting = Mod.SkipSetting.IsEnabled()
+		end)
+	end
+	if shouldSkip ~= State.appliedSkipActive then
+		State.appliedSkipActive = shouldSkip
+		Fn.syncThrowSkipTimers(shouldSkip)
+		pcall(function()
+			if shouldSkip then
+				Mod.SkipSetting.SetEnabled(true)
+			else
+				Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
+			end
+		end)
+	end
+end
+
+function Fn.getX2Button(): GuiObject?
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local main = playerGui and playerGui:FindFirstChild("Main")
+	local frames = main and main:FindFirstChild("Frames")
+	local x2Button = frames and frames:FindFirstChild("X2PullUp")
+	if x2Button and x2Button:IsA("GuiObject") then
+		return x2Button
+	end
+	return nil
+end
+
+function Fn.getCash(): number
+	local mantissa = LocalPlayer:GetAttribute("CashMantissa")
+	local exponent = LocalPlayer:GetAttribute("CashExponent")
+	if typeof(mantissa) == "number" and typeof(exponent) == "number" then
+		return mantissa * (10 ^ exponent)
+	end
+	return 0
+end
+
+function Fn.getPlayerLevel(): number
+	local lv = PlayerData:FindFirstChild("Level")
+	return if lv and lv:IsA("ValueBase") then (lv :: any).Value else 1
+end
+
+function Fn.getPlayerRebirths(): number
+	local rb = PlayerData:FindFirstChild("Rebirths")
+	return if rb and rb:IsA("ValueBase") then (rb :: any).Value else 0
+end
+
+function Fn.getPullUpBarLevel(): number
+	local level = PlayerData:FindFirstChild("PullUpBarLevel")
+	return if level then level.Value else 0
+end
+
+function Fn.getCurrentBenchXpPerSec(): number
+	local level = Fn.getPullUpBarLevel()
+	local levelCfg = Mod.PullUpBarConfig.Levels[level]
+	local baseXp = (levelCfg and levelCfg.XpPerSecond) or 0
+	if PullUpBarX2Active.Value then
+		return baseXp * Data.X2_MULTIPLIER
+	end
+	return baseXp
+end
+
+function Fn.getX2TelemetryLabel(): string
+	if not OnPullUpBar.Value then
+		return if Fn.isAuto2xActive() then "2x: Armed" else "2x: Idle"
+	end
+	local now = os.clock()
+	if PullUpBarX2Active.Value then
+		local remaining = math.max(0, Data.X2_DURATION - (now - Timers.x2ActivatedAt))
+		return string.format("2x ACTIVE (%.1fs)", remaining)
+	end
+	local x2Btn = Fn.getX2Button()
+	if x2Btn and x2Btn.Visible then
+		return "2x READY!"
+	end
+	local refTime = if Timers.x2EndedAt > Timers.benchMountedAt then Timers.x2EndedAt else Timers.benchMountedAt
+	local delayNeeded = if Timers.x2EndedAt > Timers.benchMountedAt then Data.X2_REAPPEAR_DELAY else Data.X2_FIRST_DELAY
+	if refTime > 0 then
+		local untilNext = math.max(0, delayNeeded - (now - refTime))
+		if untilNext > 0 then
+			return string.format("Next 2x: %.1fs", untilNext)
+		end
+	end
+	return "2x: Waiting"
+end
+
+function Fn.getThrowPrediction(): (string?, number?)
+	if typeof(Mod.ThrowConfig) ~= "table" then
+		return nil, nil
+	end
+	local power = 0
+	if typeof(Mod.ThrowPowerChoice) == "table" and typeof(Mod.ThrowPowerChoice.Get) == "function" then
+		local ok, val = pcall(Mod.ThrowPowerChoice.Get)
+		if ok and typeof(val) == "number" then
+			power = val
+		end
+	end
+	if power <= 0 then
+		for _, key in ipairs({ "ThrowPower", "Power", "Strength" }) do
+			local v = PlayerData:FindFirstChild(key)
+			if v and v:IsA("ValueBase") and typeof((v :: any).Value) == "number" then
+				power = (v :: any).Value
+				break
+			end
+		end
+	end
+	local okDist, landingStuds = pcall(Mod.ThrowConfig.GetLandingDistance, power, Data.PERFECT_SECTION)
+	local okArea, areaName = pcall(Mod.ThrowConfig.GetReachedArea, power)
+	local okLuck, luckMult = pcall(Mod.ThrowConfig.GetLuck, if okDist then landingStuds else 0)
+	if okArea and typeof(areaName) == "string" then
+		return areaName, if okLuck and typeof(luckMult) == "number" then luckMult else nil
+	end
+	return nil, nil
+end
+
+function Fn.updateOverviewStatus()
+	local worldTag = if Fn.isNightActive() then "Night" else "Day"
+	local activeEv = Fn.getActiveLiveEvent()
+	if activeEv then
+		worldTag ..= " (" .. activeEv .. ")"
+	end
+
+	local routine = "Idle"
+	if Fn.isLiveEventOverrideActive() then
+		routine = "Live Event (" .. tostring(activeEv) .. ")"
+	elseif Fn.isNightVendorActive() and State.vendorBusy then
+		routine = "Night Vendor"
+	elseif Fn.isThrowPhaseActive() then
+		routine = if Fn.isBenchFallbackActive() then "Throw (Bench Fallback)" else "Auto Throw + Skip"
+	elseif Fn.isRollPhaseActive() then
+		routine = "Auto Roll & Buy"
+	elseif Fn.isBenchPhaseActive() then
+		routine = "Auto Bench + 2x"
+	elseif State.autoBenchPressEnabled then
+		routine = "Manual 2x Armed"
+	end
+
+	Status.overview:Set(string.format(
+		"Cash: $%s | Lv %d | Rebirths: %d | %s | Mode: %s",
+		Fn.shortNum(Fn.getCash()),
+		Fn.getPlayerLevel(),
+		Fn.getPlayerRebirths(),
+		worldTag,
+		routine
+	))
+end
+
+function Fn.updateAfkStatus(detail: string?)
+	local stateStr
+	if Fn.isLiveEventOverrideActive() then
+		stateStr = State.pendingEventLabel or ("Event: " .. tostring(Fn.getActiveLiveEvent()))
+	elseif State.fullAfkEnabled then
+		stateStr = detail or ("Phase: " .. State.afkPhase)
+	else
+		stateStr = "Full AFK: OFF"
+	end
+	Status.afk:Set(string.format(
+		"%s | Rebirths: %d | AFK Claims: %d | Anti-AFK: %s",
+		stateStr,
+		Counts.rebirth,
+		Counts.claimedAfk,
+		if State.antiAfkEnabled then "ON" else "OFF"
+	))
+end
+
+function Fn.getBenchTargetPosition(): Vector3?
+	local barMarker = Fn.getPullUpBarMarker()
+	if barMarker then
+		local pos = barMarker.Position
+		return Vector3.new(pos.X, pos.Y + Data.BENCH_RING_Y_OFFSET, pos.Z)
+	end
+
+	local plot = Fn.getOwnPlot()
+	if plot then
+		local barFolder = plot:FindFirstChild("ClientPullUpBar")
+		if barFolder then
+			for _, model in ipairs(barFolder:GetChildren()) do
+				if model:IsA("Model") then
+					local mat = model:FindFirstChild("Mat")
+					if mat and mat:IsA("BasePart") then
+						return mat.Position
+					end
+					if model.PrimaryPart then
+						return model.PrimaryPart.Position
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function Fn.isInsideBenchTriggerRing(pos: Vector3): boolean
+	local barMarker = Fn.getPullUpBarMarker()
+	if barMarker then
+		return (pos - barMarker.Position).Magnitude <= (Data.BENCH_TRIGGER_RADIUS - 0.35)
+	end
+	local target = Fn.getBenchTargetPosition()
+	if target then
+		return (pos - target).Magnitude <= 3.5
+	end
+	return false
+end
+
+function Fn.updateBenchStatus()
+	local benchState
+	if Fn.isLiveEventOverrideActive() then
+		benchState = "Paused (Live Event)"
+	elseif Fn.isNightOverrideActive() then
+		benchState = "Paused (Night)"
+	elseif Fn.isBenchPhaseActive() or Fn.isBenchFallbackActive() then
+		benchState = if OnPullUpBar.Value then "Training" else "Walking to Ring"
+	elseif State.autoBenchPressEnabled then
+		benchState = if OnPullUpBar.Value then "Manual Bench" else "Paused (Other Task)"
+	else
+		benchState = "Disabled"
+	end
+
+	local xpPerSec = Fn.getCurrentBenchXpPerSec()
+	local x2Info = Fn.getX2TelemetryLabel()
+
+	local upgState = "OFF"
+	if Fn.isBenchUpgradeActive() then
+		local level = Fn.getPullUpBarLevel()
+		if level >= Mod.PullUpBarConfig.MAX_LEVEL then
+			upgState = "MAX"
+		elseif State.benchUpgradePhase then
+			upgState = State.benchUpgradePhase
+		else
+			local nextLevel = Mod.PullUpBarConfig.Levels[level + 1]
+			local cost = nextLevel and nextLevel.UpgradeCost or 0
+			local pct = if cost > 0 then math.min(100, math.floor((Fn.getCash() / cost) * 100)) else 100
+			upgState = string.format("Lv %d->%d (%d%%)", level, level + 1, pct)
+		end
+	end
+
+	Status.bench:Set(string.format(
+		"%s | %s XP/s | %s (%d clicks) | Upgrade: %s",
+		benchState,
+		Fn.shortNum(xpPerSec),
+		x2Info,
+		Counts.click,
+		upgState
+	))
+end
+
+function Fn.updatePetStatus(detail: string?)
+	if detail then
+		State.petActionLabel = detail
+	end
+	Status.pet:Set(string.format(
+		"%s | Equip: %s (%ds) | Sell <= $%s: %s | Sold: %d | Fused: %d",
+		State.petActionLabel,
+		if State.autoEquipBestPetsEnabled then "ON" else "OFF",
+		State.autoEquipInterval,
+		Fn.shortNum(State.maxPetSellValue),
+		if State.autoSellPetsEnabled then "ON" else "OFF",
+		Counts.soldPets,
+		Counts.fusedPets
+	))
+end
+
+function Fn.getRollStationPosition(): Vector3?
+	local plot = Fn.getOwnPlot()
+	local functional = Workspace:FindFirstChild("Functional")
+	local markers = functional and functional:FindFirstChild("BaseItemsSpawnCFrames")
+	local digits = plot and plot.Name:match("%d+")
+	local marker = digits and markers and markers:FindFirstChild(digits)
+	local rollMarker = marker and marker:FindFirstChild(Mod.FoodRollConfig.MARKER_NAME or "FoodRollCFrame")
+	if rollMarker and rollMarker:IsA("BasePart") then
+		return rollMarker.Position
+	end
+	return nil
+end
+
+function Fn.getDiscountedBalutPrice(basePrice: number): number
+	local discountVal = PlayerData:FindFirstChild("FoodRollDiscount")
+	local level = if discountVal and discountVal:IsA("ValueBase") then (discountVal :: any).Value else 1
+	return Mod.FoodRollConfig.GetPrice(basePrice, level)
+end
+
+function Fn.shouldBuyFood(food: any): boolean
+	if not food then
+		return false
+	end
+	if food.RobuxOnly or food.EventOnly or food.CreatorOnly or food.Hidden then
+		return false
+	end
+	if (food.Price or 0) <= 0 then
+		return false
+	end
+	if food.Name == Mod.FoodConfig.STARTER_FOOD and State.rollBuyMode ~= "Specific Balut" then
+		return false
+	end
+
+	if State.rollBuyMode == "All Affordable" then
+		return true
+	elseif State.rollBuyMode == "Specific Balut" then
+		return food.Name == State.targetBalutName
+	else
+		local minRank = Fn.getRarityRank(State.minBuyRarity)
+		local foodRank = Fn.getRarityRank(food.Rarity)
+		return foodRank >= minRank
+	end
+end
+
+function Fn.shouldBuyVendorFood(food: any): boolean
+	if not food then
+		return false
+	end
+	-- Hard block Robux / Event / Creator / Hidden / free
+	if food.RobuxOnly or food.EventOnly or food.CreatorOnly or food.Hidden then
+		return false
+	end
+	if (food.Price or 0) <= 0 then
+		return false
+	end
+	if State.vendorSoldOutItems[food.Name] then
+		return false
+	end
+
+	if State.vendorBuyMode == "All Affordable" then
+		return true
+	elseif State.vendorBuyMode == "Specific Balut" then
+		return food.Name == State.targetVendorBalutName
+	else
+		local minRank = Fn.getRarityRank(State.minVendorRarity)
+		local foodRank = Fn.getRarityRank(food.Rarity)
+		return foodRank >= minRank
+	end
+end
+
+function Fn.updateRollStatus(overrideLabel: string?)
+	local label = overrideLabel or State.pendingRollLabel
+	if not label then
+		if Fn.isLiveEventOverrideActive() then
+			label = "Paused (Live Event active)"
+		elseif Fn.isNightOverrideActive() then
+			label = "Paused (Night active)"
+		elseif not Fn.isRollPhaseActive() then
+			label = if Fn.isRollUpgradeActive() then "Upgrading roll stats (idle)" else "Disabled"
+		elseif Fn.isThrowPhaseActive() then
+			label = "Paused (Throw active)"
+		else
+			label = "Ready"
+		end
+	end
+	Status.roll:Set(string.format("%s | Rolls: %d | Bought: %d", label, Counts.roll, Counts.bought))
+end
+
+function Fn.updateVendorStatus(overrideLabel: string?)
+	local label = overrideLabel or State.pendingVendorLabel
+	if not label then
+		if not State.autoBuyVendorEnabled then
+			label = "Disabled"
+		elseif not Fn.isNightActive() then
+			label = "Waiting for Night..."
+		elseif State.vendorNightDone then
+			label = "Stock bought (done for tonight)"
+		else
+			label = "Checking in-stock items..."
+		end
+	end
+	Status.vendor:Set(string.format("%s | Bought: %d", label, Counts.vendorBought))
+end
+
+function Fn.getUpgradeTargetPosition(): Vector3?
+	local plot = Fn.getOwnPlot()
+	local setup = plot and plot:FindFirstChild("ClientPullUpBarSetup")
+	local pad = setup and setup:FindFirstChild("UpgradeBarPad")
+	local button = pad and pad:FindFirstChild("Button")
+	if button and button:IsA("BasePart") then
+		return button.Position
+	end
+
+	local barMarker = Fn.getPullUpBarMarker()
+	if barMarker then
+		return (barMarker.CFrame * CFrame.new(Data.BENCH_UPGRADE_OFFSET)).Position
+	end
+	return nil
+end
+
+function Fn.getUpgradeCost(): number?
+	local level = Fn.getPullUpBarLevel()
+	if level <= 0 or level >= Mod.PullUpBarConfig.MAX_LEVEL then
+		return nil
+	end
+	local nextLevel = Mod.PullUpBarConfig.Levels[level + 1]
+	return nextLevel and nextLevel.UpgradeCost or nil
+end
+
+function Fn.canAffordUpgrade(): boolean
+	local cost = Fn.getUpgradeCost()
+	return cost ~= nil and Fn.getCash() >= cost
+end
+
+function Fn.updateThrowStatus(stateLabel: string?)
+	Fn.syncSkipSetting()
+	local label = stateLabel or State.pendingThrowLabel
+	if not label then
+		if not Fn.isThrowPhaseActive() then
+			if Fn.isLiveEventOverrideActive() then
+				label = "Paused (Live Event)"
+			elseif Fn.isNightVendorActive() and State.vendorBusy then
+				label = "Paused (Night Vendor)"
+			else
+				label = "Disabled"
+			end
+		else
+			local isNight = Fn.isNightActive()
+			local modePrefix = if isNight
+				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
+				else string.format("[DAY: %s+] ", State.minDayThrowRarity)
+			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. " (Skip ON)"
+		end
+	end
+
+	local targetArea, predictedLuck = Fn.getThrowPrediction()
+	local targetStr = ""
+	if targetArea then
+		if predictedLuck then
+			targetStr = string.format(" | Target: %s (%.1fx)", targetArea, predictedLuck)
+		else
+			targetStr = " | Target: " .. targetArea
+		end
+	end
+
+	local lastStr = ""
+	if State.lastLandedLuck then
+		lastStr = string.format(" | Last: %.2fx%s", State.lastLandedLuck, if State.lastLandedRecord then " [NEW]" else "")
+	end
+
+	Status.throw:Set(string.format("%s | Throws: %d%s%s", label, Counts.throw, targetStr, lastStr))
+end
+
+function Fn.getDefaultConfigTable(): { [string]: any }
+	return {
+		autoLoadConfigEnabled = false,
+		fullAfkEnabled = false,
+		afkBenchSeconds = 60,
+		afkRollSeconds = 20,
+		afkThrowSeconds = 30,
+		autoClaimAfkRewardsEnabled = false,
+		autoLiveEventsEnabled = false,
+		autoRebirthEnabled = false,
+		noLevelUpShakeEnabled = true,
+		antiAfkEnabled = true,
+		autoBenchPressEnabled = false,
+		autoUpgradeBenchEnabled = false,
+		unlockBenchShiftEnabled = true,
+		rollBuyMode = "Minimum Rarity",
+		minBuyRarity = "Rare",
+		targetBalutName = Data.buyableBalutNames[1] or "Balut",
+		autoRollBuyEnabled = false,
+		autoUpgradeRollEnabled = false,
+		vendorBuyMode = "All Affordable",
+		minVendorRarity = "Rare",
+		targetVendorBalutName = Data.vendorBalutNames[1] or "Admin Balut",
+		autoBuyVendorEnabled = false,
+		autoThrowEnabled = false,
+		autoThrowAtNightEnabled = false,
+		reserveBalutRarity = "None (Throw All)",
+		throwBestAtNightEnabled = true,
+		minDayThrowRarity = "Common",
+		fallbackBenchWhenNoBalut = true,
+		autoEquipBestPetsEnabled = false,
+		autoEquipInterval = 25,
+		maxPetSellText = "5000",
+		protectMutatedPets = true,
+		minPetKeepRarity = "Mythic",
+		autoSellPetsEnabled = false,
+		autoFusePetsEnabled = false,
+		maxFuseRarity = "Legendary",
+	}
+end
+
+function Fn.buildConfigTable(): { [string]: any }
+	return {
+		autoLoadConfigEnabled = State.autoLoadConfigEnabled,
+		fullAfkEnabled = State.fullAfkEnabled,
+		afkBenchSeconds = State.afkBenchSeconds,
+		afkRollSeconds = State.afkRollSeconds,
+		afkThrowSeconds = State.afkThrowSeconds,
+		autoClaimAfkRewardsEnabled = State.autoClaimAfkRewardsEnabled,
+		autoLiveEventsEnabled = State.autoLiveEventsEnabled,
+		autoRebirthEnabled = State.autoRebirthEnabled,
+		noLevelUpShakeEnabled = State.noLevelUpShakeEnabled,
+		antiAfkEnabled = State.antiAfkEnabled,
+		autoBenchPressEnabled = State.autoBenchPressEnabled,
+		autoUpgradeBenchEnabled = State.autoUpgradeBenchEnabled,
+		unlockBenchShiftEnabled = State.unlockBenchShiftEnabled,
+		rollBuyMode = State.rollBuyMode,
+		minBuyRarity = State.minBuyRarity,
+		targetBalutName = State.targetBalutName,
+		autoRollBuyEnabled = State.autoRollBuyEnabled,
+		autoUpgradeRollEnabled = State.autoUpgradeRollEnabled,
+		vendorBuyMode = State.vendorBuyMode,
+		minVendorRarity = State.minVendorRarity,
+		targetVendorBalutName = State.targetVendorBalutName,
+		autoBuyVendorEnabled = State.autoBuyVendorEnabled,
+		autoThrowEnabled = State.autoThrowEnabled,
+		autoThrowAtNightEnabled = State.autoThrowAtNightEnabled,
+		reserveBalutRarity = State.reserveBalutRarity,
+		throwBestAtNightEnabled = State.throwBestAtNightEnabled,
+		minDayThrowRarity = State.minDayThrowRarity,
+		fallbackBenchWhenNoBalut = State.fallbackBenchWhenNoBalut,
+		autoEquipBestPetsEnabled = State.autoEquipBestPetsEnabled,
+		autoEquipInterval = State.autoEquipInterval,
+		maxPetSellText = State.maxPetSellText,
+		protectMutatedPets = State.protectMutatedPets,
+		minPetKeepRarity = State.minPetKeepRarity,
+		autoSellPetsEnabled = State.autoSellPetsEnabled,
+		autoFusePetsEnabled = State.autoFusePetsEnabled,
+		maxFuseRarity = State.maxFuseRarity,
+	}
+end
+
+function Fn.applyConfigTable(cfg: { [string]: any })
+	restoreExecutorIdentity()
+	local function setCtrl(ctrl: any, val: any)
+		if ctrl and typeof(ctrl.Set) == "function" then
+			pcall(function()
+				ctrl:Set(val)
+			end)
+		end
+	end
+	local function setDrop(drop: any, val: string)
+		if drop and typeof(drop.Set) == "function" then
+			pcall(function()
+				drop:Set({ val })
+			end)
+		end
+	end
+
+	if typeof(cfg.autoLoadConfigEnabled) == "boolean" then
+		State.autoLoadConfigEnabled = cfg.autoLoadConfigEnabled
+		setCtrl(UI.controls.autoLoadConfigToggle, State.autoLoadConfigEnabled)
+	end
+	if typeof(cfg.fullAfkEnabled) == "boolean" then
+		State.fullAfkEnabled = cfg.fullAfkEnabled
+		State.afkPhase = if State.fullAfkEnabled then "Bench" else "Idle"
+		setCtrl(UI.controls.fullAfkToggle, State.fullAfkEnabled)
+	end
+	if typeof(cfg.afkBenchSeconds) == "number" then
+		State.afkBenchSeconds = cfg.afkBenchSeconds
+		setCtrl(UI.controls.benchDurationSlider, State.afkBenchSeconds)
+	end
+	if typeof(cfg.afkRollSeconds) == "number" then
+		State.afkRollSeconds = cfg.afkRollSeconds
+		setCtrl(UI.controls.rollDurationSlider, State.afkRollSeconds)
+	end
+	if typeof(cfg.afkThrowSeconds) == "number" then
+		State.afkThrowSeconds = cfg.afkThrowSeconds
+		setCtrl(UI.controls.throwDurationSlider, State.afkThrowSeconds)
+	end
+	if typeof(cfg.autoClaimAfkRewardsEnabled) == "boolean" then
+		State.autoClaimAfkRewardsEnabled = cfg.autoClaimAfkRewardsEnabled
+		setCtrl(UI.controls.autoClaimAfkRewardsToggle, State.autoClaimAfkRewardsEnabled)
+	end
+	if typeof(cfg.autoLiveEventsEnabled) == "boolean" then
+		State.autoLiveEventsEnabled = cfg.autoLiveEventsEnabled
+		setCtrl(UI.controls.autoLiveEventsToggle, State.autoLiveEventsEnabled)
+	end
+	if typeof(cfg.autoRebirthEnabled) == "boolean" then
+		State.autoRebirthEnabled = cfg.autoRebirthEnabled
+		setCtrl(UI.controls.autoRebirthToggle, State.autoRebirthEnabled)
+	end
+	if typeof(cfg.noLevelUpShakeEnabled) == "boolean" then
+		State.noLevelUpShakeEnabled = cfg.noLevelUpShakeEnabled
+		setCtrl(UI.controls.noLevelUpShakeToggle, State.noLevelUpShakeEnabled)
+	end
+	if typeof(cfg.antiAfkEnabled) == "boolean" then
+		State.antiAfkEnabled = cfg.antiAfkEnabled
+		setCtrl(UI.controls.antiAfkToggle, State.antiAfkEnabled)
+	end
+	if typeof(cfg.autoBenchPressEnabled) == "boolean" then
+		State.autoBenchPressEnabled = cfg.autoBenchPressEnabled
+		setCtrl(UI.controls.autoBenchPressToggle, State.autoBenchPressEnabled)
+	elseif typeof(cfg.autoClickEnabled) == "boolean" then
+		State.autoBenchPressEnabled = cfg.autoClickEnabled
+		setCtrl(UI.controls.autoBenchPressToggle, State.autoBenchPressEnabled)
+	end
+	if typeof(cfg.autoUpgradeBenchEnabled) == "boolean" then
+		State.autoUpgradeBenchEnabled = cfg.autoUpgradeBenchEnabled
+		setCtrl(UI.controls.autoUpgradeBenchToggle, State.autoUpgradeBenchEnabled)
+	end
+	if typeof(cfg.unlockBenchShiftEnabled) == "boolean" then
+		State.unlockBenchShiftEnabled = cfg.unlockBenchShiftEnabled
+		setCtrl(UI.controls.unlockBenchShiftToggle, State.unlockBenchShiftEnabled)
+	end
+	if typeof(cfg.rollBuyMode) == "string" then
+		State.rollBuyMode = cfg.rollBuyMode
+		setDrop(UI.dropdowns.rollBuyModeDropdown, State.rollBuyMode)
+	end
+	if typeof(cfg.minBuyRarity) == "string" then
+		State.minBuyRarity = cfg.minBuyRarity
+		setDrop(UI.dropdowns.minBuyRarityDropdown, State.minBuyRarity)
+	end
+	if typeof(cfg.targetBalutName) == "string" then
+		State.targetBalutName = cfg.targetBalutName
+		setDrop(UI.dropdowns.targetBalutDropdown, State.targetBalutName)
+	end
+	if typeof(cfg.autoRollBuyEnabled) == "boolean" then
+		State.autoRollBuyEnabled = cfg.autoRollBuyEnabled
+		State.pendingRollLabel = nil
+		setCtrl(UI.controls.autoRollBuyToggle, State.autoRollBuyEnabled)
+	end
+	if typeof(cfg.autoUpgradeRollEnabled) == "boolean" then
+		State.autoUpgradeRollEnabled = cfg.autoUpgradeRollEnabled
+		setCtrl(UI.controls.autoUpgradeRollToggle, State.autoUpgradeRollEnabled)
+	end
+	if typeof(cfg.vendorBuyMode) == "string" then
+		State.vendorBuyMode = cfg.vendorBuyMode
+		setDrop(UI.dropdowns.vendorBuyModeDropdown, State.vendorBuyMode)
+	end
+	if typeof(cfg.minVendorRarity) == "string" then
+		State.minVendorRarity = cfg.minVendorRarity
+		setDrop(UI.dropdowns.minVendorRarityDropdown, State.minVendorRarity)
+	end
+	if typeof(cfg.targetVendorBalutName) == "string" then
+		State.targetVendorBalutName = cfg.targetVendorBalutName
+		setDrop(UI.dropdowns.targetVendorBalutDropdown, State.targetVendorBalutName)
+	end
+	if typeof(cfg.autoBuyVendorEnabled) == "boolean" then
+		State.autoBuyVendorEnabled = cfg.autoBuyVendorEnabled
+		if not State.autoBuyVendorEnabled then
+			State.vendorBusy = false
+		else
+			Fn.resetVendorSession("toggle_" .. tostring(math.floor(os.clock())))
+		end
+		State.pendingVendorLabel = nil
+		setCtrl(UI.controls.autoBuyVendorToggle, State.autoBuyVendorEnabled)
+	end
+	if typeof(cfg.autoThrowEnabled) == "boolean" then
+		State.autoThrowEnabled = cfg.autoThrowEnabled
+		State.pendingThrowLabel = nil
+		setCtrl(UI.controls.autoThrowToggle, State.autoThrowEnabled)
+	end
+	if typeof(cfg.autoThrowAtNightEnabled) == "boolean" then
+		State.autoThrowAtNightEnabled = cfg.autoThrowAtNightEnabled
+		State.pendingThrowLabel = nil
+		setCtrl(UI.controls.autoThrowAtNightToggle, State.autoThrowAtNightEnabled)
+	end
+	if typeof(cfg.reserveBalutRarity) == "string" then
+		State.reserveBalutRarity = cfg.reserveBalutRarity
+		setDrop(UI.dropdowns.reserveBalutRarityDropdown, State.reserveBalutRarity)
+	end
+	if typeof(cfg.throwBestAtNightEnabled) == "boolean" then
+		State.throwBestAtNightEnabled = cfg.throwBestAtNightEnabled
+		setCtrl(UI.controls.throwBestAtNightToggle, State.throwBestAtNightEnabled)
+	end
+	if typeof(cfg.minDayThrowRarity) == "string" then
+		State.minDayThrowRarity = cfg.minDayThrowRarity
+		setDrop(UI.dropdowns.minDayThrowRarityDropdown, State.minDayThrowRarity)
+	end
+	if typeof(cfg.fallbackBenchWhenNoBalut) == "boolean" then
+		State.fallbackBenchWhenNoBalut = cfg.fallbackBenchWhenNoBalut
+		setCtrl(UI.controls.fallbackBenchToggle, State.fallbackBenchWhenNoBalut)
+	end
+	if typeof(cfg.autoEquipBestPetsEnabled) == "boolean" then
+		State.autoEquipBestPetsEnabled = cfg.autoEquipBestPetsEnabled
+		State.petsDirty = true
+		setCtrl(UI.controls.autoEquipBestPetsToggle, State.autoEquipBestPetsEnabled)
+	end
+	if typeof(cfg.autoEquipInterval) == "number" then
+		State.autoEquipInterval = cfg.autoEquipInterval
+		setCtrl(UI.controls.autoEquipIntervalSlider, State.autoEquipInterval)
+	end
+	if typeof(cfg.maxPetSellText) == "string" then
+		local parsed = Fn.parseSuffixNumber(cfg.maxPetSellText)
+		if parsed then
+			State.maxPetSellText = cfg.maxPetSellText
+			State.maxPetSellValue = parsed
+			setCtrl(UI.controls.maxPetSellInput, State.maxPetSellText)
+		end
+	elseif typeof(cfg.maxPetSellValue) == "number" then
+		State.maxPetSellValue = cfg.maxPetSellValue
+		State.maxPetSellText = Fn.shortNum(State.maxPetSellValue)
+		setCtrl(UI.controls.maxPetSellInput, State.maxPetSellText)
+	end
+	if typeof(cfg.protectMutatedPets) == "boolean" then
+		State.protectMutatedPets = cfg.protectMutatedPets
+		setCtrl(UI.controls.protectMutatedToggle, State.protectMutatedPets)
+	end
+	if typeof(cfg.minPetKeepRarity) == "string" then
+		State.minPetKeepRarity = cfg.minPetKeepRarity
+		setDrop(UI.dropdowns.minPetKeepRarityDropdown, State.minPetKeepRarity)
+	end
+	if typeof(cfg.autoSellPetsEnabled) == "boolean" then
+		State.autoSellPetsEnabled = cfg.autoSellPetsEnabled
+		setCtrl(UI.controls.autoSellPetsToggle, State.autoSellPetsEnabled)
+	end
+	if typeof(cfg.autoFusePetsEnabled) == "boolean" then
+		State.autoFusePetsEnabled = cfg.autoFusePetsEnabled
+		setCtrl(UI.controls.autoFusePetsToggle, State.autoFusePetsEnabled)
+	end
+	if typeof(cfg.maxFuseRarity) == "string" then
+		State.maxFuseRarity = cfg.maxFuseRarity
+		setDrop(UI.dropdowns.maxFuseRarityDropdown, State.maxFuseRarity)
+	end
+
+	Fn.syncNoShakeEffects()
+	Fn.enforceBenchShiftUnlock()
+	Fn.syncSkipSetting()
+	Fn.updateOverviewStatus()
+	Fn.updateAfkStatus()
+	Fn.updateBenchStatus()
+	Fn.updateRollStatus()
+	Fn.updateVendorStatus()
+	Fn.updateThrowStatus()
+	Fn.updatePetStatus()
+end
+
+function Fn.saveConfig(): boolean
+	restoreExecutorIdentity()
+	if typeof(writefile) ~= "function" then
+		Status.config:Set("writefile not supported")
+		return false
+	end
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(Fn.buildConfigTable())
+	end)
+	if not ok or not encoded then
+		Status.config:Set("Encode failed")
+		return false
+	end
+	local wrote = pcall(writefile, CONFIG_FILE, encoded)
+	if wrote then
+		Status.config:Set("Saved to " .. CONFIG_FILE)
+		notify("Config Saved", "Saved settings to " .. CONFIG_FILE, 2.5)
+		return true
+	end
+	Status.config:Set("Save failed")
+	return false
+end
+
+function Fn.loadConfig(silent: boolean?): boolean
+	restoreExecutorIdentity()
+	if typeof(readfile) ~= "function" then
+		if not silent then
+			Status.config:Set("readfile not supported")
+		end
+		return false
+	end
+	local exists = true
+	if typeof(isfile) == "function" then
+		local okExists, resExists = pcall(isfile, CONFIG_FILE)
+		exists = okExists and resExists == true
+	end
+	if not exists then
+		if not silent then
+			Status.config:Set("No saved config found")
+		end
+		return false
+	end
+	local okRead, raw = pcall(readfile, CONFIG_FILE)
+	if not okRead or typeof(raw) ~= "string" or raw == "" then
+		if not silent then
+			Status.config:Set("Read failed")
+		end
+		return false
+	end
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not okDecode or typeof(decoded) ~= "table" then
+		if not silent then
+			Status.config:Set("Invalid config JSON")
+		end
+		return false
+	end
+	Fn.applyConfigTable(decoded)
+	Status.config:Set(if silent then "Auto-loaded " .. CONFIG_FILE else "Loaded " .. CONFIG_FILE)
+	if not silent then
+		notify("Config Loaded", "Loaded settings from " .. CONFIG_FILE, 2.5)
+	end
+	return true
+end
+
+function Fn.resolveClickBox(obj: GuiObject): GuiObject
+	local current: GuiObject = obj
+	local parent = current.Parent
+	while parent and parent:IsA("GuiObject") do
+		if parent:IsA("GuiButton") then
+			return parent
+		end
+		if parent.AbsoluteSize.X > 120 and parent.AbsoluteSize.X < 280 and parent.AbsoluteSize.Y > 24 and parent.AbsoluteSize.Y < 130 then
+			current = parent
+		end
+		parent = parent.Parent
+	end
+	return current
+end
+
+function Fn.fireGuiButton(obj: GuiObject)
+	local clickObj = Fn.resolveClickBox(obj)
+
+	for _, candidate in ipairs({ clickObj, obj }) do
+		if candidate:IsA("GuiButton") then
+			if typeof(firesignal) == "function" then
+				pcall(firesignal, candidate.Activated)
+				pcall(firesignal, candidate.MouseButton1Click)
+				pcall(firesignal, candidate.MouseButton1Down)
+				pcall(firesignal, candidate.MouseButton1Up)
+			end
+			if typeof(getconnections) == "function" then
+				for _, sig in ipairs({ candidate.Activated, candidate.MouseButton1Click, candidate.MouseButton1Down, candidate.MouseButton1Up }) do
+					for _, conn in ipairs(getconnections(sig)) do
+						if conn.Function then
+							task.spawn(conn.Function)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local pos = clickObj.AbsolutePosition
+	local size = clickObj.AbsoluteSize
+	if size.X > 0 and size.Y > 0 then
+		local inset = GuiService:GetGuiInset()
+		local cx = pos.X + size.X * 0.5 + inset.X
+		local cy = pos.Y + size.Y * 0.5 + inset.Y
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+			task.wait(0.03)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+		end)
+	end
+end
+
+function Fn.clickGuiTarget(target: GuiObject)
+	if target:IsA("GuiButton") then
+		Fn.fireGuiButton(target)
+		return
+	end
+	for _, desc in ipairs(target:GetDescendants()) do
+		if desc:IsA("GuiButton") and desc.Visible then
+			Fn.fireGuiButton(desc)
+			return
+		end
+	end
+	Fn.fireGuiButton(target)
+end
+
+function Fn.pressEggHatchContinue()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local eggGui = playerGui and playerGui:FindFirstChild("EggHatch")
+	if not eggGui or not eggGui:IsA("ScreenGui") or not eggGui.Enabled then
+		return
+	end
+
+	local press = eggGui:FindFirstChild("Press")
+	if press and press:IsA("GuiObject") then
+		Fn.clickGuiTarget(press)
+	end
+end
+
+function Fn.pickBestBalutTool(): Tool?
+	local character = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local bestTool: Tool? = nil
+	local bestScore = -math.huge
+	local bestRank = -1
+
+	local isNight = Fn.isNightActive()
+	local minDayRank = if not isNight
+		then Fn.getRarityRank(State.minDayThrowRarity)
+		else nil
+	local ignoreReserve = isNight and State.throwBestAtNightEnabled
+	local reserveRank = if ignoreReserve or State.reserveBalutRarity == "None (Throw All)"
+		then nil
+		else Fn.getRarityRank(State.reserveBalutRarity)
+
+	for _, container in { character, backpack } do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") and child:GetAttribute("SeedTool") then
+					local foodName = child:GetAttribute("FoodName")
+					if typeof(foodName) == "string" then
+						local rarity = Data.foodRarityMap[foodName] or "Common"
+						local rank = Fn.getRarityRank(rarity)
+						local passesMinDay = (not minDayRank) or (rank >= minDayRank)
+						local passesReserve = (not reserveRank) or (rank < reserveRank)
+						if passesMinDay and passesReserve then
+							local score = Data.foodScoreMap[foodName] or (rank * 10000000)
+							if score > bestScore or (score == bestScore and rank > bestRank) then
+								bestScore = score
+								bestRank = rank
+								bestTool = child
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestTool
+end
+
+function Fn.handleRevealChoicesUi()
+	local now = os.clock()
+	if now - Timers.revealClick < 0.35 then
+		return
+	end
+
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local wantThrowAgain = Fn.isThrowPhaseActive() and (Fn.pickBestBalutTool() ~= nil)
+	local targetAction = if wantThrowAgain then "THROW AGAIN" else "GO BACK"
+	local targetNodeName = if wantThrowAgain then "ThrowAgain" else "GoBack"
+
+	local throwGui = playerGui:FindFirstChild("ThrowGui")
+	local choices = throwGui and throwGui:FindFirstChild("Choices")
+	if choices and choices:IsA("GuiObject") and choices.Visible then
+		local node = choices:FindFirstChild(targetNodeName) or choices:FindFirstChild("GoBack")
+		if node and node:IsA("GuiObject") and node.Visible then
+			Timers.revealClick = now
+			Fn.clickGuiTarget(node)
+			return
+		end
+	end
+
+	for _, screenGui in ipairs(playerGui:GetChildren()) do
+		if screenGui:IsA("ScreenGui") and screenGui.Enabled and screenGui.Name ~= "Rayfield" then
+			for _, desc in ipairs(screenGui:GetDescendants()) do
+				if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible then
+					local upperText = string.upper(desc.Text or "")
+					if upperText == targetAction or upperText == "GO BACK" then
+						local allVisible = true
+						local p = desc.Parent
+						while p and p ~= screenGui do
+							if p:IsA("GuiObject") and not p.Visible then
+								allVisible = false
+								break
+							end
+							p = p.Parent
+						end
+						if allVisible then
+							Timers.revealClick = now
+							Fn.clickGuiTarget(desc)
+							return
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+function Fn.tryClickX2()
+	if not Fn.isAuto2xActive() then
+		return
+	end
+	if not OnPullUpBar.Value or PullUpBarX2Active.Value then
+		return
+	end
+
+	local x2Button = Fn.getX2Button()
+	if not x2Button or not x2Button.Visible then
+		return
+	end
+
+	local now = os.clock()
+	local minRetry = math.max(0.22, Data.X2_RETRY_DELAY - Data.X2_COOLDOWN_TOLERANCE - 0.15)
+	if now - Timers.trigger < minRetry then
+		return
+	end
+
+	Timers.trigger = now
+	Counts.click += 1
+	Mod.RequestX2:FireServer()
+	Fn.updateBenchStatus()
+end
+
+function Fn.ensureButtonHooked()
+	local x2Button = Fn.getX2Button()
+	if x2Button and x2Button ~= State.hookedButton then
+		State.hookedButton = x2Button
+		trackConnection(x2Button:GetPropertyChangedSignal("Visible"), function()
+			Fn.updateBenchStatus()
+			if x2Button.Visible then
+				Fn.tryClickX2()
+			end
+		end)
+	end
+end
+
+function Fn.getThrowPad(): BasePart?
+	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.GetPad) == "function" then
+		local ok, pad = pcall(Mod.ThrowWorld.GetPad)
+		if ok and pad and pad:IsA("BasePart") then
+			return pad
+		end
+	end
+	local functional = Workspace:FindFirstChild("Functional")
+	local pad = functional and functional:FindFirstChild(Mod.ThrowConfig.PAD_NAME or "ThrowPad")
+	if pad and pad:IsA("BasePart") then
+		return pad
+	end
+	return nil
+end
+
+function Fn.getThrowLineDirection(pad: BasePart): Vector3
+	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.LineDirection) == "function" then
+		local ok, dir = pcall(Mod.ThrowWorld.LineDirection, pad)
+		if ok and typeof(dir) == "Vector3" then
+			return dir
+		end
+	end
+	return pad.CFrame.LookVector
+end
+
+function Fn.getThrowPadRearmPoint(pad: BasePart): Vector3
+	local dir = Fn.getThrowLineDirection(pad)
+	local backOffset = (pad.Size.Z * 0.5) + 3.5
+	return pad.Position - dir * backOffset
+end
+
+function Fn.isOnPad(pad: BasePart, pos: Vector3): boolean
+	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.IsOnPad) == "function" then
+		local ok, onPad = pcall(Mod.ThrowWorld.IsOnPad, pad, pos)
+		if ok and typeof(onPad) == "boolean" then
+			return onPad
+		end
+	end
+	local rel = pad.CFrame:PointToObjectSpace(pos)
+	return math.abs(rel.X) <= pad.Size.X / 2
+		and math.abs(rel.Z) <= pad.Size.Z / 2
+		and rel.Y >= 0
+		and rel.Y <= pad.Size.Y / 2 + 10
+end
+
+function Fn.findVendorRoot(): (BasePart?, ProximityPrompt?)
+	local promptName = Mod.NightMarketConfig.PROMPT_NAME or "VendorPrompt"
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		local ok, isPrompt = pcall(function()
+			return obj:IsA("ProximityPrompt") and obj.Name == promptName
+		end)
+		if ok and isPrompt then
+			local parent = obj.Parent
+			if parent and parent:IsA("BasePart") then
+				return parent, obj
+			elseif parent and parent:IsA("Model") then
+				local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+				return root, obj
+			end
+		end
+	end
+	return nil, nil
+end
+
+function Fn.findStationTarget(kind: "fuse" | "sell"): (BasePart?, ProximityPrompt?)
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local rootPos = if root then root.Position else Vector3.zero
+
+	if kind == "sell" then
+		local hitboxTag = (typeof(Mod.Tags) == "table" and Mod.Tags.SellAnimalsHitbox) or "SellAnimalsHitbox"
+		local promptTag = (typeof(Mod.Tags) == "table" and Mod.Tags.SellAnimalsPrompt) or "SellAnimalsPrompt"
+
+		local closestHitbox: BasePart? = nil
+		local closestDist = math.huge
+		for _, inst in ipairs(CollectionService:GetTagged(hitboxTag)) do
+			if inst:IsA("BasePart") then
+				local d = (inst.Position - rootPos).Magnitude
+				if d < closestDist then
+					closestDist = d
+					closestHitbox = inst
+				end
+			end
+		end
+
+		local closestPrompt: ProximityPrompt? = nil
+		local closestPromptPart: BasePart? = nil
+		local closestPromptDist = math.huge
+		for _, inst in ipairs(CollectionService:GetTagged(promptTag)) do
+			if inst:IsA("ProximityPrompt") then
+				local parent = inst.Parent
+				local part = if parent and parent:IsA("BasePart")
+					then parent
+					elseif parent and parent:IsA("Model") then (parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart"))
+					else nil
+				if part then
+					local d = (part.Position - rootPos).Magnitude
+					if d < closestPromptDist then
+						closestPromptDist = d
+						closestPrompt = inst
+						closestPromptPart = part
+					end
+				end
+			end
+		end
+
+		if closestHitbox then
+			return closestHitbox, closestPrompt
+		end
+		if closestPromptPart then
+			return closestPromptPart, closestPrompt
+		end
+	end
+
+	local functional = Workspace:FindFirstChild("Functional")
+	local openFrames = functional and functional:FindFirstChild("OpenFrames")
+
+	if openFrames then
+		if kind == "fuse" then
+			local exact = openFrames:FindFirstChild(Data.FUSE_STATION_NAME)
+			if exact and exact:IsA("BasePart") then
+				return exact, exact:FindFirstChildWhichIsA("ProximityPrompt", true)
+			end
+		end
+		for _, child in ipairs(openFrames:GetChildren()) do
+			local lower = string.lower(child.Name)
+			if (kind == "fuse" and lower:find("fuse")) or (kind == "sell" and lower:find("sell")) then
+				local part = if child:IsA("BasePart")
+					then child
+					elseif child:IsA("Model") then (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart"))
+					else nil
+				if part then
+					return part, part:FindFirstChildWhichIsA("ProximityPrompt", true)
+				end
+			end
+		end
+	end
+
+	local bestPart: BasePart? = nil
+	local bestPrompt: ProximityPrompt? = nil
+	local bestScore = -1
+
+	local function matchesKind(text: string): number
+		local lower = string.lower(text)
+		if lower:find("food") or lower:find("balut") or lower:find("night") or lower:find("vendor") or lower:find("robux") then
+			return 0
+		end
+		if kind == "fuse" then
+			if lower:find("fuse") or lower:find("fusion") then
+				return 3
+			end
+			if lower:find("combin") or lower:find("evolv") or lower:find("craft") then
+				return 2
+			end
+		else
+			if lower:find("sell") then
+				return 3
+			end
+			if lower:find("merchant") or lower:find("trader") then
+				return 2
+			end
+		end
+		return 0
+	end
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		pcall(function()
+			if obj:IsA("ProximityPrompt") then
+				local score = math.max(
+					matchesKind(obj.Name),
+					matchesKind(obj.ActionText or ""),
+					matchesKind(obj.ObjectText or "")
+				)
+				if obj.Parent then
+					score = math.max(score, matchesKind(obj.Parent.Name))
+				end
+				if score > bestScore then
+					local parent = obj.Parent
+					local part = if parent and parent:IsA("BasePart")
+						then parent
+						elseif parent and parent:IsA("Model") then (parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart"))
+						else nil
+					if part then
+						bestScore = score
+						bestPart = part
+						bestPrompt = obj
+					end
+				end
+			elseif obj:IsA("BasePart") then
+				local score = matchesKind(obj.Name)
+				if obj.Parent then
+					score = math.max(score, matchesKind(obj.Parent.Name))
+				end
+				if score > bestScore then
+					bestScore = score
+					bestPart = obj
+					bestPrompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+				end
+			end
+		end)
+	end
+
+	return bestPart, bestPrompt
+end
+
+function Fn.callRemoteDef(def: any, ...): (boolean, any)
+	if not def or typeof(def.Name) ~= "string" then
+		return false, nil
+	end
+	local rf = NetFolder:FindFirstChild("RF/" .. def.Name)
+	if rf and rf:IsA("RemoteFunction") then
+		return pcall(rf.InvokeServer, rf, ...)
+	end
+	local re = NetFolder:FindFirstChild("RE/" .. def.Name)
+	if re and re:IsA("RemoteEvent") then
+		local args = { ... }
+		local ok = pcall(function()
+			re:FireServer(table.unpack(args))
+		end)
+		return ok, nil
+	end
+	local args = { ... }
+	return pcall(function()
+		return Mod.NetModule:Invoke(def.Name, table.unpack(args))
+	end)
+end
+
+function Fn.invokeRemoteByName(remoteName: string, ...): (boolean, any)
+	local args = { ... }
+	local okMod, resMod = pcall(function()
+		return Mod.NetModule:Invoke(remoteName, table.unpack(args))
+	end)
+	if okMod then
+		return true, resMod
+	end
+	local rf = NetFolder:FindFirstChild("RF/" .. remoteName)
+	if rf and rf:IsA("RemoteFunction") then
+		return pcall(rf.InvokeServer, rf, table.unpack(args))
+	end
+	local re = NetFolder:FindFirstChild("RE/" .. remoteName)
+	if re and re:IsA("RemoteEvent") then
+		local ok = pcall(function()
+			re:FireServer(table.unpack(args))
+		end)
+		return ok, nil
+	end
+	return false, nil
+end
+
+function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
+	local candidates: { string } = {}
+	local seen: { [string]: boolean } = {}
+
+	local function addName(name: any)
+		if typeof(name) == "string" and name ~= "" and not seen[name] then
+			if NetFolder:FindFirstChild("RF/" .. name) or NetFolder:FindFirstChild("RE/" .. name) then
+				seen[name] = true
+				table.insert(candidates, name)
+			end
+		end
+	end
+
+	if kind == "fuse" then
+		local fuseCfg = Mod.RemoteConfig.Fuse
+		if typeof(fuseCfg) == "table" and typeof(fuseCfg.FusePets) == "table" then
+			addName(fuseCfg.FusePets.Name)
+		end
+	else
+		local invCfg = Mod.RemoteConfig.Inventory
+		if typeof(invCfg) == "table" and typeof(invCfg.SellSelected) == "table" then
+			addName(invCfg.SellSelected.Name)
+		end
+		local animCfg = Mod.RemoteConfig.Animals
+		if typeof(animCfg) == "table" then
+			for _, key in ipairs({ "SellSelected", "SellAnimals", "SellAnimal", "SellPets", "SellPet", "Sell" }) do
+				if typeof(animCfg[key]) == "table" then
+					addName(animCfg[key].Name)
+				end
+			end
+		end
+	end
+
+	local function walkRemoteConfig(tbl: any, depth: number)
+		if typeof(tbl) ~= "table" or depth > 5 then
+			return
+		end
+		for k, v in pairs(tbl) do
+			local lk = string.lower(tostring(k))
+			if typeof(v) == "table" then
+				if typeof(v.Name) == "string" then
+					local ln = string.lower(v.Name)
+					if kind == "fuse" then
+						if lk:find("fuse") or lk:find("combine") or lk:find("merge") or lk:find("craft") or lk:find("evolv")
+							or ln:find("fuse") or ln:find("combine") or ln:find("merge") or ln:find("craft") or ln:find("evolv") then
+							addName(v.Name)
+						end
+					else
+						if (lk:find("sell") or ln:find("sell")) and not lk:find("food") and not lk:find("balut") and not ln:find("food") and not ln:find("balut") then
+							addName(v.Name)
+						end
+					end
+				end
+				walkRemoteConfig(v, depth + 1)
+			elseif typeof(v) == "string" then
+				local lv = string.lower(v)
+				if kind == "fuse" then
+					if lk:find("fuse") or lv:find("fuse") or lk:find("combine") or lv:find("combine") then
+						addName(v)
+					end
+				else
+					if (lk:find("sell") or lv:find("sell")) and not lk:find("food") and not lv:find("food") and not lk:find("balut") and not lv:find("balut") then
+						addName(v)
+					end
+				end
+			end
+		end
+	end
+
+	walkRemoteConfig(Mod.RemoteConfig, 1)
+
+	for _, child in ipairs(NetFolder:GetChildren()) do
+		local stripped = child.Name:gsub("^R[FE]/", "")
+		local lower = string.lower(stripped)
+		if kind == "fuse" then
+			if lower:find("fuse") or lower:find("combine") or lower:find("merge") or lower:find("craft") or lower:find("evolv") then
+				addName(stripped)
+			end
+		else
+			if lower:find("sell") and not lower:find("food") and not lower:find("balut") then
+				addName(stripped)
+			end
+		end
+	end
+
+	return candidates
+end
+
+function Fn.countRemainingPetIds(ids: { string }): number
+	local lookup: { [string]: boolean } = {}
+	for _, id in ipairs(ids) do
+		lookup[id] = true
+	end
+	local remaining = 0
+	for _, pet in ipairs(Fn.collectPlayerPets()) do
+		if lookup[pet.id] then
+			remaining += 1
+		end
+	end
+	return remaining
+end
+
+function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
+	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() then
+		return false
+	end
+	local stationPart = Fn.findStationTarget(kind)
+	if not stationPart then
+		return false
+	end
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not (humanoid and root and humanoid.Health > 0) then
+		return false
+	end
+
+	local requiredRange = if kind == "fuse" then Data.FUSE_STATION_RANGE else Data.SELL_STATION_RANGE
+	if (root.Position - stationPart.Position).Magnitude <= requiredRange then
+		return true
+	end
+
+	State.petStationBusy = true
+	Fn.updatePetStatus(if kind == "fuse" then "Walking to Fuse station..." else "Walking to Sell booth...")
+
+	if OnPullUpBar.Value then
+		Mod.StopTraining:FireServer()
+		task.wait(0.45)
+	end
+
+	local deadline = os.clock() + 8
+	while isAlive() and os.clock() < deadline and not Fn.isThrowPhaseActive() and not Fn.isLiveEventOverrideActive() do
+		character = LocalPlayer.Character
+		humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if not (humanoid and root and humanoid.Health > 0) then
+			break
+		end
+		if (root.Position - stationPart.Position).Magnitude <= requiredRange then
+			break
+		end
+		humanoid:MoveTo(stationPart.Position)
+		task.wait(0.25)
+	end
+
+	State.petStationBusy = false
+	return root ~= nil and (root.Position - stationPart.Position).Magnitude <= requiredRange
+end
+
+function Fn.executePetBatchAction(
+	kind: "fuse" | "sell",
+	batch: { string },
+	allowSingleFallback: boolean
+): (boolean, number)
+	if #batch == 0 then
+		return false, 0
+	end
+
+	local cacheKey = if kind == "fuse" then "resolvedFuseMethod" else "resolvedSellMethod"
+	local cached = (State :: any)[cacheKey]
+
+	local function buildSetMap(ids: { string }): { [string]: boolean }
+		local map: { [string]: boolean } = {}
+		for _, id in ipairs(ids) do
+			map[id] = true
+		end
+		return map
+	end
+
+	local function trySend(remoteName: string, mode: string, targetIds: { string }): (boolean, number)
+		local beforeCount = Fn.countRemainingPetIds(targetIds)
+		if beforeCount == 0 then
+			return false, 0
+		end
+
+		local ok, res
+		if mode == "array" then
+			ok, res = Fn.invokeRemoteByName(remoteName, table.clone(targetIds))
+		elseif mode == "unpack" then
+			ok, res = Fn.invokeRemoteByName(remoteName, table.unpack(targetIds))
+		elseif mode == "set_map" then
+			ok, res = Fn.invokeRemoteByName(remoteName, buildSetMap(targetIds))
+		elseif mode == "dict_animals" then
+			ok, res = Fn.invokeRemoteByName(remoteName, { AnimalIds = table.clone(targetIds) })
+		elseif mode == "dict_ids" then
+			ok, res = Fn.invokeRemoteByName(remoteName, { ids = table.clone(targetIds) })
+		elseif mode == "single" then
+			for _, singleId in ipairs(targetIds) do
+				Fn.invokeRemoteByName(remoteName, singleId)
+				task.wait(0.06)
+			end
+			ok = true
+		else
+			return false, 0
+		end
+
+		if not ok or res == false then
+			return false, 0
+		end
+
+		task.wait(0.2)
+		local afterCount = Fn.countRemainingPetIds(targetIds)
+		local removed = beforeCount - afterCount
+		if removed > 0 then
+			return true, removed
+		end
+		return false, 0
+	end
+
+	if cached then
+		local ok, count = trySend(cached.remoteName, cached.mode, batch)
+		if ok and count > 0 then
+			return true, count
+		end
+		(State :: any)[cacheKey] = nil
+	end
+
+	local remotes = Fn.findCandidateRemotes(kind)
+	if #remotes == 0 then
+		return false, 0
+	end
+
+	local modes = { "array", "unpack", "set_map", "dict_animals", "dict_ids" }
+	if allowSingleFallback then
+		table.insert(modes, "single")
+	end
+
+	for attempt = 1, 2 do
+		if attempt == 2 then
+			if not Fn.tryApproachPetStation(kind) then
+				break
+			end
+		end
+
+		for _, remoteName in ipairs(remotes) do
+			for _, mode in ipairs(modes) do
+				local probeBatch = if mode == "single" then { batch[1] } else batch
+				local ok, count = trySend(remoteName, mode, probeBatch)
+				if ok and count > 0 then
+					(State :: any)[cacheKey] = {
+						remoteName = remoteName,
+						mode = mode,
+					}
+					if mode == "single" and #batch > 1 then
+						local rest = table.move(batch, 2, #batch, 1, {})
+						local _, restCount = trySend(remoteName, "single", rest)
+						return true, count + restCount
+					end
+					return true, count
+				end
+			end
+		end
+	end
+
+	return false, 0
+end
+
+function Fn.fireEquipBestPets(force: boolean?)
+	if not force and not State.petsDirty then
+		return
+	end
+	local animalsCfg = Mod.RemoteConfig.Animals
+	local equipBestDef = animalsCfg and animalsCfg.EquipBestAnimals
+	if equipBestDef and equipBestDef.Name then
+		local ok = pcall(function()
+			Mod.NetModule:RemoteEvent(equipBestDef.Name):FireServer()
+		end)
+		if ok then
+			State.petsDirty = false
+		end
+	end
+end
+
+function Fn.autoFuseDuplicatePets()
+	local pets = Fn.collectPlayerPets()
+	if #pets < Data.FUSE_REQUIRED_COUNT then
+		Fn.updatePetStatus(string.format("Fuse: %d/%d pets in bag", #pets, Data.FUSE_REQUIRED_COUNT))
+		return
+	end
+
+	local maxRank = Fn.getRarityRank(State.maxFuseRarity)
+	local groups: { [string]: { name: string, ids: { string } } } = {}
+	local eligibleCount = 0
+
+	for _, pet in ipairs(pets) do
+		if pet.equipped then
+			continue
+		end
+		if State.protectMutatedPets and pet.mutation ~= "" then
+			continue
+		end
+		if pet.rarityRank > maxRank then
+			continue
+		end
+
+		eligibleCount += 1
+		if not groups[pet.name] then
+			groups[pet.name] = { name = pet.name, ids = {} }
+		end
+		table.insert(groups[pet.name].ids, pet.id)
+	end
+
+	local bestGroupCount = 0
+	local hasReadySet = false
+	for _, group in pairs(groups) do
+		if #group.ids > bestGroupCount then
+			bestGroupCount = #group.ids
+		end
+		if #group.ids >= Data.FUSE_REQUIRED_COUNT then
+			hasReadySet = true
+		end
+	end
+
+	if not hasReadySet then
+		Fn.updatePetStatus(string.format("Fuse: %d/%d same pet (%d/%d elig)", bestGroupCount, Data.FUSE_REQUIRED_COUNT, eligibleCount, #pets))
+		return
+	end
+
+	Fn.tryApproachPetStation("fuse")
+
+	local fusedAny = false
+	for _, group in pairs(groups) do
+		while #group.ids >= Data.FUSE_REQUIRED_COUNT and isAlive() and State.autoFusePetsEnabled do
+			local batch = {}
+			for _ = 1, Data.FUSE_REQUIRED_COUNT do
+				table.insert(batch, table.remove(group.ids))
+			end
+			local ok, count = Fn.executePetBatchAction("fuse", batch, false)
+			if ok and count > 0 then
+				fusedAny = true
+				Counts.fusedPets += count
+				State.petsDirty = true
+				Fn.updatePetStatus("Fused " .. group.name .. "!")
+				task.wait(0.25)
+			else
+				local remList = Fn.findCandidateRemotes("fuse")
+				Fn.updatePetStatus(string.format("Fuse failed (%s)", table.concat(remList, ",")))
+				return
+			end
+		end
+	end
+
+	if fusedAny and State.autoEquipBestPetsEnabled then
+		Fn.fireEquipBestPets(true)
+	end
+end
+
+function Fn.sellLowValuePets()
+	local pets = Fn.collectPlayerPets()
+	if #pets == 0 then
+		Fn.updatePetStatus("Sell: 0 pets in bag")
+		return
+	end
+
+	local keepRank = if State.minPetKeepRarity == "None (Sell All Below $)"
+		then nil
+		else Fn.getRarityRank(State.minPetKeepRarity)
+
+	local fuseReservedIds: { [string]: boolean } = {}
+	if State.autoFusePetsEnabled then
+		local maxFuseRank = Fn.getRarityRank(State.maxFuseRarity)
+		local fuseGroups: { [string]: { string } } = {}
+		for _, pet in ipairs(pets) do
+			if not pet.equipped and (not State.protectMutatedPets or pet.mutation == "") and pet.rarityRank <= maxFuseRank then
+				if not fuseGroups[pet.name] then
+					fuseGroups[pet.name] = {}
+				end
+				table.insert(fuseGroups[pet.name], pet.id)
+			end
+		end
+		for _, idList in pairs(fuseGroups) do
+			local setsCount = math.floor(#idList / Data.FUSE_REQUIRED_COUNT) * Data.FUSE_REQUIRED_COUNT
+			for i = 1, setsCount do
+				fuseReservedIds[idList[i]] = true
+			end
+		end
+	end
+
+	local idsToSell: { string } = {}
+	local cheapestValue: number? = nil
+
+	for _, pet in ipairs(pets) do
+		if pet.equipped or fuseReservedIds[pet.id] then
+			continue
+		end
+		if State.protectMutatedPets and pet.mutation ~= "" then
+			continue
+		end
+		if keepRank and pet.rarityRank >= keepRank then
+			continue
+		end
+		if cheapestValue == nil or pet.sellValue < cheapestValue then
+			cheapestValue = pet.sellValue
+		end
+		if pet.sellValue <= State.maxPetSellValue then
+			table.insert(idsToSell, pet.id)
+		end
+	end
+
+	if #idsToSell == 0 then
+		if cheapestValue ~= nil then
+			Fn.updatePetStatus(string.format("Sell: 0/%d <= $%s (min $%s)", #pets, Fn.shortNum(State.maxPetSellValue), Fn.shortNum(cheapestValue)))
+		else
+			Fn.updatePetStatus(string.format("Sell: 0/%d (all protected)", #pets))
+		end
+		return
+	end
+
+	Fn.tryApproachPetStation("sell")
+
+	for i = 1, #idsToSell, Data.SELL_BATCH_SIZE do
+		if not isAlive() or not State.autoSellPetsEnabled then
+			break
+		end
+		local batch = table.move(idsToSell, i, math.min(i + Data.SELL_BATCH_SIZE - 1, #idsToSell), 1, {})
+		local ok, soldCount = Fn.executePetBatchAction("sell", batch, true)
+		if ok and soldCount > 0 then
+			Counts.soldPets += soldCount
+			State.petsDirty = true
+			Fn.updatePetStatus(string.format("Sold %d pet(s)!", soldCount))
+			task.wait(0.2)
+		else
+			local remList = Fn.findCandidateRemotes("sell")
+			Fn.updatePetStatus(string.format("Sell failed (%s)", table.concat(remList, ",")))
+			break
+		end
+	end
+end
+
+function Fn.hookBackpackDirty()
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if backpack then
+		trackConnection(backpack.ChildAdded, function(child)
+			if child:IsA("Tool") and not child:GetAttribute("SeedTool") then
+				State.petsDirty = true
+			end
+		end)
+	end
+end
+
+-- Pure hooks: never touch Rayfield UI from inside game-thread hooks
+do
+	Mod.origWaitForPress = Mod.ThrowInput.WaitForPress
+	Mod.ThrowInput.WaitForPress = function(...)
+		local skipNow = Fn.isSkipActive()
+		if isAlive() and Fn.isThrowPhaseActive() and Mod.ThrowState.Phase == "Aiming" then
+			task.wait(if skipNow then 0.02 else 0.12)
+			Counts.throw += 1
+			State.pendingThrowLabel = "Perfect Throw!"
+			return true
+		end
+		if isAlive() and skipNow and (Mod.ThrowState.Phase == "Reveal" or Mod.ThrowState.Phase == "Landing") then
+			task.wait(0.015)
+			State.pendingThrowLabel = "Skipped reveal / anim"
+			return true
+		end
+		return Mod.origWaitForPress(...)
+	end
+
+	Mod.SkipSetting.Pressed = function()
+		if isAlive() and Fn.isSkipActive() then
+			return true
+		end
+		return Mod.origSkipPressed()
+	end
+
+	Mod.SkipSetting.Scale = function()
+		if isAlive() and Fn.isSkipActive() then
+			return 100
+		end
+		return Mod.origSkipScale()
+	end
+
+	Mod.origSectionAt = Mod.ThrowTimingBar.SectionAt
+	Mod.ThrowTimingBar.SectionAt = function(progress: number)
+		if isAlive() and Fn.isThrowPhaseActive() then
+			return Data.PERFECT_SECTION
+		end
+		return Mod.origSectionAt(progress)
+	end
+
+	Mod.origRevealWait = Mod.ThrowRevealChoices.Wait
+	Mod.ThrowRevealChoices.Wait = function(canThrowAgain: boolean)
+		if isAlive() and Fn.isThrowPhaseActive() then
+			task.wait(if Fn.isSkipActive() then 0.03 else 0.25)
+			if Fn.pickBestBalutTool() ~= nil then
+				State.pendingThrowLabel = "Throwing Again..."
+				return "again"
+			end
+			State.pendingThrowLabel = "Out of balut"
+			return "back"
+		end
+		return Mod.origRevealWait(canThrowAgain)
+	end
+
+	Mod.origNextFood = Mod.ThrowRevealChoices.NextFood
+	Mod.ThrowRevealChoices.NextFood = function(currentFoodName: string)
+		if isAlive() and Fn.isThrowPhaseActive() then
+			local bestTool = Fn.pickBestBalutTool()
+			if bestTool then
+				local foodName = bestTool:GetAttribute("FoodName")
+				if typeof(foodName) == "string" then
+					return foodName
+				end
+			end
+		end
+		return Mod.origNextFood(currentFoodName)
+	end
+
+	if typeof(Mod.ThrowLuckCounter) == "table" and typeof(Mod.ThrowLuckCounter.Land) == "function" then
+		Mod.origLuckLand = Mod.ThrowLuckCounter.Land
+		Mod.ThrowLuckCounter.Land = function(luckMult: number, isRecord: boolean?, ...)
+			if isAlive() and typeof(luckMult) == "number" then
+				State.lastLandedLuck = luckMult
+				State.lastLandedRecord = (isRecord == true)
+			end
+			return Mod.origLuckLand(luckMult, isRecord, ...)
+		end
+	end
+end
+
+local function cleanup()
+	restoreExecutorIdentity()
+	State.running = false
+	State.vendorBusy = false
+	State.petStationBusy = false
+	State.rearmingThrowPad = false
+	State.fullAfkEnabled = false
+	State.autoBenchPressEnabled = false
+	State.autoUpgradeBenchEnabled = false
+	State.unlockBenchShiftEnabled = false
+	State.autoThrowEnabled = false
+	State.autoThrowAtNightEnabled = false
+	State.throwBestAtNightEnabled = true
+	State.minDayThrowRarity = "Common"
+	State.autoBuyVendorEnabled = false
+	State.autoRollBuyEnabled = false
+	State.autoUpgradeRollEnabled = false
+	State.autoClaimAfkRewardsEnabled = false
+	State.autoLiveEventsEnabled = false
+	State.autoRebirthEnabled = false
+	State.noLevelUpShakeEnabled = false
+	State.autoEquipBestPetsEnabled = false
+	State.autoSellPetsEnabled = false
+	State.autoFusePetsEnabled = false
+	State.benchUpgradePhase = nil
+	State.pendingRollLabel = nil
+	State.pendingVendorLabel = nil
+	State.pendingEventLabel = nil
+	State.appliedSkipActive = false
+
+	Fn.syncNoShakeEffects()
+	Fn.syncThrowSkipTimers(false)
+	Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
+	Mod.ThrowTimingBar.SectionAt = Mod.origSectionAt
+	Mod.ThrowRevealChoices.Wait = Mod.origRevealWait
+	Mod.ThrowRevealChoices.NextFood = Mod.origNextFood
+	if Mod.origLuckLand and typeof(Mod.ThrowLuckCounter) == "table" then
+		Mod.ThrowLuckCounter.Land = Mod.origLuckLand
+	end
+	Mod.SkipSetting.Pressed = Mod.origSkipPressed
+	Mod.SkipSetting.Scale = Mod.origSkipScale
+	pcall(function()
+		Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
+	end)
+
+	for _, conn in ipairs(connections) do
+		if conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+	pcall(function()
+		Rayfield:Destroy()
+	end)
+end
+
+if liveState and liveState.onCleanup then
+	liveState.onCleanup(cleanup)
+end
+
+-- Build clean, streamlined UI controls
+do
+	restoreExecutorIdentity()
+
+	-- TAB 1: AFK & OVERVIEW
+	Tabs.afk:CreateSection("Full AFK Cycle (Bench -> Roll -> Throw)")
+
+	UI.controls.fullAfkToggle = Tabs.afk:CreateToggle({
+		Name = "Full AFK Loop",
+		CurrentValue = false,
+		Flag = "FullAfkLoop",
+		Callback = function(enabled: boolean)
+			State.fullAfkEnabled = enabled
+			State.afkPhase = if enabled then "Bench" else "Idle"
+			Fn.updateOverviewStatus()
+			Fn.updateAfkStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.controls.benchDurationSlider = Tabs.afk:CreateSlider({
+		Name = "Bench Phase Duration",
+		Range = { 10, 600 },
+		Increment = 5,
+		Suffix = "s",
+		CurrentValue = 60,
+		Flag = "AfkBenchDuration",
+		Callback = function(val: number)
+			State.afkBenchSeconds = val
+		end,
+	})
+
+	UI.controls.rollDurationSlider = Tabs.afk:CreateSlider({
+		Name = "Roll Phase Duration",
+		Range = { 5, 300 },
+		Increment = 5,
+		Suffix = "s",
+		CurrentValue = 20,
+		Flag = "AfkRollDuration",
+		Callback = function(val: number)
+			State.afkRollSeconds = val
+		end,
+	})
+
+	UI.controls.throwDurationSlider = Tabs.afk:CreateSlider({
+		Name = "Throw Phase Duration",
+		Range = { 5, 300 },
+		Increment = 5,
+		Suffix = "s",
+		CurrentValue = 30,
+		Flag = "AfkThrowDuration",
+		Callback = function(val: number)
+			State.afkThrowSeconds = val
+		end,
+	})
+
+	Tabs.afk:CreateSection("Rewards, Live Events & Utility")
+
+	UI.controls.autoClaimAfkRewardsToggle = Tabs.afk:CreateToggle({
+		Name = "Auto Claim & Reset AFK Rewards",
+		CurrentValue = false,
+		Flag = "AutoClaimAfkRewards",
+		Callback = function(enabled: boolean)
+			State.autoClaimAfkRewardsEnabled = enabled
+			Fn.updateAfkStatus()
+		end,
+	})
+
+	UI.controls.autoLiveEventsToggle = Tabs.afk:CreateToggle({
+		Name = "Auto Farm Live Events (UFO & Disco)",
+		CurrentValue = false,
+		Flag = "AutoLiveEvents",
+		Callback = function(enabled: boolean)
+			State.autoLiveEventsEnabled = enabled
+			State.pendingEventLabel = nil
+			Fn.updateOverviewStatus()
+			Fn.updateAfkStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.controls.autoRebirthToggle = Tabs.afk:CreateToggle({
+		Name = "Auto Rebirth",
+		CurrentValue = false,
+		Flag = "AutoRebirth",
+		Callback = function(enabled: boolean)
+			State.autoRebirthEnabled = enabled
+			Fn.updateAfkStatus()
+		end,
+	})
+
+	UI.controls.noLevelUpShakeToggle = Tabs.afk:CreateToggle({
+		Name = "Disable Level-Up & Throw Shake",
+		CurrentValue = true,
+		Flag = "NoLevelUpShake",
+		Callback = function(enabled: boolean)
+			State.noLevelUpShakeEnabled = enabled
+			Fn.syncNoShakeEffects()
+		end,
+	})
+
+	UI.controls.antiAfkToggle = Tabs.afk:CreateToggle({
+		Name = "Anti-AFK (Prevent Idle Kick)",
+		CurrentValue = true,
+		Flag = "AntiAfk",
+		Callback = function(enabled: boolean)
+			State.antiAfkEnabled = enabled
+			Fn.updateAfkStatus()
+		end,
+	})
+
+	Tabs.afk:CreateButton({
+		Name = "Unload Balut Hub",
+		Callback = cleanup,
+	})
+
+	-- TAB 2: BENCH
+	Tabs.bench:CreateSection("Bench Automation & QoL")
+
+	UI.controls.autoBenchPressToggle = Tabs.bench:CreateToggle({
+		Name = "Auto Bench Press + Auto 2x",
+		CurrentValue = false,
+		Flag = "AutoBenchPress",
+		Callback = function(enabled: boolean)
+			State.autoBenchPressEnabled = enabled
+			Fn.updateOverviewStatus()
+			Fn.updateBenchStatus()
+			if enabled then
+				Fn.ensureButtonHooked()
+				Fn.tryClickX2()
+			end
+		end,
+	})
+
+	UI.controls.autoUpgradeBenchToggle = Tabs.bench:CreateToggle({
+		Name = "Auto Upgrade Bench",
+		CurrentValue = false,
+		Flag = "AutoUpgradeBench",
+		Callback = function(enabled: boolean)
+			State.autoUpgradeBenchEnabled = enabled
+			Fn.updateBenchStatus()
+		end,
+	})
+
+	UI.controls.unlockBenchShiftToggle = Tabs.bench:CreateToggle({
+		Name = "Unlock Shift-Lock on Bench",
+		CurrentValue = true,
+		Flag = "UnlockBenchShift",
+		Callback = function(enabled: boolean)
+			State.unlockBenchShiftEnabled = enabled
+			if enabled then
+				Fn.enforceBenchShiftUnlock()
+			end
+		end,
+	})
+
+	-- TAB 3: ROLL & NIGHT VENDOR
+	Tabs.roll:CreateSection("Balut Roll Station")
+
+	UI.dropdowns.rollBuyModeDropdown = Tabs.roll:CreateDropdown({
+		Name = "Buy Filter Mode",
+		Options = { "Minimum Rarity", "Specific Balut", "All Affordable" },
+		CurrentOption = { "Minimum Rarity" },
+		MultipleOptions = false,
+		Flag = "RollBuyMode",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.rollBuyMode = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.minBuyRarityDropdown = Tabs.roll:CreateDropdown({
+		Name = "Minimum Rarity to Buy",
+		Options = Data.RARITY_ORDER,
+		CurrentOption = { "Rare" },
+		MultipleOptions = false,
+		Flag = "MinBuyRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minBuyRarity = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.targetBalutDropdown = Tabs.roll:CreateDropdown({
+		Name = "Specific Balut to Buy",
+		Options = Data.buyableBalutNames,
+		CurrentOption = { Data.buyableBalutNames[1] or "Balut" },
+		MultipleOptions = false,
+		Flag = "TargetBalut",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.targetBalutName = selected
+			end
+		end,
+	})
+
+	UI.controls.autoRollBuyToggle = Tabs.roll:CreateToggle({
+		Name = "Auto Roll & Buy Balut",
+		CurrentValue = false,
+		Flag = "AutoRollBuy",
+		Callback = function(enabled: boolean)
+			State.autoRollBuyEnabled = enabled
+			State.pendingRollLabel = nil
+			Fn.updateOverviewStatus()
+			Fn.updateRollStatus()
+			Fn.updateBenchStatus()
+		end,
+	})
+
+	UI.controls.autoUpgradeRollToggle = Tabs.roll:CreateToggle({
+		Name = "Auto Upgrade Roll Stats",
+		CurrentValue = false,
+		Flag = "AutoUpgradeRoll",
+		Callback = function(enabled: boolean)
+			State.autoUpgradeRollEnabled = enabled
+			Fn.updateRollStatus()
+		end,
+	})
+
+	Tabs.roll:CreateSection("Night Vendor (One-Time Cash Buy)")
+
+	UI.dropdowns.vendorBuyModeDropdown = Tabs.roll:CreateDropdown({
+		Name = "Night Vendor Buy Mode",
+		Options = { "All Affordable", "Minimum Rarity", "Specific Balut" },
+		CurrentOption = { "All Affordable" },
+		MultipleOptions = false,
+		Flag = "VendorBuyMode",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.vendorBuyMode = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.minVendorRarityDropdown = Tabs.roll:CreateDropdown({
+		Name = "Night Vendor Minimum Rarity",
+		Options = Data.RARITY_ORDER,
+		CurrentOption = { "Rare" },
+		MultipleOptions = false,
+		Flag = "MinVendorRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minVendorRarity = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.targetVendorBalutDropdown = Tabs.roll:CreateDropdown({
+		Name = "Night Vendor Specific Balut",
+		Options = Data.vendorBalutNames,
+		CurrentOption = { Data.vendorBalutNames[1] or "Admin Balut" },
+		MultipleOptions = false,
+		Flag = "TargetVendorBalut",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.targetVendorBalutName = selected
+			end
+		end,
+	})
+
+	UI.controls.autoBuyVendorToggle = Tabs.roll:CreateToggle({
+		Name = "Auto Buy Night Vendor (Once Per Stock)",
+		CurrentValue = false,
+		Flag = "AutoBuyVendor",
+		Callback = function(enabled: boolean)
+			State.autoBuyVendorEnabled = enabled
+			if not enabled then
+				State.vendorBusy = false
+			else
+				Fn.resetVendorSession("toggle_" .. tostring(math.floor(os.clock())))
+			end
+			State.pendingVendorLabel = nil
+			Fn.updateOverviewStatus()
+			Fn.updateVendorStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	-- TAB 4: THROW
+	Tabs.throw:CreateSection("Throw Automation")
+
+	UI.controls.autoThrowToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Throw + Skip Animations",
+		CurrentValue = false,
+		Flag = "AutoThrow",
+		Callback = function(enabled: boolean)
+			State.autoThrowEnabled = enabled
+			State.pendingThrowLabel = nil
+			Timers.onPadIdleSince = 0
+			Fn.updateOverviewStatus()
+			Fn.updateThrowStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+		end,
+	})
+
+	UI.controls.autoThrowAtNightToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Throw at Night (After Vendor)",
+		CurrentValue = false,
+		Flag = "AutoThrowAtNight",
+		Callback = function(enabled: boolean)
+			State.autoThrowAtNightEnabled = enabled
+			State.pendingThrowLabel = nil
+			Timers.onPadIdleSince = 0
+			Fn.updateOverviewStatus()
+			Fn.updateThrowStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+		end,
+	})
+
+	Tabs.throw:CreateSection("Day / Night Balut Rules")
+
+	UI.controls.throwBestAtNightToggle = Tabs.throw:CreateToggle({
+		Name = "Throw Best Balut at Night (Ignore Reserve)",
+		CurrentValue = true,
+		Flag = "ThrowBestAtNight",
+		Callback = function(enabled: boolean)
+			State.throwBestAtNightEnabled = enabled
+			Fn.updateThrowStatus()
+			Fn.updateBenchStatus()
+		end,
+	})
+
+	UI.dropdowns.minDayThrowRarityDropdown = Tabs.throw:CreateDropdown({
+		Name = "Minimum Rarity to Throw (Day)",
+		Options = Data.RARITY_ORDER,
+		CurrentOption = { "Common" },
+		MultipleOptions = false,
+		Flag = "MinDayThrowRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minDayThrowRarity = selected
+				Fn.updateThrowStatus()
+				Fn.updateBenchStatus()
+			end
+		end,
+	})
+
+	Tabs.throw:CreateSection("Throw Safeguards")
+
+	UI.dropdowns.reserveBalutRarityDropdown = Tabs.throw:CreateDropdown({
+		Name = "Keep Rarity & Above (Do Not Throw)",
+		Options = Data.RESERVE_BALUT_OPTIONS,
+		CurrentOption = { "None (Throw All)" },
+		MultipleOptions = false,
+		Flag = "ReserveBalutRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.reserveBalutRarity = selected
+			end
+		end,
+	})
+
+	UI.controls.fallbackBenchToggle = Tabs.throw:CreateToggle({
+		Name = "Train on Bench When Out of Balut",
+		CurrentValue = true,
+		Flag = "FallbackBenchWhenNoBalut",
+		Callback = function(enabled: boolean)
+			State.fallbackBenchWhenNoBalut = enabled
+			Fn.updateBenchStatus()
+		end,
+	})
+
+	-- TAB 5: PETS
+	Tabs.pets:CreateSection("Smart Auto Equip")
+
+	UI.controls.autoEquipBestPetsToggle = Tabs.pets:CreateToggle({
+		Name = "Auto Equip Best Pets",
+		CurrentValue = false,
+		Flag = "AutoEquipBestPets",
+		Callback = function(enabled: boolean)
+			State.autoEquipBestPetsEnabled = enabled
+			State.petsDirty = true
+			Fn.updatePetStatus(if enabled then "Equipping best..." else "Idle")
+			if enabled then
+				Timers.equipBest = os.clock()
+				Fn.fireEquipBestPets(true)
+			end
+		end,
+	})
+
+	UI.controls.autoEquipIntervalSlider = Tabs.pets:CreateSlider({
+		Name = "Auto Equip Check Interval",
+		Range = { 5, 120 },
+		Increment = 5,
+		Suffix = "s",
+		CurrentValue = 25,
+		Flag = "AutoEquipInterval",
+		Callback = function(val: number)
+			State.autoEquipInterval = val
+			Fn.updatePetStatus()
+		end,
+	})
+
+	Tabs.pets:CreateSection("Auto Fuse (" .. tostring(Data.FUSE_REQUIRED_COUNT) .. " Same Pets)")
+
+	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
+		Name = "Max Rarity to Auto Fuse",
+		Options = Data.RARITY_ORDER,
+		CurrentOption = { "Legendary" },
+		MultipleOptions = false,
+		Flag = "MaxFuseRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.maxFuseRarity = selected
+			end
+		end,
+	})
+
+	UI.controls.autoFusePetsToggle = Tabs.pets:CreateToggle({
+		Name = "Auto Fuse Duplicate Pets (Before Sell)",
+		CurrentValue = false,
+		Flag = "AutoFusePets",
+		Callback = function(enabled: boolean)
+			State.autoFusePetsEnabled = enabled
+			Timers.fusePets = 0
+			Fn.updatePetStatus(if enabled then "Scanning fuse..." else "Idle")
+		end,
+	})
+
+	Tabs.pets:CreateSection("Auto Sell & Safeguards")
+
+	UI.controls.maxPetSellInput = Tabs.pets:CreateInput({
+		Name = "Max Sell Value (use suffixes: 5K 10M 1B 500Sp 1e24)",
+		CurrentValue = "5000",
+		PlaceholderText = "5K / 10M / 500Sp / 1e24",
+		RemoveTextAfterFocusLost = false,
+		Flag = "MaxPetSellValue",
+		Callback = function(text: string)
+			local parsed = Fn.parseSuffixNumber(text)
+			if parsed and parsed >= 0 then
+				State.maxPetSellText = text
+				State.maxPetSellValue = parsed
+				Fn.updatePetStatus()
+			end
+		end,
+	})
+
+	UI.controls.protectMutatedToggle = Tabs.pets:CreateToggle({
+		Name = "Protect Mutated Pets",
+		CurrentValue = true,
+		Flag = "ProtectMutatedPets",
+		Callback = function(enabled: boolean)
+			State.protectMutatedPets = enabled
+		end,
+	})
+
+	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
+		Name = "Minimum Rarity to Keep",
+		Options = Data.KEEP_RARITY_OPTIONS,
+		CurrentOption = { "Mythic" },
+		MultipleOptions = false,
+		Flag = "MinPetKeepRarity",
+		Callback = function(opt: any)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minPetKeepRarity = selected
+			end
+		end,
+	})
+
+	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
+		Name = "Auto Sell Pets <= Max Value",
+		CurrentValue = false,
+		Flag = "AutoSellPets",
+		Callback = function(enabled: boolean)
+			State.autoSellPetsEnabled = enabled
+			Timers.sellPets = 0
+			Fn.updatePetStatus(if enabled then "Scanning sell..." else "Idle")
+		end,
+	})
+
+	Tabs.pets:CreateButton({
+		Name = "Run Fuse & Sell Now",
+		Callback = function()
+			task.spawn(function()
+				restoreExecutorIdentity()
+				if State.autoFusePetsEnabled then
+					Fn.autoFuseDuplicatePets()
+				end
+				if State.autoSellPetsEnabled then
+					Fn.sellLowValuePets()
+				end
+				if not State.autoFusePetsEnabled and not State.autoSellPetsEnabled then
+					local pets = Fn.collectPlayerPets()
+					Fn.updatePetStatus(string.format("Found %d pet(s) (enable Fuse/Sell)", #pets))
+				end
+			end)
+		end,
+	})
+
+	-- TAB 6: CONFIGS
+	Tabs.config:CreateSection("Profile Management")
+
+	Tabs.config:CreateButton({
+		Name = "Save Config",
+		Callback = function()
+			Fn.saveConfig()
+		end,
+	})
+
+	Tabs.config:CreateButton({
+		Name = "Load Config",
+		Callback = function()
+			Fn.loadConfig(false)
+		end,
+	})
+
+	Tabs.config:CreateButton({
+		Name = "Delete Saved Config",
+		Callback = function()
+			restoreExecutorIdentity()
+			if typeof(delfile) == "function" and typeof(isfile) == "function" then
+				local okExists, exists = pcall(isfile, CONFIG_FILE)
+				if okExists and exists then
+					local ok = pcall(delfile, CONFIG_FILE)
+					if ok then
+						Status.config:Set("Deleted " .. CONFIG_FILE)
+						notify("Config Deleted", "Saved config removed.", 2.5)
+					else
+						Status.config:Set("Delete failed")
+					end
+				else
+					Status.config:Set("No config to delete")
+				end
+			else
+				Status.config:Set("delfile not supported")
+			end
+		end,
+	})
+
+	UI.controls.autoLoadConfigToggle = Tabs.config:CreateToggle({
+		Name = "Auto Load Config on Start",
+		CurrentValue = false,
+		Flag = "AutoLoadConfig",
+		Callback = function(enabled: boolean)
+			State.autoLoadConfigEnabled = enabled
+		end,
+	})
+
+	Tabs.config:CreateButton({
+		Name = "Reset All Settings to Default",
+		Callback = function()
+			Fn.applyConfigTable(Fn.getDefaultConfigTable())
+			Status.config:Set("Reset to defaults")
+			notify("Config Reset", "All settings restored to default.", 2.5)
+		end,
+	})
+end
+
+-- Event Listeners & Startup
+do
+	restoreExecutorIdentity()
+
+	trackConnection(LocalPlayer.Idled, function()
+		if isAlive() and State.antiAfkEnabled then
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end
+	end)
+
+	trackConnection(OnPullUpBar.Changed, function()
+		if OnPullUpBar.Value then
+			Timers.benchMountedAt = os.clock()
+		else
+			Timers.benchMountedAt = 0
+			Timers.x2ActivatedAt = 0
+			Timers.x2EndedAt = 0
+		end
+		Fn.updateBenchStatus()
+		Fn.tryClickX2()
+	end)
+
+	trackConnection(PullUpBarX2Active.Changed, function()
+		if PullUpBarX2Active.Value then
+			Timers.x2ActivatedAt = os.clock()
+		else
+			Timers.x2EndedAt = os.clock()
+		end
+		Fn.updateBenchStatus()
+		Fn.tryClickX2()
+	end)
+
+	trackConnection(Workspace:GetAttributeChangedSignal("IsNight"), function()
+		if Fn.isNightActive() then
+			Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
+		else
+			State.vendorBusy = false
+			State.vendorNightDone = false
+			table.clear(State.vendorPurchasedCounts)
+			table.clear(State.vendorInitialStock)
+			table.clear(State.vendorSoldOutItems)
+		end
+		Fn.updateOverviewStatus()
+		Fn.updateVendorStatus()
+		Fn.updateThrowStatus()
+		Fn.updateBenchStatus()
+		Fn.updateRollStatus()
+	end)
+
+	if LocalPlayer.Character then
+		Fn.bindCharacterBenchWatcher(LocalPlayer.Character)
+	end
+
+	trackConnection(LocalPlayer.CharacterAdded, function(newChar: Model)
+		Fn.bindCharacterBenchWatcher(newChar)
+		task.wait(0.5)
+		Fn.hookBackpackDirty()
+		State.petsDirty = true
+		Timers.onPadIdleSince = 0
+	end)
+
+	task.defer(function()
+		restoreExecutorIdentity()
+		if not isAlive() then
+			return
+		end
+		if typeof(readfile) == "function" then
+			local exists = true
+			if typeof(isfile) == "function" then
+				local okEx, resEx = pcall(isfile, CONFIG_FILE)
+				exists = okEx and resEx == true
+			end
+			if exists then
+				local okR, raw = pcall(readfile, CONFIG_FILE)
+				if okR and typeof(raw) == "string" and raw ~= "" then
+					local okD, dec = pcall(function()
+						return HttpService:JSONDecode(raw)
+					end)
+					if okD and typeof(dec) == "table" and dec.autoLoadConfigEnabled == true then
+						Fn.applyConfigTable(dec)
+						Status.config:Set("Auto-loaded " .. CONFIG_FILE)
+					end
+				end
+			end
+		end
+		notify("Balut Hub Ready", "Loaded v2.3 — Bench 2x • Fast Roll • One-time Vendor • Perfect Throw • Fuse→Sell • Full AFK", 2.5)
+	end)
+
+	Fn.syncNoShakeEffects()
+	Fn.hookBackpackDirty()
+	Fn.ensureButtonHooked()
+	Fn.updateOverviewStatus()
+	Fn.updateAfkStatus()
+	Fn.updateBenchStatus()
+	Fn.updateRollStatus()
+	Fn.updateVendorStatus()
+	Fn.updateThrowStatus()
+	Fn.updatePetStatus()
+end
+
+-- Live Overview & Bench Telemetry Updater
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		Fn.updateOverviewStatus()
+		if OnPullUpBar.Value or Fn.isBenchPhaseActive() or Fn.isBenchUpgradeActive() then
+			Fn.updateBenchStatus()
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Full AFK Timed Orchestrator: Bench -> Roll -> Throw
+task.spawn(function()
+	restoreExecutorIdentity()
+	local sequence = { "Bench", "Roll", "Throw" }
+	local phaseIdx = 1
+
+	while isAlive() do
+		if State.fullAfkEnabled then
+			if Fn.isLiveEventOverrideActive() then
+				State.afkPhase = "Event"
+				Fn.updateAfkStatus()
+				task.wait(0.5)
+				continue
+			end
+
+			if Fn.isNightOverrideActive() then
+				State.afkPhase = "Night"
+				Fn.updateAfkStatus(if Fn.isNightVendorActive() then "Night Vendor Active" else "Night Throw Active")
+				task.wait(0.5)
+				continue
+			end
+
+			local currentPhase = sequence[phaseIdx]
+			State.afkPhase = currentPhase
+			local duration = if currentPhase == "Bench"
+				then State.afkBenchSeconds
+				elseif currentPhase == "Roll" then State.afkRollSeconds
+				else State.afkThrowSeconds
+
+			Fn.updateOverviewStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+			Fn.updateThrowStatus()
+
+			local phaseEnd = os.clock() + duration
+			while isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() and os.clock() < phaseEnd do
+				local remaining = math.max(0, math.ceil(phaseEnd - os.clock()))
+				Fn.updateAfkStatus(string.format("%s (%ds left)", currentPhase, remaining))
+				task.wait(0.5)
+			end
+
+			if isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() then
+				if currentPhase == "Throw" and Mod.ThrowState.Phase ~= "Idle" then
+					Fn.updateAfkStatus("Finishing throw...")
+					local waitUntil = os.clock() + 4
+					while isAlive() and State.fullAfkEnabled and Mod.ThrowState.Phase ~= "Idle" and os.clock() < waitUntil do
+						task.wait(0.2)
+					end
+				end
+				phaseIdx = (phaseIdx % #sequence) + 1
+			end
+		else
+			State.afkPhase = "Idle"
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- Auto Claim & Reset AFK (Playtime) Rewards + AFK Heartbeat
+task.spawn(function()
+	restoreExecutorIdentity()
+	local pingInterval = (typeof(Mod.AFKConfig) == "table" and Mod.AFKConfig.PING_INTERVAL_SECONDS) or 10
+
+	while isAlive() do
+		if State.autoClaimAfkRewardsEnabled then
+			if os.clock() - Timers.afkPing >= pingInterval then
+				Timers.afkPing = os.clock()
+				local afkActiveDef = Mod.RemoteConfig.AFK and Mod.RemoteConfig.AFK.Active
+				if afkActiveDef and afkActiveDef.Name then
+					pcall(function()
+						Mod.NetModule:RemoteEvent(afkActiveDef.Name):FireServer()
+					end)
+				end
+			end
+
+			if os.clock() - Timers.afkRewardCheck >= 3 then
+				Timers.afkRewardCheck = os.clock()
+				local playtimeCfg = Mod.RemoteConfig.PlaytimeRewards or Mod.RemoteConfig.Playtime or Mod.RemoteConfig.AFKRewards
+				local claimDef = playtimeCfg and (playtimeCfg.ClaimReward or playtimeCfg.Claim or playtimeCfg.ClaimAll)
+				local resetDef = playtimeCfg and (playtimeCfg.ResetRewards or playtimeCfg.Reset)
+
+				local maxTiers = 12
+				if typeof(Mod.PlaytimeRewardsConfig) == "table" then
+					if typeof(Mod.PlaytimeRewardsConfig.Rewards) == "table" then
+						maxTiers = #Mod.PlaytimeRewardsConfig.Rewards
+					elseif typeof(Mod.PlaytimeRewardsConfig.Tiers) == "table" then
+						maxTiers = #Mod.PlaytimeRewardsConfig.Tiers
+					end
+				end
+
+				if claimDef then
+					for tier = 1, maxTiers do
+						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
+							break
+						end
+						local ok, res = Fn.callRemoteDef(claimDef, tier)
+						if ok and res ~= false and res ~= nil then
+							Counts.claimedAfk += 1
+							Fn.updateAfkStatus()
+						end
+					end
+				end
+
+				if resetDef then
+					local okReset, resReset = Fn.callRemoteDef(resetDef)
+					if okReset and resReset ~= false and resReset ~= nil then
+						Fn.updateAfkStatus("Reset AFK Rewards!")
+					end
+				end
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Live Event Auto-Handler (UFO & Disco Party)
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.autoLiveEventsEnabled then
+			local activeEvent = Fn.getActiveLiveEvent()
+			if activeEvent then
+				State.pendingEventLabel = "Event: " .. activeEvent .. " Active"
+				Fn.updateAfkStatus()
+				Fn.updateBenchStatus()
+				Fn.updateRollStatus()
+				Fn.updateThrowStatus()
+
+				if OnPullUpBar.Value then
+					Mod.StopTraining:FireServer()
+					task.wait(0.45)
+				end
+
+				local character = LocalPlayer.Character
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+				if humanoid and root and humanoid.Health > 0 then
+					local targetPos: Vector3? = nil
+					local bestDist = math.huge
+
+					for _, obj in ipairs(Workspace:GetDescendants()) do
+						pcall(function()
+							local lower = string.lower(obj.Name)
+							if lower:find("ufo") or lower:find("disco") or lower:find("event") then
+								if obj:IsA("ProximityPrompt") and obj.Enabled then
+									local parent = obj.Parent
+									local part = if parent and parent:IsA("BasePart")
+										then parent
+										elseif parent and parent:IsA("Model") then (parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart"))
+										else nil
+									if part then
+										local dist = (root.Position - part.Position).Magnitude
+										if dist <= (obj.MaxActivationDistance or 12) and typeof(fireproximityprompt) == "function" then
+											pcall(fireproximityprompt, obj)
+										elseif dist < bestDist then
+											bestDist = dist
+											targetPos = part.Position
+										end
+									end
+								elseif obj:IsA("BasePart") and (lower:find("pad") or lower:find("floor") or lower:find("beam") or lower:find("zone") or lower:find("orb")) then
+									local dist = (root.Position - obj.Position).Magnitude
+									if dist < bestDist then
+										bestDist = dist
+										targetPos = obj.Position
+									end
+								end
+							end
+						end)
+					end
+
+					if targetPos and bestDist > 4 then
+						humanoid:MoveTo(targetPos)
+					end
+				end
+			elseif State.pendingEventLabel then
+				State.pendingEventLabel = nil
+				Fn.updateAfkStatus()
+				Fn.updateBenchStatus()
+				Fn.updateRollStatus()
+				Fn.updateThrowStatus()
+			end
+		elseif State.pendingEventLabel then
+			State.pendingEventLabel = nil
+		end
+		task.wait(0.4)
+	end
+end)
+
+-- Auto Rebirth loop
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.autoRebirthEnabled and os.clock() - Timers.rebirthCheck >= 2 then
+			Timers.rebirthCheck = os.clock()
+			local rebirths = Fn.getPlayerRebirths()
+			local nextRebirth = Mod.RebirthConfig.GetNext(rebirths)
+			if nextRebirth and Fn.getPlayerLevel() >= nextRebirth.LevelRequired then
+				if OnPullUpBar.Value then
+					Mod.StopTraining:FireServer()
+					task.wait(0.4)
+				end
+				local reqDef = Mod.RemoteConfig.Rebirth and Mod.RemoteConfig.Rebirth.RequestRebirth
+				if reqDef and reqDef.Name then
+					local ok, success = pcall(function()
+						return Mod.NetModule:Invoke(reqDef.Name)
+					end)
+					if ok and success ~= false then
+						Counts.rebirth += 1
+						Fn.updateOverviewStatus()
+						Fn.updateAfkStatus()
+						task.wait(1.5)
+					end
+				end
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Auto Fuse FIRST, then Auto Sell, then Equip Best (strict order)
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		-- Fuse always runs before sell so we don't sell fuse material
+		if State.autoFusePetsEnabled and os.clock() - Timers.fusePets >= 1.8 then
+			Timers.fusePets = os.clock()
+			Fn.autoFuseDuplicatePets()
+		end
+		if State.autoSellPetsEnabled and os.clock() - Timers.sellPets >= 2.2 then
+			Timers.sellPets = os.clock()
+			Fn.sellLowValuePets()
+		end
+		if State.autoEquipBestPetsEnabled and os.clock() - Timers.equipBest >= State.autoEquipInterval then
+			Timers.equipBest = os.clock()
+			Fn.fireEquipBestPets(false)
+		end
+		task.wait(0.35)
+	end
+end)
+
+-- Auto Click 2x loop
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if Fn.isAuto2xActive() then
+			Fn.ensureButtonHooked()
+			Fn.tryClickX2()
+		end
+		task.wait(0.2)
+	end
+end)
+
+-- Walk to exact PullUpBarCFrame ring & Upgrade Pad
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.petStationBusy then
+			task.wait(0.25)
+			continue
+		end
+
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if Fn.isBenchUpgradeActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() and Fn.canAffordUpgrade() and os.clock() - Timers.benchUpgrade >= 2.5 then
+			local prevLevel = Fn.getPullUpBarLevel()
+			State.benchUpgradePhase = "Remote check"
+			Fn.updateBenchStatus()
+			Mod.RequestUpgrade:FireServer()
+			task.wait(0.45)
+
+			if Fn.getPullUpBarLevel() > prevLevel then
+				Timers.benchUpgrade = os.clock()
+				State.benchUpgradePhase = nil
+				Fn.updateBenchStatus()
+				task.wait(0.25)
+				continue
+			end
+
+			local upgradePosition = Fn.getUpgradeTargetPosition()
+			if upgradePosition and humanoid and root and humanoid.Health > 0 then
+				if OnPullUpBar.Value then
+					State.benchUpgradePhase = "Leaving bench"
+					Fn.updateBenchStatus()
+					Mod.StopTraining:FireServer()
+					task.wait(0.45)
+					character = LocalPlayer.Character
+					humanoid = character and character:FindFirstChildOfClass("Humanoid")
+					root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				end
+
+				if humanoid and root and isAlive() then
+					if (root.Position - upgradePosition).Magnitude > Data.UPGRADE_BUY_RANGE then
+						State.benchUpgradePhase = "Walking to pad"
+						humanoid:MoveTo(upgradePosition)
+					else
+						State.benchUpgradePhase = "Buying upgrade"
+						Timers.benchUpgrade = os.clock()
+						Mod.RequestUpgrade:FireServer()
+						task.wait(1.4)
+					end
+				end
+			else
+				State.benchUpgradePhase = nil
+			end
+			Fn.updateBenchStatus()
+		else
+			State.benchUpgradePhase = nil
+			if Fn.isBenchPhaseActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() then
+				if humanoid and root and humanoid.Health > 0 and not OnPullUpBar.Value and Mod.ThrowState.Phase == "Idle" then
+					local target = Fn.getBenchTargetPosition()
+					if target then
+						humanoid:MoveTo(target)
+					end
+				end
+				Fn.updateBenchStatus()
+			end
+		end
+
+		task.wait(0.35)
+	end
+end)
+
+-- Auto Roll & Buy Balut loop
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.petStationBusy then
+			task.wait(0.25)
+			continue
+		end
+
+		if Fn.isRollPhaseActive() and not Fn.isThrowPhaseActive() then
+			if OnPullUpBar.Value then
+				State.pendingRollLabel = "Leaving bench..."
+				Fn.updateRollStatus()
+				Mod.StopTraining:FireServer()
+				task.wait(0.45)
+			else
+				local character = LocalPlayer.Character
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				local stationPos = Fn.getRollStationPosition()
+
+				if not (humanoid and root and humanoid.Health > 0 and stationPos) then
+					State.pendingRollLabel = "Waiting for roll station..."
+					Fn.updateRollStatus()
+					task.wait(0.4)
+				elseif (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
+					State.pendingRollLabel = "Walking to roll station..."
+					Fn.updateRollStatus()
+					humanoid:MoveTo(stationPos)
+					task.wait(0.3)
+				else
+					State.pendingRollLabel = "Rolling..."
+					Fn.updateRollStatus()
+
+					local ok, rollResult = pcall(function()
+						return Mod.RollFood:InvokeServer()
+					end)
+
+					if ok and typeof(rollResult) == "table" and typeof(rollResult.Results) == "table" then
+						Counts.roll += 1
+						local boughtAny = false
+
+						for slotIndex, slotResult in ipairs(rollResult.Results) do
+							if not isAlive() or not Fn.isRollPhaseActive() then
+								break
+							end
+							if typeof(slotResult) == "table" and not slotResult.Owned and typeof(slotResult.Name) == "string" then
+								local food = Mod.FoodConfig.Get(slotResult.Name)
+								if food and Fn.shouldBuyFood(food) then
+									local price = Fn.getDiscountedBalutPrice(food.Price or 0)
+									if Fn.getCash() >= price then
+										State.pendingRollLabel = "Buying " .. food.Name .. "..."
+										Fn.updateRollStatus()
+										local buyOk, buySuccess = pcall(function()
+											return Mod.BuyRolledFood:InvokeServer(slotIndex)
+										end)
+										if buyOk and buySuccess then
+											Counts.bought += 1
+											boughtAny = true
+											State.pendingRollLabel = "Bought " .. food.Name .. "!"
+											Fn.updateRollStatus()
+										end
+										task.wait(0.1)
+									else
+										State.pendingRollLabel = "Need $" .. Fn.shortNum(price) .. " for " .. food.Name
+										Fn.updateRollStatus()
+									end
+								end
+							end
+						end
+
+						if not boughtAny then
+							State.pendingRollLabel = "Rolled (no match/cash)"
+							Fn.updateRollStatus()
+						end
+
+						task.wait(math.max(0.25, (Mod.FoodRollConfig.AUTO_ROLL_PAUSE or 0.8) * 0.45))
+					else
+						State.pendingRollLabel = "Roll cooldown / busy..."
+						Fn.updateRollStatus()
+						task.wait(0.5)
+					end
+				end
+			end
+		else
+			if State.pendingRollLabel then
+				State.pendingRollLabel = nil
+				Fn.updateRollStatus()
+			end
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- Auto Upgrade Roll stats loop
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if Fn.isRollUpgradeActive() and not Fn.isThrowPhaseActive() and os.clock() - Timers.rollUpgrade >= 1.5 then
+			local stationPos = Fn.getRollStationPosition()
+			local character = LocalPlayer.Character
+			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if stationPos and root and (root.Position - stationPos).Magnitude <= Data.ROLL_STATION_RANGE then
+				local bestUpgradeKey: string? = nil
+				local bestCost = math.huge
+
+				for _, upgradeKey in ipairs(Mod.FoodRollConfig.UpgradeOrder) do
+					local upgradeDef = Mod.FoodRollConfig.Upgrades[upgradeKey]
+					local dataVal = upgradeDef and PlayerData:FindFirstChild(upgradeDef.DataKey)
+					local currentLv = if dataVal and dataVal:IsA("ValueBase") then (dataVal :: any).Value else 1
+					local nextLv = upgradeDef and upgradeDef.Levels[currentLv + 1]
+					if nextLv and typeof(nextLv.Cost) == "number" and nextLv.Cost < bestCost then
+						bestCost = nextLv.Cost
+						bestUpgradeKey = upgradeKey
+					end
+				end
+
+				if bestUpgradeKey and Fn.getCash() >= bestCost then
+					Timers.rollUpgrade = os.clock()
+					pcall(function()
+						Mod.UpgradeFoodRoll:InvokeServer(bestUpgradeKey)
+					end)
+				end
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- Auto-Buy Night Balut Seller loop (strictly buys available stock ONCE per night cycle and never loops on sold-out items)
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.autoBuyVendorEnabled and Fn.isNightActive() and not Fn.isLiveEventOverrideActive() then
+			if State.vendorNightDone then
+				State.vendorBusy = false
+				State.pendingVendorLabel = "Stock bought (done for tonight)"
+				Fn.updateVendorStatus()
+				task.wait(1.0)
+				continue
+			end
+
+			if os.clock() - Timers.vendorCheck >= 1.5 then
+				Timers.vendorCheck = os.clock()
+				local vendorRoot = Fn.findVendorRoot()
+				local character = LocalPlayer.Character
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+				if vendorRoot and root and humanoid and humanoid.Health > 0 then
+					State.vendorBusy = true
+					Fn.updateThrowStatus()
+
+					if OnPullUpBar.Value then
+						State.pendingVendorLabel = "Leaving bench for vendor..."
+						Fn.updateVendorStatus()
+						Mod.StopTraining:FireServer()
+						task.wait(0.45)
+					end
+
+					local buyDist = (Mod.NightMarketConfig.BUY_DISTANCE or 45) - 6
+					local dist = (root.Position - vendorRoot.Position).Magnitude
+					if dist > buyDist then
+						State.pendingVendorLabel = "Approaching Night Vendor..."
+						Fn.updateVendorStatus()
+						humanoid:MoveTo(vendorRoot.Position)
+						task.wait(0.35)
+					else
+						local infoOk, vendorInfo = pcall(function()
+							return Mod.NetModule:Invoke("VendorInfo")
+						end)
+
+						local nmCfg = Mod.RemoteConfig.NightMarket
+						local buyRemoteName = (nmCfg and nmCfg.Buy and nmCfg.Buy.Name) or "VendorBuy"
+						local boughtAny = false
+						local unboughtMatchingRemaining = 0
+
+						if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
+							local cycleTag = vendorInfo.EndTime or vendorInfo.RefreshTime or vendorInfo.DespawnTime or vendorInfo.SpawnTime or vendorInfo.Seed
+							if cycleTag ~= nil then
+								local tagStr = "cycle_" .. tostring(cycleTag)
+								if State.vendorSessionKey ~= "" and State.vendorSessionKey ~= tagStr then
+									Fn.resetVendorSession(tagStr)
+								elseif State.vendorSessionKey == "" then
+									State.vendorSessionKey = tagStr
+								end
+							end
+
+							for _, entry in ipairs(vendorInfo.Items) do
+								if not isAlive() or not State.autoBuyVendorEnabled or not Fn.isNightActive() then
+									break
+								end
+								if typeof(entry) ~= "table" or typeof(entry.Name) ~= "string" then
+									continue
+								end
+
+								local itemName = entry.Name
+								if State.vendorSoldOutItems[itemName] then
+									continue
+								end
+
+								if entry.Purchased == true or entry.Bought == true or entry.Owned == true or entry.SoldOut == true then
+									State.vendorSoldOutItems[itemName] = true
+									continue
+								end
+
+								local rawStock = tonumber(entry.Remaining) or tonumber(entry.Stock) or 0
+								if typeof(entry.Purchased) == "number" and tonumber(entry.Stock) then
+									rawStock = math.max(0, (tonumber(entry.Stock) :: number) - entry.Purchased)
+								end
+
+								if rawStock <= 0 then
+									State.vendorSoldOutItems[itemName] = true
+									continue
+								end
+
+								if State.vendorInitialStock[itemName] == nil then
+									State.vendorInitialStock[itemName] = rawStock
+								end
+
+								local alreadyBought = State.vendorPurchasedCounts[itemName] or 0
+								local effectiveRemaining: number
+								if rawStock < State.vendorInitialStock[itemName] then
+									effectiveRemaining = rawStock
+								else
+									effectiveRemaining = math.max(0, rawStock - alreadyBought)
+								end
+
+								if effectiveRemaining <= 0 then
+									State.vendorSoldOutItems[itemName] = true
+									continue
+								end
+
+								local food = Mod.FoodConfig.Get(itemName)
+								local price = tonumber(entry.Price) or (food and tonumber(food.Price)) or 0
+								if food and Fn.shouldBuyVendorFood(food) and price > 0 then
+									while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoBuyVendorEnabled and Fn.isNightActive() do
+										State.pendingVendorLabel = string.format("Buying %s ($%s)...", itemName, Fn.shortNum(price))
+										Fn.updateVendorStatus()
+
+										local ok, res = pcall(function()
+											return Mod.NetModule:Invoke(buyRemoteName, itemName)
+										end)
+
+										local failed = (not ok)
+											or (res == false)
+											or (res == nil)
+											or (typeof(res) == "table" and (
+												res.Success == false
+												or res.success == false
+												or res.Bought == false
+												or res.Purchased == false
+												or res.Error ~= nil
+												or res.SoldOut == true
+												or res.OutOfStock == true
+											))
+
+										-- Always mark as done for this item on any failure so we never loop buy
+										if failed then
+											State.vendorSoldOutItems[itemName] = true
+											State.vendorPurchasedCounts[itemName] = (State.vendorPurchasedCounts[itemName] or 0) + 1
+											effectiveRemaining = 0
+											break
+										end
+
+										Counts.vendorBought += 1
+										boughtAny = true
+										alreadyBought += 1
+										State.vendorPurchasedCounts[itemName] = alreadyBought
+										effectiveRemaining -= 1
+
+										if typeof(res) == "table" and typeof(res.Items) == "table" then
+											for _, updated in ipairs(res.Items) do
+												if updated.Name == itemName then
+													local updatedStock = tonumber(updated.Remaining) or tonumber(updated.Stock) or 0
+													if updatedStock <= 0 or updated.Purchased == true or updated.SoldOut == true then
+														effectiveRemaining = 0
+													end
+													break
+												end
+											end
+										end
+
+										if effectiveRemaining <= 0 then
+											State.vendorSoldOutItems[itemName] = true
+										end
+
+										State.pendingVendorLabel = "Bought " .. itemName .. "!"
+										Fn.updateVendorStatus()
+										task.wait(0.15)
+									end
+
+									if not State.vendorSoldOutItems[itemName] and effectiveRemaining > 0 then
+										unboughtMatchingRemaining += 1
+									end
+								end
+							end
+						end
+
+						if unboughtMatchingRemaining == 0 then
+							State.vendorNightDone = true
+							State.pendingVendorLabel = if boughtAny then "Bought all stock (done for tonight)" else "No stock available (done for tonight)"
+						else
+							State.pendingVendorLabel = "Need more cash for remaining stock"
+						end
+
+						Fn.updateVendorStatus()
+						State.vendorBusy = false
+						Fn.updateThrowStatus()
+					end
+				else
+					State.vendorBusy = false
+					State.pendingVendorLabel = "Waiting for Night Vendor spawn..."
+					Fn.updateVendorStatus()
+					Fn.updateThrowStatus()
+				end
+			end
+		else
+			if not Fn.isNightActive() or not State.autoBuyVendorEnabled then
+				State.vendorBusy = false
+			end
+			if State.pendingVendorLabel then
+				State.pendingVendorLabel = nil
+				Fn.updateVendorStatus()
+			end
+		end
+		task.wait(0.4)
+	end
+end)
+
+-- Auto-continue egg hatch screen while Auto Throw + Skip is active
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if Fn.isSkipActive() then
+			pcall(Fn.pressEggHatchContinue)
+		end
+		task.wait(0.08)
+	end
+end)
+
+-- Equip-first Throw movement + Pad Re-Arm Unstick + Bench fallback when out of balut
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		Fn.syncSkipSetting()
+		Fn.handleRevealChoicesUi()
+
+		if State.petStationBusy then
+			Timers.onPadIdleSince = 0
+			task.wait(0.25)
+			continue
+		end
+
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if Fn.isThrowPhaseActive() and humanoid and root and humanoid.Health > 0 then
+			if Mod.ThrowState.Phase == "Idle" then
+				State.pendingThrowLabel = nil
+				local balutTool = Fn.pickBestBalutTool()
+				if not balutTool then
+					Timers.onPadIdleSince = 0
+					State.rearmingThrowPad = false
+					local heldTool = character:FindFirstChildWhichIsA("Tool")
+					if heldTool and heldTool:GetAttribute("SeedTool") then
+						humanoid:UnequipTools()
+					end
+					if State.fallbackBenchWhenNoBalut then
+						Fn.updateThrowStatus("No balut -> Bench fallback")
+						Fn.updateBenchStatus()
+						if not OnPullUpBar.Value then
+							local benchTarget = Fn.getBenchTargetPosition()
+							if benchTarget then
+								humanoid:MoveTo(benchTarget)
+							end
+						end
+					else
+						Fn.updateThrowStatus("No balut found!")
+					end
+				else
+					if OnPullUpBar.Value then
+						Timers.onPadIdleSince = 0
+						Fn.updateThrowStatus("Leaving bench...")
+						Mod.StopTraining:FireServer()
+						task.wait(0.45)
+					else
+						local pad = Fn.getThrowPad()
+						if not pad then
+							Timers.onPadIdleSince = 0
+							Fn.updateThrowStatus("Waiting for throw pad...")
+						elseif balutTool.Parent ~= character then
+							-- Equip before stepping onto ThrowPad so ThrowController never triggers PushBack()
+							Timers.onPadIdleSince = 0
+							Fn.updateThrowStatus("Equipping " .. balutTool.Name .. "...")
+							humanoid:EquipTool(balutTool)
+							if Fn.isOnPad(pad, root.Position) then
+								humanoid:MoveTo(Fn.getThrowPadRearmPoint(pad))
+							end
+						elseif not Fn.isOnPad(pad, root.Position) then
+							Timers.onPadIdleSince = 0
+							State.rearmingThrowPad = false
+							Fn.updateThrowStatus("Walking to throw pad...")
+							humanoid:MoveTo(pad.Position)
+						else
+							-- Character is standing on ThrowPad with balut equipped; unstick if v_u_39 is false
+							if Timers.onPadIdleSince == 0 then
+								Timers.onPadIdleSince = os.clock()
+							end
+							if os.clock() - Timers.onPadIdleSince >= 0.85 or State.rearmingThrowPad then
+								State.rearmingThrowPad = true
+								Fn.updateThrowStatus("Re-arming throw pad...")
+								humanoid:MoveTo(Fn.getThrowPadRearmPoint(pad))
+							else
+								Fn.updateThrowStatus("Entering throw stance...")
+							end
+						end
+					end
+				end
+			else
+				Timers.onPadIdleSince = 0
+				State.rearmingThrowPad = false
+				Fn.updateThrowStatus(State.pendingThrowLabel or ("Phase: " .. tostring(Mod.ThrowState.Phase)))
+			end
+		else
+			Timers.onPadIdleSince = 0
+			State.rearmingThrowPad = false
+			if Fn.isNightActive() and State.autoThrowAtNightEnabled and Fn.isNightVendorActive() and State.vendorBusy then
+				Fn.updateThrowStatus("Paused (Night Vendor)")
+			end
+		end
+
+		task.wait(0.2)
+	end
+end)
+
+return {
+	loaded = true,
+}
