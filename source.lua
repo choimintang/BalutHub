@@ -35,9 +35,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.5",
+	Name = "Balut Hub  |  v2.6",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.5 • Perf • Safer hooks • Day ≤ rarity • $/s sell",
+	LoadingSubtitle = "v2.6 • Playtime fix • Separate Skip • Night reserve",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -81,6 +81,7 @@ local State = {
 	-- Merged Throw + Skip Animations + Telemetry
 	autoThrowEnabled = false,
 	autoThrowAtNightEnabled = false,
+	skipThrowEnabled = false,
 	appliedSkipActive = false,
 	savedSkipSetting = nil :: boolean?,
 	reserveBalutRarity = "None (Throw All)",
@@ -901,7 +902,8 @@ function Fn.isAuto2xActive(): boolean
 end
 
 function Fn.isSkipActive(): boolean
-	return Fn.isThrowPhaseActive()
+	-- Independent toggle: works whenever enabled (not tied only to throw phase)
+	return State.skipThrowEnabled == true
 end
 
 function Fn.syncSkipSetting()
@@ -1320,7 +1322,7 @@ function Fn.updateThrowStatus(stateLabel: string?)
 			local modePrefix = if isNight
 				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
 				else string.format("[DAY: ≤%s] ", State.minDayThrowRarity)
-			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. " (Skip ON)"
+			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)")
 		end
 	end
 
@@ -1368,6 +1370,7 @@ function Fn.getDefaultConfigTable(): { [string]: any }
 		autoBuyVendorEnabled = false,
 		autoThrowEnabled = false,
 		autoThrowAtNightEnabled = false,
+		skipThrowEnabled = false,
 		reserveBalutRarity = "None (Throw All)",
 		throwBestAtNightEnabled = true,
 		minDayThrowRarity = "Common",
@@ -1409,6 +1412,7 @@ function Fn.buildConfigTable(): { [string]: any }
 		autoBuyVendorEnabled = State.autoBuyVendorEnabled,
 		autoThrowEnabled = State.autoThrowEnabled,
 		autoThrowAtNightEnabled = State.autoThrowAtNightEnabled,
+		skipThrowEnabled = State.skipThrowEnabled,
 		reserveBalutRarity = State.reserveBalutRarity,
 		throwBestAtNightEnabled = State.throwBestAtNightEnabled,
 		minDayThrowRarity = State.minDayThrowRarity,
@@ -1549,6 +1553,11 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 		State.autoThrowAtNightEnabled = cfg.autoThrowAtNightEnabled
 		State.pendingThrowLabel = nil
 		setCtrl(UI.controls.autoThrowAtNightToggle, State.autoThrowAtNightEnabled)
+	end
+	if typeof(cfg.skipThrowEnabled) == "boolean" then
+		State.skipThrowEnabled = cfg.skipThrowEnabled
+		setCtrl(UI.controls.skipThrowToggle, State.skipThrowEnabled)
+		Fn.syncSkipSetting()
 	end
 	if typeof(cfg.reserveBalutRarity) == "string" then
 		State.reserveBalutRarity = cfg.reserveBalutRarity
@@ -1774,12 +1783,11 @@ function Fn.pickBestBalutTool(): Tool?
 
 	local isNight = Fn.isNightActive()
 	-- Day: throw selected rarity and BELOW (e.g. Legendary → Common..Legendary)
-	-- Night + best: ignore reserve and pick highest score
+	-- Night: still respects reserve (max rarity you can throw); "best at night" only ranks within allowed
 	local maxDayRank = if not isNight
 		then Fn.getRarityRank(State.minDayThrowRarity)
 		else nil
-	local ignoreReserve = isNight and State.throwBestAtNightEnabled
-	local reserveRank = if ignoreReserve or State.reserveBalutRarity == "None (Throw All)"
+	local reserveRank = if State.reserveBalutRarity == "None (Throw All)"
 		then nil
 		else Fn.getRarityRank(State.reserveBalutRarity)
 
@@ -3064,7 +3072,7 @@ do
 	Tabs.throw:CreateSection("Throw Automation")
 
 	UI.controls.autoThrowToggle = Tabs.throw:CreateToggle({
-		Name = "Auto Throw + Skip Animations",
+		Name = "Auto Throw",
 		CurrentValue = false,
 		Flag = "AutoThrow",
 		Callback = function(enabled: boolean)
@@ -3075,6 +3083,20 @@ do
 			Fn.updateThrowStatus()
 			Fn.updateBenchStatus()
 			Fn.updateRollStatus()
+		end,
+	})
+
+	UI.controls.skipThrowToggle = Tabs.throw:CreateToggle({
+		Name = "Skip Throw Animations / Reveal",
+		CurrentValue = false,
+		Flag = "SkipThrow",
+		Callback = function(enabled: boolean)
+			State.skipThrowEnabled = enabled
+			Fn.syncSkipSetting()
+			Fn.updateThrowStatus()
+			if enabled then
+				notify("Skip Throw", "Animations & reveal skip ON", 2)
+			end
 		end,
 	})
 
@@ -3096,7 +3118,7 @@ do
 	Tabs.throw:CreateSection("Day / Night Balut Rules")
 
 	UI.controls.throwBestAtNightToggle = Tabs.throw:CreateToggle({
-		Name = "Throw Best Balut at Night (Ignore Reserve)",
+		Name = "Prefer Best Balut at Night (still respects Reserve)",
 		CurrentValue = true,
 		Flag = "ThrowBestAtNight",
 		Callback = function(enabled: boolean)
@@ -3125,7 +3147,7 @@ do
 	Tabs.throw:CreateSection("Throw Safeguards")
 
 	UI.dropdowns.reserveBalutRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Keep Rarity & Above (Do Not Throw)",
+		Name = "Reserve: Max Rarity Allowed (Day & Night)",
 		Options = Data.RESERVE_BALUT_OPTIONS,
 		CurrentOption = { "None (Throw All)" },
 		MultipleOptions = false,
@@ -3424,7 +3446,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "Loaded v2.5 — perf • safer hooks • day ≤ rarity • $/s sell", 2.5)
+		notify("Balut Hub Ready", "Loaded v2.6 — Playtime claim fixed • Separate Skip • Night respects reserve", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -3528,74 +3550,53 @@ task.spawn(function()
 				end
 			end
 
-			-- Only check ~every 8s and ONLY claim tiers that are ready (no spam)
-			if os.clock() - Timers.afkRewardCheck >= 8 then
+			-- Playtime: GetPlaytimeRewardsStatus then ClaimPlaytimeReward(tier) only when ready
+			if os.clock() - Timers.afkRewardCheck >= 6 then
 				Timers.afkRewardCheck = os.clock()
-				local playtimeCfg = Mod.RemoteConfig.PlaytimeRewards or Mod.RemoteConfig.Playtime or Mod.RemoteConfig.AFKRewards
-				local claimDef = playtimeCfg and (playtimeCfg.Claim or playtimeCfg.ClaimReward or playtimeCfg.ClaimAll)
-				local statusDef = playtimeCfg and (playtimeCfg.GetStatus or playtimeCfg.Status)
-
-				local maxTiers = 8
-				if typeof(Mod.PlaytimeRewardsConfig) == "table" and typeof(Mod.PlaytimeRewardsConfig.Tiers) == "table" then
-					maxTiers = #Mod.PlaytimeRewardsConfig.Tiers
+				local statusOk, status = pcall(function()
+					return Mod.NetModule:Invoke("GetPlaytimeRewardsStatus")
+				end)
+				if not statusOk or typeof(status) ~= "table" then
+					-- try RF path
+					statusOk, status = Fn.invokeRemoteByName("GetPlaytimeRewardsStatus")
 				end
-
-				local readyTiers: { number } = {}
-				if statusDef then
-					local okSt, status = Fn.callRemoteDef(statusDef)
-					if okSt and typeof(status) == "table" then
-						-- Support common shapes: { Tiers = { {Ready=true}, ... } } or { [1]=true, ... } or { Ready = {1,3} }
-						local tiers = status.Tiers or status.tiers or status.Rewards or status
-						if typeof(tiers) == "table" then
-							if typeof(status.Ready) == "table" then
-								for _, t in ipairs(status.Ready) do
-									if typeof(t) == "number" then
-										table.insert(readyTiers, t)
-									end
-								end
-							else
-								for i, entry in pairs(tiers) do
-									local idx = if typeof(i) == "number" then i else tonumber(i)
-									if typeof(entry) == "boolean" and entry == true and idx then
-										table.insert(readyTiers, idx)
-									elseif typeof(entry) == "table" then
-										local isReady = entry.Ready == true or entry.ready == true or entry.CanClaim == true or entry.Claimable == true or entry.Available == true
-										if isReady and idx then
-											table.insert(readyTiers, idx)
-										end
-									end
-								end
+				if statusOk and typeof(status) == "table" and typeof(status.StartedAt) == "number" then
+					local claimedSet: { [number]: boolean } = {}
+					if typeof(status.ClaimedTiers) == "table" then
+						for _, tierIdx in ipairs(status.ClaimedTiers) do
+							if typeof(tierIdx) == "number" then
+								claimedSet[tierIdx] = true
 							end
 						end
 					end
-				end
-
-				-- If status didn't give us a list, do NOT spam every tier — skip claim this cycle
-				if claimDef and #readyTiers > 0 then
-					for _, tier in ipairs(readyTiers) do
-						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
-							break
-						end
-						local ok, res = Fn.callRemoteDef(claimDef, tier)
-						if ok and res ~= false and res ~= nil then
-							Counts.claimedAfk += 1
-							Fn.updateAfkStatus(string.format("Claimed playtime tier %d", tier))
-						end
-						task.wait(0.15)
+					local elapsed = 0
+					pcall(function()
+						elapsed = Workspace:GetServerTimeNow() - status.StartedAt
+					end)
+					if elapsed < 0 then
+						elapsed = 0
 					end
-				elseif claimDef and statusDef == nil then
-					-- Fallback only when GetStatus does not exist: try tiers slowly, stop after first failure
-					for tier = 1, maxTiers do
+					local tiers = (typeof(Mod.PlaytimeRewardsConfig) == "table" and Mod.PlaytimeRewardsConfig.Tiers) or {}
+					for tierIdx, tierDef in ipairs(tiers) do
 						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
 							break
 						end
-						local ok, res = Fn.callRemoteDef(claimDef, tier)
-						if ok and res ~= false and res ~= nil then
-							Counts.claimedAfk += 1
-							Fn.updateAfkStatus(string.format("Claimed playtime tier %d", tier))
-							task.wait(0.2)
-						else
-							break
+						if claimedSet[tierIdx] then
+							continue
+						end
+						local needSec = (typeof(tierDef) == "table" and typeof(tierDef.Minutes) == "number") and (tierDef.Minutes * 60) or math.huge
+						if elapsed >= needSec then
+							local claimOk, claimRes = pcall(function()
+								return Mod.NetModule:Invoke("ClaimPlaytimeReward", tierIdx)
+							end)
+							if not claimOk then
+								claimOk, claimRes = Fn.invokeRemoteByName("ClaimPlaytimeReward", tierIdx)
+							end
+							if claimOk and claimRes ~= false then
+								Counts.claimedAfk += 1
+								Fn.updateAfkStatus(string.format("Claimed playtime tier %d (%sm)", tierIdx, tostring(tierDef.Minutes)))
+								task.wait(0.35)
+							end
 						end
 					end
 				end
