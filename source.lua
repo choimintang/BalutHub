@@ -1,5 +1,5 @@
 --[[
-	Balut Hub v2.8  —  "Roll and Throw a Balut" (Duwende)
+	Balut Hub v2.8.1  —  "Roll and Throw a Balut" (Duwende)
 	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
 	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
 
@@ -66,9 +66,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.8",
+	Name = "Balut Hub  |  v2.8.1",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.8 • live configs • AutoClick/AutoRoll • Extra tab",
+	LoadingSubtitle = "v2.8.1 • AutoRoll • Santa/Ulan/FreeGifts • no AutoClick",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -93,7 +93,7 @@ local State = {
 	autoBenchPressEnabled = false,
 	autoUpgradeBenchEnabled = false,
 	unlockBenchShiftEnabled = true,
-	useOfficialAutoClick = true,
+	useOfficialAutoClick = false, -- removed: needs gamepass
 	useOfficialAutoRoll = true,
 
 	-- Roll & Buy
@@ -137,6 +137,9 @@ local State = {
 	afkThrowSeconds = 30,
 	autoClaimAfkRewardsEnabled = false,
 	autoLiveEventsEnabled = false,
+	autoSantaGiftsEnabled = false,
+	autoUlanCatchEnabled = false,
+	autoFreeGiftsEnabled = false,
 	autoRebirthEnabled = false,
 	noLevelUpShakeEnabled = true,
 	antiAfkEnabled = true,
@@ -193,6 +196,7 @@ local Timers = {
 	sellPets = 0,
 	fusePets = 0,
 	afkRewardCheck = 0,
+	freeGifts = 0,
 	afkPing = 0,
 	revealClick = 0,
 	onPadIdleSince = 0,
@@ -1135,6 +1139,161 @@ function Fn.stopOfficialAutoRoll()
 		Mod.NetModule:Invoke(def.Name)
 	end)
 end
+
+function Fn.fireProximityPrompt(prompt: ProximityPrompt)
+	pcall(function()
+		if fireproximityprompt then
+			fireproximityprompt(prompt)
+		else
+			prompt:InputHoldBegin()
+			task.wait(math.max(0.05, prompt.HoldDuration or 0))
+			prompt:InputHoldEnd()
+		end
+	end)
+end
+
+function Fn.collectSantaGifts(): number
+	local folder = Workspace:FindFirstChild("SantaGifts")
+	if not folder then
+		return 0
+	end
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not (root and humanoid and humanoid.Health > 0) then
+		return 0
+	end
+	local collected = 0
+	for _, inst in ipairs(folder:GetDescendants()) do
+		if not isAlive() or not State.autoSantaGiftsEnabled then
+			break
+		end
+		if inst:IsA("ProximityPrompt") and inst.Enabled then
+			local part = inst.Parent
+			if part and part:IsA("BasePart") then
+				local dist = (root.Position - part.Position).Magnitude
+				if dist > 4 then
+					humanoid:MoveTo(part.Position)
+					task.wait(0.25)
+				end
+				Fn.fireProximityPrompt(inst)
+				collected += 1
+				task.wait(0.2)
+			end
+		end
+	end
+	return collected
+end
+
+function Fn.catchUlanDrops(): number
+	-- Prefer server remote when available
+	local caught = 0
+	local catchName = "UlanCatch"
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut and Mod.RemoteConfig.UlanNgBalut.Catch
+	if typeof(def) == "table" and typeof(def.Name) == "string" then
+		catchName = def.Name
+	end
+	local folderNames = { "UlanNgBalut", "UlanDrops", "BalutRain", "Drops" }
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not root then
+		return 0
+	end
+	for _, fname in ipairs(folderNames) do
+		local folder = Workspace:FindFirstChild(fname)
+		if folder then
+			for _, part in ipairs(folder:GetDescendants()) do
+				if not isAlive() or not State.autoUlanCatchEnabled then
+					return caught
+				end
+				if part:IsA("BasePart") then
+					local dist = (root.Position - part.Position).Magnitude
+					if dist <= 12 then
+						local ok = pcall(function()
+							Mod.NetModule:Invoke(catchName, part)
+						end)
+						if not ok then
+							pcall(function()
+								Mod.NetModule:RemoteEvent(catchName):FireServer(part)
+							end)
+						end
+						-- also try prompt if any
+						local prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+						if prompt then
+							Fn.fireProximityPrompt(prompt)
+						end
+						caught += 1
+						task.wait(0.08)
+					end
+				end
+			end
+		end
+	end
+	-- Sweep all proximity prompts near player during event
+	if Workspace:GetAttribute("UlanStart") or (ReplicatedStorage:FindFirstChild("ActiveEvents") and ReplicatedStorage.ActiveEvents:FindFirstChild("UlanNgBalut")) then
+		for _, prompt in ipairs(Workspace:GetDescendants()) do
+			if prompt:IsA("ProximityPrompt") and prompt.Enabled then
+				local parent = prompt.Parent
+				if parent and parent:IsA("BasePart") then
+					if (root.Position - parent.Position).Magnitude <= 10 then
+						Fn.fireProximityPrompt(prompt)
+						caught += 1
+					end
+				end
+			end
+		end
+	end
+	return caught
+end
+
+function Fn.claimFreeGiftsReady(): number
+	local claimed = 0
+	local statusName = "FreeGiftsGetStatus"
+	local spinName = "FreeGiftsSpin"
+	local fg = Mod.RemoteConfig and Mod.RemoteConfig.FreeGifts
+	if typeof(fg) == "table" then
+		if typeof(fg.GetStatus) == "table" and typeof(fg.GetStatus.Name) == "string" then
+			statusName = fg.GetStatus.Name
+		end
+		if typeof(fg.Spin) == "table" and typeof(fg.Spin.Name) == "string" then
+			spinName = fg.Spin.Name
+		end
+	end
+	local ok, status = pcall(function()
+		return Mod.NetModule:Invoke(statusName)
+	end)
+	if not ok or typeof(status) ~= "table" then
+		return 0
+	end
+	local tiers = status.Tiers or status
+	if typeof(tiers) ~= "table" then
+		return 0
+	end
+	for tierIdx, tierInfo in pairs(tiers) do
+		if not isAlive() or not State.autoFreeGiftsEnabled then
+			break
+		end
+		local remaining = 0
+		if typeof(tierInfo) == "table" then
+			remaining = tierInfo.RemainingSeconds or tierInfo.Remaining or 0
+		elseif typeof(tierInfo) == "number" then
+			remaining = tierInfo
+		end
+		local idx = if typeof(tierIdx) == "number" then tierIdx else tonumber(tierIdx)
+		if remaining <= 0 and idx then
+			local spinOk = pcall(function()
+				Mod.NetModule:Invoke(spinName, idx)
+			end)
+			if spinOk then
+				claimed += 1
+				task.wait(0.4)
+			end
+		end
+	end
+	return claimed
+end
+
+
 
 function Fn.isSkipActive(): boolean
 	-- Independent toggle: works whenever enabled (not tied only to throw phase)
@@ -3208,6 +3367,35 @@ do
 
 	-- (Live events / rebirth / QoL moved to Extra tab)
 
+	Tabs.extra:CreateSection("Holiday / Update Events")
+
+	UI.controls.autoSantaGiftsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Collect Santa Presents",
+		CurrentValue = false,
+		Flag = "AutoSantaGifts",
+		Callback = function(enabled: boolean)
+			State.autoSantaGiftsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoUlanCatchToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Catch Balut Rain (Ulan)",
+		CurrentValue = false,
+		Flag = "AutoUlanCatch",
+		Callback = function(enabled: boolean)
+			State.autoUlanCatchEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoFreeGiftsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Spin Free Gifts (when ready)",
+		CurrentValue = false,
+		Flag = "AutoFreeGifts",
+		Callback = function(enabled: boolean)
+			State.autoFreeGiftsEnabled = enabled
+		end,
+	})
+
 	Tabs.extra:CreateSection("Live Events & Progression")
 
 	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
@@ -3307,18 +3495,6 @@ do
 		end,
 	})
 
-	UI.controls.useOfficialAutoClickToggle = Tabs.bench:CreateToggle({
-		Name = "Use Official AutoClick (if owned)",
-		CurrentValue = true,
-		Flag = "UseOfficialAutoClick",
-		Callback = function(enabled: boolean)
-			State.useOfficialAutoClick = enabled
-			if enabled and Fn.isAuto2xActive() then
-				Fn.ensureOfficialAutoClick()
-			end
-			Fn.updateBenchStatus()
-		end,
-	})
 
 	UI.controls.unlockBenchShiftToggle = Tabs.bench:CreateToggle({
 		Name = "Unlock Shift-Lock on Bench",
@@ -3861,7 +4037,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "v2.8 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
+		notify("Balut Hub Ready", "v2.8.1 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -4153,10 +4329,6 @@ task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if Fn.isAuto2xActive() then
-			-- Prefer game AutoClick gamepass when owned
-			if State.useOfficialAutoClick and Fn.hasOfficialAutoClick() then
-				Fn.ensureOfficialAutoClick()
-			end
 			Fn.ensureButtonHooked()
 			Fn.tryClickX2()
 			task.wait(0.35)
@@ -4681,6 +4853,26 @@ task.spawn(function()
 		task.wait(if Fn.isThrowPhaseActive() then 0.25 else 0.45)
 	end
 end)
+
+
+-- Holiday / update events: Santa presents, Ulan rain, Free Gifts
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if State.autoSantaGiftsEnabled then
+			pcall(Fn.collectSantaGifts)
+		end
+		if State.autoUlanCatchEnabled then
+			pcall(Fn.catchUlanDrops)
+		end
+		if State.autoFreeGiftsEnabled and os.clock() - (Timers.freeGifts or 0) >= 5 then
+			Timers.freeGifts = os.clock()
+			pcall(Fn.claimFreeGiftsReady)
+		end
+		task.wait(0.6)
+	end
+end)
+
 
 return {
 	loaded = true,
