@@ -1,20 +1,19 @@
 --[[
-	Balut Hub v2.7  —  "Roll and Throw a Balut" (Duwende)
-	Refactor pass: verified module/remote/attribute layout against the live game,
-	fixed mutation detection + playtime elapsed, cached hot lookups, and guarded
-	the per-tick UI/reveal scans.
+	Balut Hub v2.8  —  "Roll and Throw a Balut" (Duwende)
+	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
+	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
 
 	TABLE OF CONTENTS
 	  1.  Bootstrap & executor identity
-	  2.  Services, LocalPlayer, UI window, tabs
+	  2.  Services, LocalPlayer, UI window, tabs (incl. Extra)
 	  3.  Persistent state (State / Counts / Timers / UI handles)
 	  4.  Cache + connection tracking helpers
 	  5.  Status paragraph plumbing
 	  6.  Game module loader (optional modules are non-fatal)
-	  7.  Static data pulled from game configs
+	  7.  Live data from game configs (rarities, baluts, mutations)
 	  8.  Core helpers (numbers, rarity, world/player queries)
-	  9.  Bench automation
-	  10. Roll & Night Vendor
+	  9.  Bench automation (+ official AutoClick)
+	  10. Roll & Night Vendor (+ official AutoRoll)
 	  11. Throw automation
 	  12. Pets (equip / fuse / sell)
 	  13. Config save / load / reset
@@ -67,9 +66,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.7",
+	Name = "Balut Hub  |  v2.8",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.7 • verified configs • mutation-safe pets • faster lookups",
+	LoadingSubtitle = "v2.8 • live configs • AutoClick/AutoRoll • Extra tab",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -82,6 +81,7 @@ local Tabs = {
 	roll = Window:CreateTab("Roll & Vendor"),
 	throw = Window:CreateTab("Throw"),
 	pets = Window:CreateTab("Pets"),
+	extra = Window:CreateTab("Extra"),
 	config = Window:CreateTab("Configs"),
 }
 
@@ -93,6 +93,8 @@ local State = {
 	autoBenchPressEnabled = false,
 	autoUpgradeBenchEnabled = false,
 	unlockBenchShiftEnabled = true,
+	useOfficialAutoClick = true,
+	useOfficialAutoRoll = true,
 
 	-- Roll & Buy
 	autoRollBuyEnabled = false,
@@ -403,6 +405,16 @@ do
 			end)
 			Mod.Tags = if okTags then tagsCfg else nil
 
+			local okMut, mutCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("MutationsConfig"))
+			end)
+			Mod.MutationsConfig = if okMut then mutCfg else nil
+
+			local okMonet, monetCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("MonetizationConfig"))
+			end)
+			Mod.MonetizationConfig = if okMonet then monetCfg else nil
+
 			Mod.ThrowInput = dynRequire(ThrowFolder:WaitForChild("ThrowInput"))
 			Mod.ThrowTimingBar = dynRequire(ThrowFolder:WaitForChild("ThrowTimingBar"))
 			Mod.ThrowRevealChoices = dynRequire(ThrowFolder:WaitForChild("ThrowRevealChoices"))
@@ -469,18 +481,56 @@ do
 	Data.SELL_STATION_RANGE = math.min(8, math.max(6, Data.SELL_MAX_DISTANCE - 4))
 	Data.SELL_BATCH_SIZE = math.min(100, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.MAX_ITEMS_PER_SELL) or 100)
 
-	Data.RARITY_ORDER = {
-		"Common",
-		"UnCommon",
-		"Rare",
-		"Epic",
-		"Legendary",
-		"Mythic",
-		"Divine",
-		"Cosmic",
-		"Eternal",
-		"Secret",
-	}
+	-- Live rarity list: discovered from FoodConfig / AnimalsConfig (not hardcoded)
+	local raritySeen: { [string]: boolean } = {}
+	local rarityList: { string } = {}
+	local function addRarity(name: any)
+		if typeof(name) ~= "string" or name == "" or raritySeen[name] then
+			return
+		end
+		raritySeen[name] = true
+		table.insert(rarityList, name)
+	end
+	-- Prefer explicit order if AnimalsConfig exposes one
+	if typeof(Mod.AnimalsConfig) == "table" then
+		local order = Mod.AnimalsConfig.RarityOrder or Mod.AnimalsConfig.Rarities or Mod.AnimalsConfig.RarityList
+		if typeof(order) == "table" then
+			for _, n in ipairs(order) do
+				addRarity(n)
+			end
+		end
+	end
+	if typeof(Mod.FoodConfig) == "table" and typeof(Mod.FoodConfig.Foods) == "table" then
+		for _, food in ipairs(Mod.FoodConfig.Foods) do
+			if typeof(food) == "table" then
+				addRarity(food.Rarity)
+			end
+		end
+	end
+	if typeof(Mod.AnimalsConfig) == "table" then
+		local animals = Mod.AnimalsConfig.Animals or Mod.AnimalsConfig.List or Mod.AnimalsConfig
+		if typeof(animals) == "table" then
+			for _, entry in pairs(animals) do
+				if typeof(entry) == "table" then
+					addRarity(entry.Rarity or entry.rarity)
+				end
+			end
+		end
+	end
+	-- Fallback baseline if configs empty
+	if #rarityList == 0 then
+		for _, n in ipairs({ "Common", "UnCommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Cosmic", "Eternal", "Secret" }) do
+			addRarity(n)
+		end
+	end
+	Data.RARITY_ORDER = rarityList
+
+	Data.MUTATION_ORDER = {}
+	if typeof(Mod.MutationsConfig) == "table" and typeof(Mod.MutationsConfig.Order) == "table" then
+		for _, n in ipairs(Mod.MutationsConfig.Order) do
+			table.insert(Data.MUTATION_ORDER, n)
+		end
+	end
 
 	Data.KEEP_RARITY_OPTIONS = { "None (Sell All Below $)" }
 	Data.RESERVE_BALUT_OPTIONS = { "None (Throw All)" }
@@ -1030,6 +1080,62 @@ function Fn.isAuto2xActive(): boolean
 	return State.autoBenchPressEnabled or Fn.isBenchPhaseActive() or Fn.isBenchFallbackActive()
 end
 
+function Fn.hasOfficialAutoClick(): boolean
+	return LocalPlayer:GetAttribute("AutoClickOwned") == true
+end
+
+function Fn.isOfficialAutoClickOn(): boolean
+	return LocalPlayer:GetAttribute("AutoClickOn") == true
+end
+
+function Fn.setOfficialAutoClick(enabled: boolean)
+	local name = "SetAutoClick"
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.PullUpBar and Mod.RemoteConfig.PullUpBar.SetAutoClick
+	if typeof(def) == "table" and typeof(def.Name) == "string" then
+		name = def.Name
+	end
+	pcall(function()
+		Mod.NetModule:RemoteEvent(name):FireServer(enabled == true)
+	end)
+end
+
+function Fn.ensureOfficialAutoClick(): boolean
+	if not State.useOfficialAutoClick then
+		return false
+	end
+	if not Fn.hasOfficialAutoClick() then
+		return false
+	end
+	if not Fn.isOfficialAutoClickOn() then
+		Fn.setOfficialAutoClick(true)
+	end
+	return true
+end
+
+function Fn.startOfficialAutoRoll(): boolean
+	if not State.useOfficialAutoRoll then
+		return false
+	end
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.Food and Mod.RemoteConfig.Food.AutoRollStart
+	if typeof(def) ~= "table" or typeof(def.Name) ~= "string" then
+		return false
+	end
+	local ok = pcall(function()
+		Mod.NetModule:Invoke(def.Name)
+	end)
+	return ok
+end
+
+function Fn.stopOfficialAutoRoll()
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.Food and Mod.RemoteConfig.Food.AutoRollStop
+	if typeof(def) ~= "table" or typeof(def.Name) ~= "string" then
+		return
+	end
+	pcall(function()
+		Mod.NetModule:Invoke(def.Name)
+	end)
+end
+
 function Fn.isSkipActive(): boolean
 	-- Independent toggle: works whenever enabled (not tied only to throw phase)
 	return State.skipThrowEnabled == true
@@ -1524,6 +1630,8 @@ function Fn.buildConfigTable(): { [string]: any }
 		antiAfkEnabled = State.antiAfkEnabled,
 		autoBenchPressEnabled = State.autoBenchPressEnabled,
 		autoUpgradeBenchEnabled = State.autoUpgradeBenchEnabled,
+		useOfficialAutoClick = State.useOfficialAutoClick,
+		useOfficialAutoRoll = State.useOfficialAutoRoll,
 		unlockBenchShiftEnabled = State.unlockBenchShiftEnabled,
 		rollBuyMode = State.rollBuyMode,
 		minBuyRarity = State.minBuyRarity,
@@ -1620,6 +1728,14 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 	if typeof(cfg.autoUpgradeBenchEnabled) == "boolean" then
 		State.autoUpgradeBenchEnabled = cfg.autoUpgradeBenchEnabled
 		setCtrl(UI.controls.autoUpgradeBenchToggle, State.autoUpgradeBenchEnabled)
+	end
+	if typeof(cfg.useOfficialAutoClick) == "boolean" then
+		State.useOfficialAutoClick = cfg.useOfficialAutoClick
+		setCtrl(UI.controls.useOfficialAutoClickToggle, State.useOfficialAutoClick)
+	end
+	if typeof(cfg.useOfficialAutoRoll) == "boolean" then
+		State.useOfficialAutoRoll = cfg.useOfficialAutoRoll
+		setCtrl(UI.controls.useOfficialAutoRollToggle, State.useOfficialAutoRoll)
 	end
 	if typeof(cfg.unlockBenchShiftEnabled) == "boolean" then
 		State.unlockBenchShiftEnabled = cfg.unlockBenchShiftEnabled
@@ -3090,7 +3206,11 @@ do
 		end,
 	})
 
-	UI.controls.autoLiveEventsToggle = Tabs.afk:CreateToggle({
+	-- (Live events / rebirth / QoL moved to Extra tab)
+
+	Tabs.extra:CreateSection("Live Events & Progression")
+
+	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
 		Name = "Auto Farm Live Events (UFO & Disco)",
 		CurrentValue = false,
 		Flag = "AutoLiveEvents",
@@ -3105,7 +3225,7 @@ do
 		end,
 	})
 
-	UI.controls.autoRebirthToggle = Tabs.afk:CreateToggle({
+	UI.controls.autoRebirthToggle = Tabs.extra:CreateToggle({
 		Name = "Auto Rebirth",
 		CurrentValue = false,
 		Flag = "AutoRebirth",
@@ -3115,7 +3235,9 @@ do
 		end,
 	})
 
-	UI.controls.noLevelUpShakeToggle = Tabs.afk:CreateToggle({
+	Tabs.extra:CreateSection("QoL & Safety")
+
+	UI.controls.noLevelUpShakeToggle = Tabs.extra:CreateToggle({
 		Name = "Disable Level-Up & Throw Shake",
 		CurrentValue = true,
 		Flag = "NoLevelUpShake",
@@ -3125,7 +3247,7 @@ do
 		end,
 	})
 
-	UI.controls.antiAfkToggle = Tabs.afk:CreateToggle({
+	UI.controls.antiAfkToggle = Tabs.extra:CreateToggle({
 		Name = "Anti-AFK (Prevent Idle Kick)",
 		CurrentValue = true,
 		Flag = "AntiAfk",
@@ -3135,7 +3257,24 @@ do
 		end,
 	})
 
-	Tabs.afk:CreateButton({
+	Tabs.extra:CreateSection("Live Game Data")
+
+	Tabs.extra:CreateParagraph({
+		Title = "Dynamic Configs",
+		Content = "Rarities & balut lists are loaded from the game at runtime (FoodConfig / AnimalsConfig / MutationsConfig). After a game update, re-execute the loadstring — no hardcoded lists.",
+	})
+
+	Tabs.extra:CreateButton({
+		Name = "Print Loaded Rarities / Balut Counts",
+		Callback = function()
+			local rarities = table.concat(Data.RARITY_ORDER, ", ")
+			notify("Live Data", string.format("%d rarities | %d baluts | %d vendor items", #Data.RARITY_ORDER, #Data.buyableBalutNames, #Data.vendorBalutNames), 4)
+			print("[BalutHub] Rarities:", rarities)
+			print("[BalutHub] Baluts:", table.concat(Data.buyableBalutNames, ", "))
+		end,
+	})
+
+	Tabs.extra:CreateButton({
 		Name = "Unload Balut Hub",
 		Callback = cleanup,
 	})
@@ -3164,6 +3303,19 @@ do
 		Flag = "AutoUpgradeBench",
 		Callback = function(enabled: boolean)
 			State.autoUpgradeBenchEnabled = enabled
+			Fn.updateBenchStatus()
+		end,
+	})
+
+	UI.controls.useOfficialAutoClickToggle = Tabs.bench:CreateToggle({
+		Name = "Use Official AutoClick (if owned)",
+		CurrentValue = true,
+		Flag = "UseOfficialAutoClick",
+		Callback = function(enabled: boolean)
+			State.useOfficialAutoClick = enabled
+			if enabled and Fn.isAuto2xActive() then
+				Fn.ensureOfficialAutoClick()
+			end
 			Fn.updateBenchStatus()
 		end,
 	})
@@ -3232,9 +3384,24 @@ do
 		Callback = function(enabled: boolean)
 			State.autoRollBuyEnabled = enabled
 			State.pendingRollLabel = nil
+			if not enabled then
+				pcall(Fn.stopOfficialAutoRoll)
+			end
 			Fn.updateOverviewStatus()
 			Fn.updateRollStatus()
 			Fn.updateBenchStatus()
+		end,
+	})
+
+	UI.controls.useOfficialAutoRollToggle = Tabs.roll:CreateToggle({
+		Name = "Try Official AutoRoll Remote",
+		CurrentValue = true,
+		Flag = "UseOfficialAutoRoll",
+		Callback = function(enabled: boolean)
+			State.useOfficialAutoRoll = enabled
+			if not enabled then
+				pcall(Fn.stopOfficialAutoRoll)
+			end
 		end,
 	})
 
@@ -3694,7 +3861,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "Loaded v2.7 — verified configs • mutation-safe pets • faster lookups", 2.5)
+		notify("Balut Hub Ready", "v2.8 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -3981,14 +4148,18 @@ task.spawn(function()
 	end
 end)
 
--- Auto Click 2x loop
+-- Auto Click 2x + official AutoClick loop
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if Fn.isAuto2xActive() then
+			-- Prefer game AutoClick gamepass when owned
+			if State.useOfficialAutoClick and Fn.hasOfficialAutoClick() then
+				Fn.ensureOfficialAutoClick()
+			end
 			Fn.ensureButtonHooked()
 			Fn.tryClickX2()
-			task.wait(0.25)
+			task.wait(0.35)
 		else
 			task.wait(0.7)
 		end
@@ -4100,6 +4271,10 @@ task.spawn(function()
 				else
 					State.pendingRollLabel = "Rolling..."
 					Fn.updateRollStatus()
+
+					if State.useOfficialAutoRoll then
+						pcall(Fn.startOfficialAutoRoll)
+					end
 
 					local ok, rollResult = pcall(function()
 						return Mod.RollFood:InvokeServer()
