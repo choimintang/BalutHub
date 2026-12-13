@@ -1,5 +1,5 @@
 --[[
-	Balut Hub v2.9  —  "Roll and Throw a Balut" (Duwende)
+	Balut Hub v2.10  —  "Roll and Throw a Balut" (Duwende)
 	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
 	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
 
@@ -66,9 +66,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.9",
+	Name = "Balut Hub  |  v2.10",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.9 • Santa fix • Ulan Id catch • Daily/Offline/Pasko",
+	LoadingSubtitle = "v2.10 • Area power targeting • Index QoL",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -124,6 +124,9 @@ local State = {
 	reserveBalutRarity = "None (Throw All)",
 	throwBestAtNightEnabled = true,
 	minDayThrowRarity = "Common",
+	autoAreaPowerEnabled = true,
+	targetThrowArea = "Max Power",
+	areaPowerMode = "Target Area", -- Target Area | Max Power
 	fallbackBenchWhenNoBalut = true,
 	rearmingThrowPad = false,
 	lastLandedLuck = nil :: number?,
@@ -141,6 +144,9 @@ local State = {
 	autoUlanCatchEnabled = false,
 	autoFreeGiftsEnabled = false,
 	autoSimbangGabiEnabled = false,
+	autoGroupRewardsEnabled = false,
+	autoLuckyThrowEnabled = false,
+	autoIndexClaimEnabled = false,
 	autoLeaveRewardEnabled = false,
 	autoOfflineEarningsEnabled = false,
 	autoDailyRewardsEnabled = false,
@@ -202,6 +208,8 @@ local Timers = {
 	afkRewardCheck = 0,
 	freeGifts = 0,
 	simbang = 0,
+	groupReward = 0,
+	indexClaim = 0,
 	offlineEarn = 0,
 	dailyReward = 0,
 	afkPing = 0,
@@ -346,6 +354,10 @@ do
 			Mod.RebirthConfig = dynRequire(ConfigsFolder:WaitForChild("RebirthConfig"))
 			Mod.InventoryConfig = dynRequire(ConfigsFolder:WaitForChild("InventoryConfig"))
 			Mod.ThrowConfig = dynRequire(ConfigsFolder:WaitForChild("ThrowConfig"))
+			local okAreas, areasCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("AreasConfig"))
+			end)
+			Mod.AreasConfig = if okAreas then areasCfg else nil
 			Mod.NightMarketConfig = dynRequire(ConfigsFolder:WaitForChild("NightMarketConfig"))
 
 			local okLevelUp, lvlCfg = pcall(function()
@@ -601,8 +613,132 @@ do
 			table.insert(Data.vendorBalutNames, item.Name)
 		end
 	end
-	if #Data.vendorBalutNames == 0 then
-		Data.vendorBalutNames = table.clone(Data.buyableBalutNames)
+	if #Data.v
+	-- Area power table from ThrowConfig (for auto power-by-area)
+	Data.AREA_POWER = {}
+	Data.AREA_ORDER = {}
+	Data.THROW_AREA_OPTIONS = { "Max Power" }
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
+		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
+			if typeof(areaName) == "string" and typeof(power) == "number" then
+				Data.AREA_POWER[areaName] = power
+			end
+		end
+	end
+	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
+		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
+			table.insert(Data.AREA_ORDER, areaName)
+			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+		end
+	else
+		-- fallback: sort AREA_POWER keys by power
+		local tmp = {}
+		for name, power in pairs(Data.AREA_POWER) do
+			table.insert(tmp, { name = name, power = power })
+		end
+		table.sort(tmp, function(a, b)
+			return a.power < b.power
+		end)
+		for _, row in ipairs(tmp) do
+			table.insert(Data.AREA_ORDER, row.name)
+			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+		end
+	end
+endorBalutNames == 0 then
+		Data.v
+	-- Area power table from ThrowConfig (for auto power-by-area)
+	Data.AREA_POWER = {}
+	Data.AREA_ORDER = {}
+	Data.THROW_AREA_OPTIONS = { "Max Power" }
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
+		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
+			if typeof(areaName) == "string" and typeof(power) == "number" then
+				Data.AREA_POWER[areaName] = power
+			end
+		end
+	end
+	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
+		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
+			table.insert(Data.AREA_ORDER, areaName)
+			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+		end
+	else
+		-- fallback: sort AREA_POWER keys by power
+		local tmp = {}
+		for name, power in pairs(Data.AREA_POWER) do
+			table.insert(tmp, { name = name, power = power })
+		end
+		table.sort(tmp, function(a, b)
+			return a.power < b.power
+		end)
+		for _, row in ipairs(tmp) do
+			table.insert(Data.AREA_ORDER, row.name)
+			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+		end
+	end
+endorBalutNames = table.clone(Data.buyableBalutNames)
+	
+	-- Area power table from ThrowConfig (for auto power-by-area)
+	Data.AREA_POWER = {}
+	Data.AREA_ORDER = {}
+	Data.THROW_AREA_OPTIONS = { "Max Power" }
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
+		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
+			if typeof(areaName) == "string" and typeof(power) == "number" then
+				Data.AREA_POWER[areaName] = power
+			end
+		end
+	end
+	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
+		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
+			table.insert(Data.AREA_ORDER, areaName)
+			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+		end
+	else
+		-- fallback: sort AREA_POWER keys by power
+		local tmp = {}
+		for name, power in pairs(Data.AREA_POWER) do
+			table.insert(tmp, { name = name, power = power })
+		end
+		table.sort(tmp, function(a, b)
+			return a.power < b.power
+		end)
+		for _, row in ipairs(tmp) do
+			table.insert(Data.AREA_ORDER, row.name)
+			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+		end
+	end
+end
+
+	-- Area power table from ThrowConfig (for auto power-by-area)
+	Data.AREA_POWER = {}
+	Data.AREA_ORDER = {}
+	Data.THROW_AREA_OPTIONS = { "Max Power" }
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
+		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
+			if typeof(areaName) == "string" and typeof(power) == "number" then
+				Data.AREA_POWER[areaName] = power
+			end
+		end
+	end
+	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
+		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
+			table.insert(Data.AREA_ORDER, areaName)
+			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+		end
+	else
+		-- fallback: sort AREA_POWER keys by power
+		local tmp = {}
+		for name, power in pairs(Data.AREA_POWER) do
+			table.insert(tmp, { name = name, power = power })
+		end
+		table.sort(tmp, function(a, b)
+			return a.power < b.power
+		end)
+		for _, row in ipairs(tmp) do
+			table.insert(Data.AREA_ORDER, row.name)
+			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+		end
 	end
 end
 
@@ -1437,6 +1573,159 @@ function Fn.claimPaskoAguinaldo(): boolean
 end
 
 
+
+function Fn.claimAnimalIndex(): number
+	local claimed = 0
+	-- Prefer claim-all
+	local okAll, resAll = pcall(function()
+		return Mod.NetModule:Invoke("ClaimAllAnimalRewards")
+	end)
+	if okAll and resAll ~= false then
+		claimed += 1
+	end
+	local okSt, status = pcall(function()
+		return Mod.NetModule:Invoke("GetIndexStatus")
+	end)
+	if okSt and typeof(status) == "table" then
+		local list = status.Claimable or status.Ready or status.Animals or status.Rewards or status
+		if typeof(list) == "table" then
+			for key, entry in pairs(list) do
+				if not isAlive() or not State.autoIndexClaimEnabled then
+					break
+				end
+				local can = false
+				local id = key
+				if typeof(entry) == "boolean" then
+					can = entry
+				elseif typeof(entry) == "table" then
+					can = entry.CanClaim == true or entry.Ready == true or entry.Claimable == true or entry.Completed == true
+					id = entry.Id or entry.Name or entry.Animal or key
+				end
+				if can then
+					local ok = pcall(function()
+						Mod.NetModule:Invoke("ClaimAnimalReward", id)
+					end)
+					if ok then
+						claimed += 1
+						task.wait(0.15)
+					end
+				end
+			end
+		end
+	end
+	return claimed
+end
+
+function Fn.setLuckyThrow(enabled: boolean)
+	pcall(function()
+		Mod.NetModule:RemoteEvent("SetLuckyThrow"):FireServer(enabled == true)
+	end)
+end
+
+function Fn.ensureLuckyThrowOn()
+	if not State.autoLuckyThrowEnabled then
+		return
+	end
+	-- Only useful if player has LuckyThrows5 / LuckyThrows50 charges (game-tracked)
+	local charges = 0
+	pcall(function()
+		local pd = LocalPlayer:FindFirstChild("PlayerData")
+		-- attributes may be on player
+		local a50 = LocalPlayer:GetAttribute("LuckyThrows50")
+		local a5 = LocalPlayer:GetAttribute("LuckyThrows5")
+		if typeof(a50) == "number" then charges += a50 end
+		if typeof(a5) == "number" then charges += a5 end
+	end)
+	if LocalPlayer:GetAttribute("LuckyThrowOn") ~= true then
+		Fn.setLuckyThrow(true)
+	end
+end
+
+function Fn.claimGroupRewards(): boolean
+	local ok, status = pcall(function()
+		return Mod.NetModule:Invoke("GetStatus")
+	end)
+	-- Group rewards GetStatus name may collide; try RemoteConfig path
+	local gr = Mod.RemoteConfig and Mod.RemoteConfig.GroupRewards
+	if typeof(gr) == "table" and typeof(gr.GetStatus) == "table" then
+		ok, status = pcall(function()
+			return Mod.NetModule:Invoke(gr.GetStatus.Name)
+		end)
+	end
+	if not ok then
+		return false
+	end
+	local claimName = "ClaimReward"
+	if typeof(gr) == "table" and typeof(gr.ClaimReward) == "table" and typeof(gr.ClaimReward.Name) == "string" then
+		claimName = gr.ClaimReward.Name
+	end
+	local ok2 = pcall(function()
+		Mod.NetModule:Invoke(claimName)
+	end)
+	return ok2
+end
+
+function Fn.redeemCode(code: string): boolean
+	if typeof(code) ~= "string" or code == "" then
+		return false
+	end
+	local ok, res = pcall(function()
+		return Mod.NetModule:Invoke("RedeemCode", code)
+	end)
+	return ok and res ~= false
+end
+
+
+function Fn.getAreaPower(areaName: string): number?
+	if typeof(areaName) ~= "string" then
+		return nil
+	end
+	return Data.AREA_POWER[areaName]
+end
+
+function Fn.applyThrowPowerForArea()
+	if typeof(Mod.ThrowPowerChoice) ~= "table" or typeof(Mod.ThrowPowerChoice.Set) ~= "function" then
+		return
+	end
+	if not State.autoAreaPowerEnabled then
+		return
+	end
+	-- Max power: Set(nil) or Set(max) clears limiter
+	if State.targetThrowArea == "Max Power" or State.areaPowerMode == "Max Power" then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	local need = Fn.getAreaPower(State.targetThrowArea)
+	if typeof(need) ~= "number" then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	local maxPower = 0
+	pcall(function()
+		maxPower = Mod.ThrowPowerChoice.GetMax() or 0
+	end)
+	-- Need enough power to *reach* that area; clamp to owned max
+	-- Use area threshold (or slightly above) so landing lands in that zone band
+	local target = need
+	if maxPower > 0 then
+		target = math.min(need, maxPower)
+	end
+	-- If we don't have enough power for this area, use max (best effort)
+	if maxPower > 0 and maxPower < need then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	pcall(function()
+		Mod.ThrowPowerChoice.Set(target)
+	end)
+end
+
 function Fn.isSkipActive(): boolean
 	-- Independent toggle: works whenever enabled (not tied only to throw phase)
 	return State.skipThrowEnabled == true
@@ -1853,7 +2142,7 @@ function Fn.updateThrowStatus(stateLabel: string?)
 			local modePrefix = if isNight
 				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
 				else string.format("[DAY: ≤%s] ", State.minDayThrowRarity)
-			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)")
+			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)") .. (if State.autoAreaPowerEnabled then (" | Pwr:" .. tostring(State.targetThrowArea)) else "")
 		end
 	end
 
@@ -1905,6 +2194,9 @@ function Fn.getDefaultConfigTable(): { [string]: any }
 		reserveBalutRarity = "None (Throw All)",
 		throwBestAtNightEnabled = true,
 		minDayThrowRarity = "Common",
+	autoAreaPowerEnabled = true,
+	targetThrowArea = "Max Power",
+	areaPowerMode = "Target Area", -- Target Area | Max Power
 		fallbackBenchWhenNoBalut = true,
 		autoEquipBestPetsEnabled = false,
 		autoEquipInterval = 25,
@@ -1949,6 +2241,8 @@ function Fn.buildConfigTable(): { [string]: any }
 		reserveBalutRarity = State.reserveBalutRarity,
 		throwBestAtNightEnabled = State.throwBestAtNightEnabled,
 		minDayThrowRarity = State.minDayThrowRarity,
+		autoAreaPowerEnabled = State.autoAreaPowerEnabled,
+		targetThrowArea = State.targetThrowArea,
 		fallbackBenchWhenNoBalut = State.fallbackBenchWhenNoBalut,
 		autoEquipBestPetsEnabled = State.autoEquipBestPetsEnabled,
 		autoEquipInterval = State.autoEquipInterval,
@@ -2111,6 +2405,15 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 	if typeof(cfg.minDayThrowRarity) == "string" then
 		State.minDayThrowRarity = cfg.minDayThrowRarity
 		setDrop(UI.dropdowns.minDayThrowRarityDropdown, State.minDayThrowRarity)
+	end
+	if typeof(cfg.autoAreaPowerEnabled) == "boolean" then
+		State.autoAreaPowerEnabled = cfg.autoAreaPowerEnabled
+		setCtrl(UI.controls.autoAreaPowerToggle, State.autoAreaPowerEnabled)
+	end
+	if typeof(cfg.targetThrowArea) == "string" then
+		State.targetThrowArea = cfg.targetThrowArea
+		setDrop(UI.dropdowns.targetThrowAreaDropdown, State.targetThrowArea)
+		Fn.applyThrowPowerForArea()
 	end
 	if typeof(cfg.fallbackBenchWhenNoBalut) == "boolean" then
 		State.fallbackBenchWhenNoBalut = cfg.fallbackBenchWhenNoBalut
@@ -3565,6 +3868,54 @@ do
 		end,
 	})
 
+	Tabs.extra:CreateSection("Index · Lucky Throw · Group")
+
+	UI.controls.autoIndexClaimToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Animal Index Rewards",
+		CurrentValue = false,
+		Flag = "AutoIndexClaim",
+		Callback = function(enabled: boolean)
+			State.autoIndexClaimEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoLuckyThrowToggle = Tabs.extra:CreateToggle({
+		Name = "Keep Lucky Throw ON (if you have charges)",
+		CurrentValue = false,
+		Flag = "AutoLuckyThrow",
+		Callback = function(enabled: boolean)
+			State.autoLuckyThrowEnabled = enabled
+			if enabled then
+				Fn.ensureLuckyThrowOn()
+			end
+		end,
+	})
+
+	UI.controls.autoGroupRewardsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Group Rewards",
+		CurrentValue = false,
+		Flag = "AutoGroupRewards",
+		Callback = function(enabled: boolean)
+			State.autoGroupRewardsEnabled = enabled
+		end,
+	})
+
+	Tabs.extra:CreateSection("Codes (QoL)")
+
+	UI.controls.codeInput = Tabs.extra:CreateInput({
+		Name = "Redeem Code",
+		PlaceholderText = "ENTER CODE",
+		RemoveTextAfterFocusLost = false,
+		Callback = function(text: string)
+			local code = string.gsub(text or "", "^%s*(.-)%s*$", "%1")
+			if code == "" then
+				return
+			end
+			local ok = Fn.redeemCode(code)
+			notify("Code", if ok then ("Redeemed: " .. code) else ("Failed: " .. code), 3)
+		end,
+	})
+
 	Tabs.extra:CreateSection("Live Events & Progression")
 
 	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
@@ -3739,7 +4090,7 @@ do
 	})
 
 	UI.controls.useOfficialAutoRollToggle = Tabs.roll:CreateToggle({
-		Name = "Try Official AutoRoll Remote",
+		Name = "Official AutoRoll (gamepass only — keep OFF)",
 		CurrentValue = true,
 		Flag = "UseOfficialAutoRoll",
 		Callback = function(enabled: boolean)
@@ -3923,6 +4274,44 @@ do
 		Callback = function(enabled: boolean)
 			State.fallbackBenchWhenNoBalut = enabled
 			Fn.updateBenchStatus()
+		end,
+	})
+
+	Tabs.throw:CreateSection("Area Power (reach pets by zone)")
+
+	UI.controls.autoAreaPowerToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Set Power for Target Area",
+		CurrentValue = true,
+		Flag = "AutoAreaPower",
+		Callback = function(enabled: boolean)
+			State.autoAreaPowerEnabled = enabled
+			Fn.applyThrowPowerForArea()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.dropdowns.targetThrowAreaDropdown = Tabs.throw:CreateDropdown({
+		Name = "Target Area (sets throw power)",
+		Options = Data.THROW_AREA_OPTIONS,
+		CurrentOption = { State.targetThrowArea },
+		MultipleOptions = false,
+		Flag = "TargetThrowArea",
+		Callback = function(option)
+			local value = option
+			if typeof(option) == "table" then
+				value = option[1]
+			end
+			if typeof(value) == "string" then
+				State.targetThrowArea = value
+				Fn.applyThrowPowerForArea()
+				local p = Fn.getAreaPower(value)
+				if value == "Max Power" then
+					notify("Area Power", "Using maximum throw power", 2)
+				elseif typeof(p) == "number" then
+					notify("Area Power", ("%s needs ~%s power"):format(value, Fn.shortNum(p)), 2.5)
+				end
+				Fn.updateThrowStatus()
+			end
 		end,
 	})
 
@@ -4206,7 +4595,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "v2.9 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
+		notify("Balut Hub Ready", "v2.10 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -4947,6 +5336,7 @@ task.spawn(function()
 		if Fn.isThrowPhaseActive() and humanoid and root and humanoid.Health > 0 then
 			if Mod.ThrowState.Phase == "Idle" then
 				State.pendingThrowLabel = nil
+				Fn.applyThrowPowerForArea()
 				local balutTool = Fn.pickBestBalutTool()
 				if not balutTool then
 					Timers.onPadIdleSince = 0
@@ -5055,6 +5445,23 @@ task.spawn(function()
 		if State.autoSimbangGabiEnabled and os.clock() - (Timers.simbang or 0) >= 15 then
 			Timers.simbang = os.clock()
 			pcall(Fn.claimSimbangGabi)
+		end
+		if State.autoIndexClaimEnabled and os.clock() - (Timers.indexClaim or 0) >= 20 then
+			Timers.indexClaim = os.clock()
+			local n = 0
+			pcall(function()
+				n = Fn.claimAnimalIndex()
+			end)
+			if n > 0 then
+				notify("Index", ("Claimed index reward(s) x%d"):format(n), 2)
+			end
+		end
+		if State.autoGroupRewardsEnabled and os.clock() - (Timers.groupReward or 0) >= 45 then
+			Timers.groupReward = os.clock()
+			pcall(Fn.claimGroupRewards)
+		end
+		if State.autoLuckyThrowEnabled then
+			pcall(Fn.ensureLuckyThrowOn)
 		end
 		task.wait(0.55)
 	end
