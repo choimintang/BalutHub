@@ -14,8 +14,6 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/choimintang/BalutHub/
 
 Requires a Roblox executor with `HttpGet`. File APIs (`readfile` / `writefile`) optional for config save/load.
 
-> Upload the latest `source.lua` from the chat if the repo file is behind.
-
 ---
 
 ## What’s new in v2.10
