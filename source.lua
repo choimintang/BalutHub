@@ -1,5 +1,5 @@
 --[[
-	Balut Hub v2.8.1  —  "Roll and Throw a Balut" (Duwende)
+	Balut Hub v2.9  —  "Roll and Throw a Balut" (Duwende)
 	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
 	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
 
@@ -66,9 +66,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.8.1",
+	Name = "Balut Hub  |  v2.9",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.8.1 • AutoRoll • Santa/Ulan/FreeGifts • no AutoClick",
+	LoadingSubtitle = "v2.9 • Santa fix • Ulan Id catch • Daily/Offline/Pasko",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -140,6 +140,10 @@ local State = {
 	autoSantaGiftsEnabled = false,
 	autoUlanCatchEnabled = false,
 	autoFreeGiftsEnabled = false,
+	autoSimbangGabiEnabled = false,
+	autoLeaveRewardEnabled = false,
+	autoOfflineEarningsEnabled = false,
+	autoDailyRewardsEnabled = false,
 	autoRebirthEnabled = false,
 	noLevelUpShakeEnabled = true,
 	antiAfkEnabled = true,
@@ -197,6 +201,9 @@ local Timers = {
 	fusePets = 0,
 	afkRewardCheck = 0,
 	freeGifts = 0,
+	simbang = 0,
+	offlineEarn = 0,
+	dailyReward = 0,
 	afkPing = 0,
 	revealClick = 0,
 	onPadIdleSince = 0,
@@ -413,6 +420,15 @@ do
 				return dynRequire(ConfigsFolder:WaitForChild("MutationsConfig"))
 			end)
 			Mod.MutationsConfig = if okMut then mutCfg else nil
+
+			local okSanta, santaCfg = pcall(function()
+				local ev = ConfigsFolder:FindFirstChild("Events")
+				if ev then
+					return dynRequire(ev:WaitForChild("SantaConfig"))
+				end
+				return nil
+			end)
+			Mod.SantaConfig = if okSanta then santaCfg else nil
 
 			local okMonet, monetCfg = pcall(function()
 				return dynRequire(ConfigsFolder:WaitForChild("MonetizationConfig"))
@@ -1141,19 +1157,38 @@ function Fn.stopOfficialAutoRoll()
 end
 
 function Fn.fireProximityPrompt(prompt: ProximityPrompt)
+	if not prompt or not prompt.Parent then
+		return
+	end
+	local hold = 0.45
 	pcall(function()
-		if fireproximityprompt then
-			fireproximityprompt(prompt)
-		else
-			prompt:InputHoldBegin()
-			task.wait(math.max(0.05, prompt.HoldDuration or 0))
-			prompt:InputHoldEnd()
-		end
+		hold = math.max(0.4, (prompt.HoldDuration or 0.4) + 0.05)
+	end)
+	-- Prefer executor helper with duration
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt, hold)
+		return
+	end
+	pcall(function()
+		prompt:InputHoldBegin()
+	end)
+	task.wait(hold)
+	pcall(function()
+		prompt:InputHoldEnd()
 	end)
 end
 
 function Fn.collectSantaGifts(): number
-	local folder = Workspace:FindFirstChild("SantaGifts")
+	-- Workspace.SantaGifts (SantaConfig.FOLDER); open via ProximityPrompt hold (HOLD_DURATION 0.4)
+	local folderName = "SantaGifts"
+	if typeof(Mod.SantaConfig) == "table" and typeof(Mod.SantaConfig.FOLDER) == "string" then
+		folderName = Mod.SantaConfig.FOLDER
+	end
+	local folder = Workspace:FindFirstChild(folderName)
+	if not folder then
+		-- sometimes nested
+		folder = Workspace:FindFirstChild(folderName, true)
+	end
 	if not folder then
 		return 0
 	end
@@ -1164,21 +1199,58 @@ function Fn.collectSantaGifts(): number
 		return 0
 	end
 	local collected = 0
-	for _, inst in ipairs(folder:GetDescendants()) do
+	local gifts = folder:GetChildren()
+	table.sort(gifts, function(a, b)
+		local pa = a:IsA("BasePart") and a or a:FindFirstChildWhichIsA("BasePart", true)
+		local pb = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
+		if not pa or not pb then
+			return false
+		end
+		return (root.Position - pa.Position).Magnitude < (root.Position - pb.Position).Magnitude
+	end)
+	for _, gift in ipairs(gifts) do
 		if not isAlive() or not State.autoSantaGiftsEnabled then
 			break
 		end
-		if inst:IsA("ProximityPrompt") and inst.Enabled then
-			local part = inst.Parent
-			if part and part:IsA("BasePart") then
-				local dist = (root.Position - part.Position).Magnitude
-				if dist > 4 then
-					humanoid:MoveTo(part.Position)
-					task.wait(0.25)
+		local giftId = gift:GetAttribute("GiftId")
+		if giftId ~= nil then
+			local openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
+			if LocalPlayer:GetAttribute(openedKey) ~= nil then
+				continue
+			end
+		end
+		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
+		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt and part then
+			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		end
+		if part then
+			local dist = (root.Position - part.Position).Magnitude
+			if dist > 9 then
+				humanoid:MoveTo(part.Position)
+				local t0 = os.clock()
+				while isAlive() and (root.Position - part.Position).Magnitude > 8 and os.clock() - t0 < 2.5 do
+					task.wait(0.15)
+					root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+					if not root then
+						break
+					end
 				end
-				Fn.fireProximityPrompt(inst)
-				collected += 1
-				task.wait(0.2)
+			end
+		end
+		if prompt and prompt.Enabled then
+			Fn.fireProximityPrompt(prompt)
+			collected += 1
+			task.wait(0.35)
+		elseif part then
+			-- fallback: any prompt under gift after move
+			for _, d in ipairs(gift:GetDescendants()) do
+				if d:IsA("ProximityPrompt") then
+					Fn.fireProximityPrompt(d)
+					collected += 1
+					task.wait(0.35)
+					break
+				end
 			end
 		end
 	end
@@ -1186,60 +1258,50 @@ function Fn.collectSantaGifts(): number
 end
 
 function Fn.catchUlanDrops(): number
-	-- Prefer server remote when available
-	local caught = 0
+	-- UlanCatch is a RemoteEvent taking drop Id (number/string), not a part
 	local catchName = "UlanCatch"
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut and Mod.RemoteConfig.UlanNgBalut.Catch
-	if typeof(def) == "table" and typeof(def.Name) == "string" then
-		catchName = def.Name
+	local getName = "UlanGetDrops"
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
+	if typeof(def) == "table" then
+		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
+			catchName = def.Catch.Name
+		end
+		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
+			getName = def.GetDrops.Name
+		end
 	end
-	local folderNames = { "UlanNgBalut", "UlanDrops", "BalutRain", "Drops" }
 	local character = LocalPlayer.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not root then
 		return 0
 	end
-	for _, fname in ipairs(folderNames) do
-		local folder = Workspace:FindFirstChild(fname)
-		if folder then
-			for _, part in ipairs(folder:GetDescendants()) do
-				if not isAlive() or not State.autoUlanCatchEnabled then
-					return caught
-				end
-				if part:IsA("BasePart") then
-					local dist = (root.Position - part.Position).Magnitude
-					if dist <= 12 then
-						local ok = pcall(function()
-							Mod.NetModule:Invoke(catchName, part)
-						end)
-						if not ok then
-							pcall(function()
-								Mod.NetModule:RemoteEvent(catchName):FireServer(part)
-							end)
-						end
-						-- also try prompt if any
-						local prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
-						if prompt then
-							Fn.fireProximityPrompt(prompt)
-						end
-						caught += 1
-						task.wait(0.08)
-					end
-				end
+	local caught = 0
+	local ok, drops = pcall(function()
+		return Mod.NetModule:Invoke(getName)
+	end)
+	if ok and typeof(drops) == "table" then
+		for _, drop in pairs(drops) do
+			if not isAlive() or not State.autoUlanCatchEnabled then
+				break
 			end
-		end
-	end
-	-- Sweep all proximity prompts near player during event
-	if Workspace:GetAttribute("UlanStart") or (ReplicatedStorage:FindFirstChild("ActiveEvents") and ReplicatedStorage.ActiveEvents:FindFirstChild("UlanNgBalut")) then
-		for _, prompt in ipairs(Workspace:GetDescendants()) do
-			if prompt:IsA("ProximityPrompt") and prompt.Enabled then
-				local parent = prompt.Parent
-				if parent and parent:IsA("BasePart") then
-					if (root.Position - parent.Position).Magnitude <= 10 then
-						Fn.fireProximityPrompt(prompt)
-						caught += 1
-					end
+			local id = nil
+			local pos = nil
+			if typeof(drop) == "table" then
+				id = drop.Id or drop.id or drop.DropId
+				pos = drop.Position or drop.Pos or drop.Land or drop.LandPos
+			else
+				id = drop
+			end
+			if id ~= nil then
+				-- only catch nearby if we have position
+				if typeof(pos) == "Vector3" and (root.Position - pos).Magnitude > 14 then
+					continue
 				end
+				pcall(function()
+					Mod.NetModule:RemoteEvent(catchName):FireServer(id)
+				end)
+				caught += 1
+				task.wait(0.05)
 			end
 		end
 	end
@@ -1293,6 +1355,86 @@ function Fn.claimFreeGiftsReady(): number
 	return claimed
 end
 
+
+
+function Fn.claimDailyReward(): boolean
+	local ok, status = pcall(function()
+		return Mod.NetModule:Invoke("GetDailyRewardsStatus")
+	end)
+	if not ok or typeof(status) ~= "table" then
+		return false
+	end
+	local can = status.CanClaim == true or status.Ready == true or status.Claimable == true
+	if status.Available == true then
+		can = true
+	end
+	-- some shapes use ClaimedToday false + streak
+	if status.ClaimedToday == false and status.Claimed ~= true then
+		can = true
+	end
+	if not can and typeof(status.RemainingSeconds) == "number" and status.RemainingSeconds <= 0 then
+		can = true
+	end
+	if can then
+		local ok2 = pcall(function()
+			Mod.NetModule:Invoke("ClaimDailyReward")
+		end)
+		return ok2
+	end
+	return false
+end
+
+function Fn.claimOfflineEarnings(): boolean
+	local ok, status = pcall(function()
+		return Mod.NetModule:Invoke("GetOfflineEarningsStatus")
+	end)
+	if not ok or typeof(status) ~= "table" then
+		return false
+	end
+	local amount = status.Amount or status.Cash or status.Earnings or status.Value
+	if amount and typeof(amount) == "number" and amount <= 0 then
+		return false
+	end
+	if status.CanClaim == false then
+		return false
+	end
+	local ok2 = pcall(function()
+		Mod.NetModule:Invoke("ClaimOfflineEarnings")
+	end)
+	return ok2
+end
+
+function Fn.claimLeaveReward(): boolean
+	pcall(function()
+		Mod.NetModule:Invoke("RequestLeaveReward")
+	end)
+	local ok = pcall(function()
+		Mod.NetModule:Invoke("ClaimLeaveReward")
+	end)
+	return ok
+end
+
+function Fn.claimSimbangGabi(): boolean
+	local ok, status = pcall(function()
+		return Mod.NetModule:Invoke("SimbangGabiStatus")
+	end)
+	if ok and typeof(status) == "table" then
+		if status.CanClaim == false or status.Ready == false then
+			return false
+		end
+	end
+	local ok2 = pcall(function()
+		Mod.NetModule:Invoke("SimbangGabiClaim")
+	end)
+	return ok2
+end
+
+function Fn.claimPaskoAguinaldo(): boolean
+	local ok = pcall(function()
+		Mod.NetModule:Invoke("PaskoAguinaldo")
+	end)
+	return ok
+end
 
 
 function Fn.isSkipActive(): boolean
@@ -3396,6 +3538,33 @@ do
 		end,
 	})
 
+	UI.controls.autoDailyRewardsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Daily Rewards",
+		CurrentValue = false,
+		Flag = "AutoDailyRewards",
+		Callback = function(enabled: boolean)
+			State.autoDailyRewardsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoOfflineEarningsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Offline Earnings",
+		CurrentValue = false,
+		Flag = "AutoOfflineEarnings",
+		Callback = function(enabled: boolean)
+			State.autoOfflineEarningsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoSimbangGabiToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Simbang Gabi (Pasko)",
+		CurrentValue = false,
+		Flag = "AutoSimbangGabi",
+		Callback = function(enabled: boolean)
+			State.autoSimbangGabiEnabled = enabled
+		end,
+	})
+
 	Tabs.extra:CreateSection("Live Events & Progression")
 
 	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
@@ -4037,7 +4206,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "v2.8.1 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
+		notify("Balut Hub Ready", "v2.9 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -4855,12 +5024,18 @@ task.spawn(function()
 end)
 
 
--- Holiday / update events: Santa presents, Ulan rain, Free Gifts
+-- Holiday / update events: Santa, Ulan rain, Free Gifts, Daily, Offline, Simbang
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.autoSantaGiftsEnabled then
-			pcall(Fn.collectSantaGifts)
+			local n = 0
+			pcall(function()
+				n = Fn.collectSantaGifts()
+			end)
+			if n > 0 then
+				notify("Santa", ("Opened %d present(s)"):format(n), 2)
+			end
 		end
 		if State.autoUlanCatchEnabled then
 			pcall(Fn.catchUlanDrops)
@@ -4869,7 +5044,19 @@ task.spawn(function()
 			Timers.freeGifts = os.clock()
 			pcall(Fn.claimFreeGiftsReady)
 		end
-		task.wait(0.6)
+		if State.autoDailyRewardsEnabled and os.clock() - (Timers.dailyReward or 0) >= 30 then
+			Timers.dailyReward = os.clock()
+			pcall(Fn.claimDailyReward)
+		end
+		if State.autoOfflineEarningsEnabled and os.clock() - (Timers.offlineEarn or 0) >= 20 then
+			Timers.offlineEarn = os.clock()
+			pcall(Fn.claimOfflineEarnings)
+		end
+		if State.autoSimbangGabiEnabled and os.clock() - (Timers.simbang or 0) >= 15 then
+			Timers.simbang = os.clock()
+			pcall(Fn.claimSimbangGabi)
+		end
+		task.wait(0.55)
 	end
 end)
 
