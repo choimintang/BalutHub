@@ -93,16 +93,30 @@ end
 
 rebuildRarityRanks()
 
+local function isPlainTable(tbl)
+    return type(tbl) == "table" and getmetatable(tbl) == nil
+end
+
+local function safeGet(tbl, key)
+    if type(tbl) ~= "table" then
+        return nil
+    end
+    return rawget(tbl, key)
+end
+
 local function isConfigModule(inst)
     if not inst:IsA("ModuleScript") then
         return false
     end
-    if inst:FindFirstAncestor("Configs") or inst:FindFirstAncestor("Shared") or inst:FindFirstAncestor("Data") then
+    if inst:FindFirstAncestor("Packages") or inst:FindFirstAncestor("topbarplus") then
+        return false
+    end
+    if inst:FindFirstAncestor("Configs") or inst:FindFirstAncestor("Data") then
         return true
     end
     local n = inst.Name:lower()
     local keywords = {
-        "config", "shared", "data", "food", "balut", "throw",
+        "config", "food", "balut", "throw",
         "pullup", "pull_up", "fuse", "night", "market", "code",
         "redeem", "remote", "animal", "pet", "pasko", "santa",
         "ulan", "rain", "rarity", "area", "update", "reward",
@@ -117,16 +131,22 @@ local function isConfigModule(inst)
 end
 
 local function extractRemoteMap(tbl)
+    if not isPlainTable(tbl) then
+        return
+    end
     for k, v in pairs(tbl) do
         if type(k) == "string" and type(v) == "string" then
             RemoteMap[k] = v
-        elseif type(v) == "table" then
+        elseif isPlainTable(v) then
             extractRemoteMap(v)
         end
     end
 end
 
 local function extractRarities(tbl)
+    if not isPlainTable(tbl) then
+        return
+    end
     local candidates = {}
     local isArray = (#tbl > 0)
     if isArray then
@@ -148,9 +168,10 @@ local function extractRarities(tbl)
     end
 
     for k, v in pairs(tbl) do
-        if type(v) == "table" then
-            local name = v.Name or v.Id or (type(k) == "string" and k or nil)
-            local weight = v.Order or v.Rank or v.Index or v.Odds or v.Weight or v.Chance or v.Multiplier
+        if isPlainTable(v) then
+            local name = safeGet(v, "Name") or safeGet(v, "Id") or (type(k) == "string" and k or nil)
+            local weight = safeGet(v, "Order") or safeGet(v, "Rank") or safeGet(v, "Index")
+                or safeGet(v, "Odds") or safeGet(v, "Weight") or safeGet(v, "Chance") or safeGet(v, "Multiplier")
             if name and type(weight) == "number" then
                 table.insert(candidates, { name = name, weight = weight })
             end
@@ -172,10 +193,13 @@ local function extractRarities(tbl)
 end
 
 local function extractFoodEntries(tbl)
+    if not isPlainTable(tbl) then
+        return
+    end
     for k, v in pairs(tbl) do
-        if type(v) == "table" then
-            local name = v.Name or v.FoodName or v.Id or (type(k) == "string" and k or nil)
-            local rarity = v.Rarity or v.Tier or v.RarityName
+        if isPlainTable(v) then
+            local name = safeGet(v, "Name") or safeGet(v, "FoodName") or safeGet(v, "Id") or (type(k) == "string" and k or nil)
+            local rarity = safeGet(v, "Rarity") or safeGet(v, "Tier") or safeGet(v, "RarityName")
             if name and type(rarity) == "string" then
                 FOOD_RARITY[name] = rarity
                 FOOD_DATA[name] = v
@@ -191,10 +215,13 @@ local function extractFoodEntries(tbl)
 end
 
 local function extractPetEntries(tbl)
+    if not isPlainTable(tbl) then
+        return
+    end
     for k, v in pairs(tbl) do
-        if type(v) == "table" then
-            local name = v.Name or v.AnimalName or v.PetName or v.Id or (type(k) == "string" and k or nil)
-            local rarity = v.Rarity or v.Tier
+        if isPlainTable(v) then
+            local name = safeGet(v, "Name") or safeGet(v, "AnimalName") or safeGet(v, "PetName") or safeGet(v, "Id") or (type(k) == "string" and k or nil)
+            local rarity = safeGet(v, "Rarity") or safeGet(v, "Tier")
             if name and type(rarity) == "string" then
                 PET_DATA[name] = v
             else
@@ -205,6 +232,9 @@ local function extractPetEntries(tbl)
 end
 
 local function extractCodes(tbl, parentKey)
+    if not isPlainTable(tbl) then
+        return
+    end
     local ignoreKeys = {
         reward = true, amount = true, type = true, expired = true,
         active = true, enabled = true, description = true, desc = true,
@@ -212,12 +242,14 @@ local function extractCodes(tbl, parentKey)
         rarity = true, currency = true, value = true
     }
     for k, v in pairs(tbl) do
-        if type(v) == "table" then
-            if v.Expired == true or v.Active == false or v.Enabled == false then
-            elseif type(v.Code) == "string" and #v.Code >= 3 then
-                GameConfig.DiscoveredCodes[v.Code] = true
+        if isPlainTable(v) then
+            if safeGet(v, "Expired") == true or safeGet(v, "Active") == false or safeGet(v, "Enabled") == false then
+            elseif type(safeGet(v, "Code")) == "string" and #safeGet(v, "Code") >= 3 then
+                GameConfig.DiscoveredCodes[safeGet(v, "Code")] = true
             elseif type(k) == "string" and #k >= 3 and not ignoreKeys[k:lower()] then
-                if v.Reward or v.Amount or v.Currency or v.Type or v.Value or v.Gems or v.Coins or v.Cash then
+                if safeGet(v, "Reward") or safeGet(v, "Amount") or safeGet(v, "Currency")
+                    or safeGet(v, "Type") or safeGet(v, "Value") or safeGet(v, "Gems")
+                    or safeGet(v, "Coins") or safeGet(v, "Cash") then
                     GameConfig.DiscoveredCodes[k] = true
                 else
                     extractCodes(v, k)
@@ -244,7 +276,7 @@ local function extractCodes(tbl, parentKey)
 end
 
 local function parseConfigTable(modName, data)
-    if type(data) ~= "table" then
+    if not isPlainTable(data) then
         return
     end
     local lower = modName:lower()
@@ -256,11 +288,13 @@ local function parseConfigTable(modName, data)
     if lower:find("rarity") then
         extractRarities(data)
     end
-    if type(data.Rarities) == "table" then
-        extractRarities(data.Rarities)
+    local raritiesTbl = safeGet(data, "Rarities")
+    if isPlainTable(raritiesTbl) then
+        extractRarities(raritiesTbl)
     end
-    if type(data.RarityOrder) == "table" then
-        extractRarities(data.RarityOrder)
+    local rarityOrderTbl = safeGet(data, "RarityOrder")
+    if isPlainTable(rarityOrderTbl) then
+        extractRarities(rarityOrderTbl)
     end
 
     if lower:find("food") or lower:find("balut") or lower:find("roll") or lower:find("night") then
@@ -272,21 +306,18 @@ local function parseConfigTable(modName, data)
     end
 
     if lower:find("throw") then
-        if type(data.MIN_THROW_INTERVAL) == "number" then
-            GameConfig.ThrowInterval = data.MIN_THROW_INTERVAL
-        elseif type(data.MinThrowInterval) == "number" then
-            GameConfig.ThrowInterval = data.MinThrowInterval
-        elseif type(data.ThrowInterval) == "number" then
-            GameConfig.ThrowInterval = data.ThrowInterval
+        local interval = safeGet(data, "MIN_THROW_INTERVAL") or safeGet(data, "MinThrowInterval") or safeGet(data, "ThrowInterval")
+        if type(interval) == "number" then
+            GameConfig.ThrowInterval = interval
         end
 
-        local sections = data.Sections or data.TimingSections or data.Zones or data
-        if type(sections) == "table" then
+        local sections = safeGet(data, "Sections") or safeGet(data, "TimingSections") or safeGet(data, "Zones") or data
+        if isPlainTable(sections) then
             local bestMult = GameConfig.PerfectMultiplier
             for _, sec in pairs(sections) do
-                if type(sec) == "table" then
-                    local mult = sec.Multiplier or sec.Mult or sec.Power or sec.Value
-                    local label = tostring(sec.Label or sec.Name or sec.Text or ""):upper()
+                if isPlainTable(sec) then
+                    local mult = safeGet(sec, "Multiplier") or safeGet(sec, "Mult") or safeGet(sec, "Power") or safeGet(sec, "Value")
+                    local label = tostring(safeGet(sec, "Label") or safeGet(sec, "Name") or safeGet(sec, "Text") or ""):upper()
                     if type(mult) == "number" then
                         if label:find("PERFECT") or mult > bestMult then
                             bestMult = mult
@@ -301,35 +332,27 @@ local function parseConfigTable(modName, data)
     end
 
     if lower:find("pullup") or lower:find("pull_up") then
-        if type(data.MAX_LEVEL) == "number" then
-            GameConfig.PullUpMaxLevel = data.MAX_LEVEL
-        elseif type(data.MaxLevel) == "number" then
-            GameConfig.PullUpMaxLevel = data.MaxLevel
+        local maxLvl = safeGet(data, "MAX_LEVEL") or safeGet(data, "MaxLevel")
+        if type(maxLvl) == "number" then
+            GameConfig.PullUpMaxLevel = maxLvl
         end
-        if type(data.X2_INTERVAL) == "number" then
-            GameConfig.PullUpX2Interval = data.X2_INTERVAL
-        elseif type(data.OrbInterval) == "number" then
-            GameConfig.PullUpX2Interval = data.OrbInterval
-        elseif type(data.BoostInterval) == "number" then
-            GameConfig.PullUpX2Interval = data.BoostInterval
+        local x2Int = safeGet(data, "X2_INTERVAL") or safeGet(data, "OrbInterval") or safeGet(data, "BoostInterval")
+        if type(x2Int) == "number" then
+            GameConfig.PullUpX2Interval = x2Int
         end
     end
 
     if lower:find("fuse") then
-        if type(data.PETS_REQUIRED) == "number" then
-            GameConfig.PetsRequired = data.PETS_REQUIRED
-        elseif type(data.PetsRequired) == "number" then
-            GameConfig.PetsRequired = data.PetsRequired
-        elseif type(data.RequiredPets) == "number" then
-            GameConfig.PetsRequired = data.RequiredPets
+        local req = safeGet(data, "PETS_REQUIRED") or safeGet(data, "PetsRequired") or safeGet(data, "RequiredPets")
+        if type(req) == "number" then
+            GameConfig.PetsRequired = req
         end
     end
 
     if lower:find("night") then
-        if type(data.VendorPrompt) == "string" then
-            GameConfig.VendorPromptName = data.VendorPrompt
-        elseif type(data.PromptName) == "string" then
-            GameConfig.VendorPromptName = data.PromptName
+        local promptName = safeGet(data, "VendorPrompt") or safeGet(data, "PromptName")
+        if type(promptName) == "string" then
+            GameConfig.VendorPromptName = promptName
         end
         GameConfig.NightMarketPositions = {}
         for _, v in pairs(data) do
@@ -341,12 +364,13 @@ local function parseConfigTable(modName, data)
 
     if lower:find("code") or lower:find("redeem") then
         extractCodes(data, modName)
-    elseif type(data.Codes) == "table" then
-        extractCodes(data.Codes, "Codes")
-    elseif type(data.PromoCodes) == "table" then
-        extractCodes(data.PromoCodes, "PromoCodes")
-    elseif type(data.ValidCodes) == "table" then
-        extractCodes(data.ValidCodes, "ValidCodes")
+    else
+        local c1 = safeGet(data, "Codes")
+        local c2 = safeGet(data, "PromoCodes")
+        local c3 = safeGet(data, "ValidCodes")
+        if isPlainTable(c1) then extractCodes(c1, "Codes") end
+        if isPlainTable(c2) then extractCodes(c2, "PromoCodes") end
+        if isPlainTable(c3) then extractCodes(c3, "ValidCodes") end
     end
 end
 
@@ -372,8 +396,8 @@ local function syncGameData()
             RemoteCache[desc.Name] = desc
         elseif isConfigModule(desc) then
             local ok, data = pcall(require, desc)
-            if ok and type(data) == "table" then
-                parseConfigTable(desc.Name, data)
+            if ok and isPlainTable(data) then
+                pcall(parseConfigTable, desc.Name, data)
             end
         end
     end
@@ -400,8 +424,8 @@ ReplicatedStorage.DescendantAdded:Connect(function(desc)
     elseif State.AutoSyncGame and isConfigModule(desc) then
         task.defer(function()
             local ok, data = pcall(require, desc)
-            if ok and type(data) == "table" then
-                parseConfigTable(desc.Name, data)
+            if ok and isPlainTable(data) then
+                pcall(parseConfigTable, desc.Name, data)
             end
         end)
     end
@@ -467,11 +491,11 @@ local function resolveRarity(item)
             end
         end
     elseif type(item) == "table" then
-        local explicit = item.Rarity or item.Tier or item.RarityName
+        local explicit = safeGet(item, "Rarity") or safeGet(item, "Tier") or safeGet(item, "RarityName")
         if explicit and RARITY_RANK[explicit] then
             return explicit
         end
-        local name = item.Name or item.Food or item.FoodName or item.Id or item.Item
+        local name = safeGet(item, "Name") or safeGet(item, "Food") or safeGet(item, "FoodName") or safeGet(item, "Id") or safeGet(item, "Item")
         if name then
             return resolveRarity(name)
         end
@@ -913,7 +937,7 @@ local function setupUlanListeners()
     if dropRemote and dropRemote:IsA("RemoteEvent") then
         dropRemote.OnClientEvent:Connect(function(data)
             if type(data) == "table" then
-                local id = data.Id or data.DropId or data.id or tostring(os.clock())
+                local id = safeGet(data, "Id") or safeGet(data, "DropId") or safeGet(data, "id") or tostring(os.clock())
                 ActiveUlanDrops[id] = data
             elseif data ~= nil then
                 ActiveUlanDrops[tostring(data)] = data
@@ -968,12 +992,12 @@ local function findNearestUlanDrop()
                 end
             end
         elseif type(data) == "table" then
-            local pos = data.Position or data.Pos or data.TargetPos
+            local pos = safeGet(data, "Position") or safeGet(data, "Pos") or safeGet(data, "TargetPos")
             if typeof(pos) == "Vector3" then
                 local d = (pos - hrp.Position).Magnitude
                 if d < bestDist then
                     bestDist = d
-                    bestObj = data.Id or data.DropId or id
+                    bestObj = safeGet(data, "Id") or safeGet(data, "DropId") or id
                     bestPos = pos
                 end
             end
@@ -994,14 +1018,14 @@ task.spawn(function()
                 local ok, drops = invokeRemote("UlanGetDrops")
                 if ok and type(drops) == "table" then
                     for k, v in pairs(drops) do
-                        local key = (type(v) == "table" and (v.Id or v.DropId)) or k
+                        local key = (type(v) == "table" and (safeGet(v, "Id") or safeGet(v, "DropId"))) or k
                         ActiveUlanDrops[tostring(key)] = v
                     end
                 end
             end
 
             for id, data in pairs(ActiveUlanDrops) do
-                local dropArg = (type(data) == "table" and (data.Id or data.DropId)) or data
+                local dropArg = (type(data) == "table" and (safeGet(data, "Id") or safeGet(data, "DropId"))) or data
                 fireRemote("UlanCatch", dropArg)
                 if tostring(dropArg) ~= id then
                     fireRemote("UlanCatch", id)
@@ -1149,11 +1173,11 @@ task.spawn(function()
             if ok and type(owned) == "table" then
                 local counts = {}
                 for _, entry in ipairs(owned) do
-                    if type(entry) == "table" and not entry.Equipped then
-                        local key = entry.Name or entry.Id
+                    if type(entry) == "table" and not safeGet(entry, "Equipped") then
+                        local key = safeGet(entry, "Name") or safeGet(entry, "Id")
                         if key then
                             counts[key] = counts[key] or {}
-                            table.insert(counts[key], entry.UniqueId or entry.Id or key)
+                            table.insert(counts[key], safeGet(entry, "UniqueId") or safeGet(entry, "Id") or key)
                         end
                     end
                 end
