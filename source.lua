@@ -773,4 +773,811 @@ local function handlePostThrowCleanup()
     if State.AutoGoBack then
         for _, gui in ipairs(PlayerGui:GetDescendants()) do
             if gui:IsA("GuiButton") and gui.Visible then
-                local n = gui.Name:
+                local n = gui.Name:lower()
+                local t = ""
+                if gui:IsA("TextButton") then
+                    t = gui.Text:lower()
+                else
+                    local lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
+                    if lbl then
+                        t = lbl.Text:lower()
+                    end
+                end
+                if n:find("back") or t:find("go back") or t == "back" or t:find("return") then
+                    clickGuiButton(gui)
+                end
+            end
+        end
+    end
+end
+
+local function triggerSkipGui()
+    for _, gui in ipairs(PlayerGui:GetDescendants()) do
+        if gui:IsA("GuiButton") and gui.Visible then
+            local n = gui.Name:lower()
+            local t = gui:IsA("TextButton") and gui.Text:lower() or ""
+            if n:find("skip") or t:find("skip") then
+                clickGuiButton(gui)
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if State.AutoRoll then
+            local stationPos = findStationPosition("RollStation", {"rollstation", "foodroll", "gacha", "rollpad", "balutroll"})
+            local _, hrp = getCharacter()
+            if stationPos and hrp and (hrp.Position - stationPos).Magnitude > 14 then
+                setWalkTarget(stationPos, 2, 8)
+            else
+                local ok, rolled = invokeRemote("RollFood")
+                if ok and rolled ~= nil then
+                    if passesRarityFilter(rolled) then
+                        invokeRemote("BuyRolledFood")
+                    end
+                end
+                if State.AutoUpgradeRoll then
+                    invokeRemote("UpgradeFoodRoll")
+                end
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    local lastX2 = 0
+    local lastUpgrade = 0
+    local wasAutoPulling = false
+    while true do
+        task.wait(0.35)
+        if State.AutoPullUp then
+            wasAutoPulling = true
+            local barPos = findStationPosition("PullUpBar", {"pullup", "pull_up", "gym", "barstation"})
+            local _, hrp = getCharacter()
+            if barPos and hrp and (hrp.Position - barPos).Magnitude > 12 then
+                setWalkTarget(barPos, 2, 6, function()
+                    local nearestBar = nil
+                    local bestDist = 18
+                    for _, desc in ipairs(Workspace:GetDescendants()) do
+                        if desc:IsA("ProximityPrompt") then
+                            local pos = getObjectPosition(desc)
+                            if pos and (pos - barPos).Magnitude < bestDist then
+                                bestDist = (pos - barPos).Magnitude
+                                nearestBar = desc
+                            end
+                        end
+                    end
+                    if nearestBar then
+                        triggerPrompt(nearestBar)
+                    end
+                end)
+            else
+                fireRemote("SetAutoClick", true)
+                local now = os.clock()
+                local x2Delay = (GameConfig.PullUpX2Interval or 6) + 0.1
+                if State.AutoPullUpX2 and (now - lastX2 >= x2Delay) then
+                    lastX2 = now
+                    invokeRemote("RequestPullUpBarX2Boost")
+                end
+                if State.AutoPullUpUpgrade and (now - lastUpgrade >= 5) then
+                    lastUpgrade = now
+                    invokeRemote("RequestPullUpBarUpgrade")
+                end
+            end
+        elseif wasAutoPulling then
+            wasAutoPulling = false
+            fireRemote("SetAutoClick", false)
+            fireRemote("RequestPullUpBarStopTraining")
+        end
+    end
+end)
+
+task.spawn(function()
+    local lastThrowTime = 0
+    while true do
+        task.wait(0.25)
+        if State.AutoThrow then
+            local now = os.clock()
+            local interval = (GameConfig.ThrowInterval or 3) + 0.15
+            if now - lastThrowTime >= interval then
+                local throwPos = findStationPosition("ThrowPad", {"throwpad", "throwstation", "throwzone", "arena"})
+                local _, hrp = getCharacter()
+                if throwPos and hrp and (hrp.Position - throwPos).Magnitude > 14 then
+                    setWalkTarget(throwPos, 3, 8)
+                else
+                    lastThrowTime = now
+                    fireRemote("EnterThrow")
+                    task.wait(0.1)
+                    invokeRemote("RequestThrow", GameConfig.PerfectMultiplier)
+                    if State.SkipThrowAnim then
+                        task.wait(0.12)
+                        fireRemote("FinishThrow")
+                        triggerSkipGui()
+                        task.wait(0.1)
+                        fireRemote("FinishThrow")
+                    end
+                    task.wait(0.15)
+                    handlePostThrowCleanup()
+                end
+            end
+        end
+    end
+end)
+
+local ActiveUlanDrops = {}
+
+local function setupUlanListeners()
+    local dropRemote = getRemote("UlanDrop")
+    if dropRemote and dropRemote:IsA("RemoteEvent") then
+        dropRemote.OnClientEvent:Connect(function(data)
+            if type(data) == "table" then
+                local id = data.Id or data.DropId or data.id or tostring(os.clock())
+                ActiveUlanDrops[id] = data
+            elseif data ~= nil then
+                ActiveUlanDrops[tostring(data)] = data
+            end
+        end)
+    end
+    local caughtRemote = getRemote("UlanCaught")
+    if caughtRemote and caughtRemote:IsA("RemoteEvent") then
+        caughtRemote.OnClientEvent:Connect(function(id)
+            if id ~= nil then
+                ActiveUlanDrops[tostring(id)] = nil
+            end
+        end)
+    end
+end
+
+setupUlanListeners()
+
+local function findNearestUlanDrop()
+    local _, hrp = getCharacter()
+    if not hrp then
+        return nil, nil
+    end
+    local bestObj = nil
+    local bestPos = nil
+    local bestDist = math.huge
+
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        local n = desc.Name:lower()
+        if n:find("ulan") or n:find("balutdrop") or n:find("raindrop") or n:find("rainbalut") then
+            local pos = getObjectPosition(desc)
+            if pos then
+                local d = (pos - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestObj = desc
+                    bestPos = pos
+                end
+            end
+        end
+    end
+
+    for id, data in pairs(ActiveUlanDrops) do
+        if type(data) == "Instance" and data.Parent then
+            local pos = getObjectPosition(data)
+            if pos then
+                local d = (pos - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestObj = data
+                    bestPos = pos
+                end
+            end
+        elseif type(data) == "table" then
+            local pos = data.Position or data.Pos or data.TargetPos
+            if typeof(pos) == "Vector3" then
+                local d = (pos - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestObj = data.Id or data.DropId or id
+                    bestPos = pos
+                end
+            end
+        end
+    end
+
+    return bestObj, bestPos
+end
+
+task.spawn(function()
+    local lastPoll = 0
+    while true do
+        task.wait(0.2)
+        if State.AutoBalutRain then
+            local now = os.clock()
+            if now - lastPoll >= 2 then
+                lastPoll = now
+                local ok, drops = invokeRemote("UlanGetDrops")
+                if ok and type(drops) == "table" then
+                    for k, v in pairs(drops) do
+                        local key = (type(v) == "table" and (v.Id or v.DropId)) or k
+                        ActiveUlanDrops[tostring(key)] = v
+                    end
+                end
+            end
+
+            for id, data in pairs(ActiveUlanDrops) do
+                local dropArg = (type(data) == "table" and (data.Id or data.DropId)) or data
+                fireRemote("UlanCatch", dropArg)
+                if tostring(dropArg) ~= id then
+                    fireRemote("UlanCatch", id)
+                end
+            end
+
+            local dropObj, dropPos = findNearestUlanDrop()
+            if dropPos then
+                setWalkTarget(dropPos, 5, 6, function()
+                    if typeof(dropObj) == "Instance" then
+                        interactWithObject(dropObj)
+                        fireRemote("UlanCatch", dropObj.Name)
+                        fireRemote("UlanCatch", dropObj)
+                    elseif dropObj ~= nil then
+                        fireRemote("UlanCatch", dropObj)
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+local ClaimedPresents = setmetatable({}, { __mode = "k" })
+
+local function findNearestSantaPresent()
+    local _, hrp = getCharacter()
+    if not hrp then
+        return nil, nil
+    end
+    local bestObj = nil
+    local bestPos = nil
+    local bestDist = math.huge
+
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        if not ClaimedPresents[desc] then
+            local n = desc.Name:lower()
+            if (n:find("present") or n:find("santagift") or n:find("paskogift") or (n:find("gift") and not n:find("gui"))) then
+                if desc:IsA("Model") or desc:IsA("BasePart") then
+                    local hasInteract = desc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        or desc:FindFirstChildWhichIsA("ClickDetector", true)
+                        or desc:FindFirstChildWhichIsA("TouchTransmitter", true)
+                    if hasInteract then
+                        local pos = getObjectPosition(desc)
+                        if pos then
+                            local d = (pos - hrp.Position).Magnitude
+                            if d < bestDist then
+                                bestDist = d
+                                bestObj = desc
+                                bestPos = pos
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestObj, bestPos
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if State.AutoSantaPresents then
+            local present, pos = findNearestSantaPresent()
+            if present and pos then
+                setWalkTarget(pos, 6, 5, function()
+                    if present and present.Parent then
+                        interactWithObject(present)
+                        ClaimedPresents[present] = true
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+local function claimAllSantaGifts()
+    invokeRemote("SimbangGabiStatus")
+    task.wait(0.15)
+    invokeRemote("SimbangGabiClaim")
+    task.wait(0.15)
+    invokeRemote("PaskoAguinaldo")
+    task.wait(0.15)
+    invokeRemote("PaskoCarolerAvatars")
+    for name, remote in pairs(RemoteCache) do
+        local ln = name:lower()
+        if (ln:find("pasko") or ln:find("santa") or ln:find("simbang")) and not ln:find("status") then
+            if remote:IsA("RemoteFunction") then
+                pcall(remote.InvokeServer, remote)
+            elseif remote:IsA("RemoteEvent") then
+                pcall(remote.FireServer, remote)
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        task.wait(10)
+        if State.AutoSantaGifts then
+            claimAllSantaGifts()
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(2)
+        if State.AutoNightMarket then
+            local vendorPrompt = nil
+            local targetPromptName = GameConfig.VendorPromptName or "VendorPrompt"
+            for _, desc in ipairs(Workspace:GetDescendants()) do
+                if desc:IsA("ProximityPrompt") and desc.Enabled and desc.Name == targetPromptName then
+                    vendorPrompt = desc
+                    break
+                end
+            end
+            if vendorPrompt then
+                local vPos = getObjectPosition(vendorPrompt)
+                if vPos then
+                    setWalkTarget(vPos, 4, 6, function()
+                        triggerPrompt(vendorPrompt)
+                    end)
+                end
+            elseif #GameConfig.NightMarketPositions > 0 then
+                setWalkTarget(GameConfig.NightMarketPositions[1], 4, 6)
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(5)
+        if State.AutoEquipBest then
+            fireRemote("EquipBestAnimals")
+            invokeRemote("EquipBestAnimals")
+        end
+        if State.AutoAnimalIndex then
+            invokeRemote("ClaimAllAnimalRewards")
+        end
+        if State.AutoFuse then
+            local required = GameConfig.PetsRequired or 3
+            local ok, owned = invokeRemote("GetOwnedFoods")
+            if ok and type(owned) == "table" then
+                local counts = {}
+                for _, entry in ipairs(owned) do
+                    if type(entry) == "table" and not entry.Equipped then
+                        local key = entry.Name or entry.Id
+                        if key then
+                            counts[key] = counts[key] or {}
+                            table.insert(counts[key], entry.UniqueId or entry.Id or key)
+                        end
+                    end
+                end
+                for _, ids in pairs(counts) do
+                    if #ids >= required then
+                        local batch = {}
+                        for i = 1, required do
+                            table.insert(batch, ids[i])
+                        end
+                        invokeRemote("FusePets", batch)
+                        task.wait(0.5)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(4)
+        if State.AutoRebirth then
+            fireRemote("RequestRebirth")
+            invokeRemote("RequestRebirth")
+        end
+        if State.AutoBaseUpgrade then
+            fireRemote("RequestBaseUpgrade")
+            invokeRemote("RequestBaseUpgrade")
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(15)
+        if State.AutoClaimRewards then
+            invokeRemote("ClaimDailyReward")
+            task.wait(0.2)
+            invokeRemote("ClaimPlaytimeReward")
+            task.wait(0.2)
+            invokeRemote("ClaimOfflineEarnings")
+            task.wait(0.2)
+            invokeRemote("OGClaim")
+        end
+        if State.AutoRedeemCodes then
+            redeemDiscoveredCodes()
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(30)
+        if State.AutoSyncGame then
+            syncGameData()
+        end
+    end
+end)
+
+LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end
+end)
+
+local Window = Rayfield:CreateWindow({
+    Name = "BalutHub",
+    LoadingTitle = "BalutHub",
+    LoadingSubtitle = "Dynamic Game-Synced Edition",
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = "BalutHub",
+        FileName = "Config"
+    }
+})
+
+local FarmTab = Window:CreateTab("Auto Farm", 4483362458)
+
+FarmTab:CreateSection("Balut Rolling & Rarity Hierarchy")
+
+FarmTab:CreateToggle({
+    Name = "Auto Roll & Buy Balut",
+    CurrentValue = false,
+    Flag = "AutoRoll",
+    Callback = function(v)
+        State.AutoRoll = v
+        if not v then
+            fireRemote("AutoRollStop")
+            clearWalkTarget(2)
+        end
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Upgrade Food Roll",
+    CurrentValue = false,
+    Flag = "AutoUpgradeRoll",
+    Callback = function(v)
+        State.AutoUpgradeRoll = v
+    end
+})
+
+FarmTab:CreateDropdown({
+    Name = "Rarity Filter Mode",
+    Options = { "Hierarchy", "Specific" },
+    CurrentOption = { "Hierarchy" },
+    MultipleOptions = false,
+    Flag = "RarityMode",
+    Callback = function(opt)
+        State.RarityMode = opt[1] or "Hierarchy"
+    end
+})
+
+MinRarityDropdown = FarmTab:CreateDropdown({
+    Name = "Minimum Rarity (Hierarchy)",
+    Options = RARITY_ORDER,
+    CurrentOption = { "Mythic" },
+    MultipleOptions = false,
+    Flag = "MinRarity",
+    Callback = function(opt)
+        State.MinRarity = opt[1] or "Mythic"
+    end
+})
+
+SpecificRaritiesDropdown = FarmTab:CreateDropdown({
+    Name = "Specific Rarities (Specific Mode)",
+    Options = RARITY_ORDER,
+    CurrentOption = { "Mythic", "Divine", "Cosmic", "Eternal", "Secret", "Limited" },
+    MultipleOptions = true,
+    Flag = "SpecificRarities",
+    Callback = function(opts)
+        for _, r in ipairs(RARITY_ORDER) do
+            State.SelectedRarities[r] = false
+        end
+        for _, r in ipairs(opts) do
+            State.SelectedRarities[r] = true
+        end
+    end
+})
+
+FarmTab:CreateSection("Training & Throwing")
+
+FarmTab:CreateToggle({
+    Name = "Auto Pull-Up Bar Training",
+    CurrentValue = false,
+    Flag = "AutoPullUp",
+    Callback = function(v)
+        State.AutoPullUp = v
+        if not v then
+            clearWalkTarget(2)
+        end
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Claim X2 Boost Orb",
+    CurrentValue = true,
+    Flag = "AutoPullUpX2",
+    Callback = function(v)
+        State.AutoPullUpX2 = v
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Upgrade Pull-Up Bar",
+    CurrentValue = false,
+    Flag = "AutoPullUpUpgrade",
+    Callback = function(v)
+        State.AutoPullUpUpgrade = v
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Perfect Throw",
+    CurrentValue = false,
+    Flag = "AutoThrow",
+    Callback = function(v)
+        State.AutoThrow = v
+        if not v then
+            clearWalkTarget(3)
+        end
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Actual Skip Throw Animation",
+    CurrentValue = true,
+    Flag = "SkipThrowAnim",
+    Callback = function(v)
+        State.SkipThrowAnim = v
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Click Go Back After Throw",
+    CurrentValue = true,
+    Flag = "AutoGoBack",
+    Callback = function(v)
+        State.AutoGoBack = v
+    end
+})
+
+local EventTab = Window:CreateTab("Events & Market", 4483362458)
+
+EventTab:CreateSection("Balut Rain & Pasko Events")
+
+EventTab:CreateToggle({
+    Name = "Auto Catch Balut Rain (Ulan ng Balut)",
+    CurrentValue = false,
+    Flag = "AutoBalutRain",
+    Callback = function(v)
+        State.AutoBalutRain = v
+        if not v then
+            clearWalkTarget(5)
+        end
+    end
+})
+
+EventTab:CreateToggle({
+    Name = "Auto Collect Santa Presents (Walk)",
+    CurrentValue = false,
+    Flag = "AutoSantaPresents",
+    Callback = function(v)
+        State.AutoSantaPresents = v
+        if not v then
+            clearWalkTarget(6)
+        end
+    end
+})
+
+EventTab:CreateToggle({
+    Name = "Auto Claim Santa Gifts (Simbang Gabi / Aguinaldo)",
+    CurrentValue = false,
+    Flag = "AutoSantaGifts",
+    Callback = function(v)
+        State.AutoSantaGifts = v
+    end
+})
+
+EventTab:CreateButton({
+    Name = "Claim Santa Gifts Now",
+    Callback = function()
+        claimAllSantaGifts()
+    end
+})
+
+EventTab:CreateSection("Night Market")
+
+EventTab:CreateToggle({
+    Name = "Auto Walk to Night Market Vendor",
+    CurrentValue = false,
+    Flag = "AutoNightMarket",
+    Callback = function(v)
+        State.AutoNightMarket = v
+        if not v then
+            clearWalkTarget(4)
+        end
+    end
+})
+
+local PetsTab = Window:CreateTab("Pets & Base", 4483362458)
+
+PetsTab:CreateSection("Pet Automation")
+
+PetsTab:CreateToggle({
+    Name = "Auto Equip Best Animals",
+    CurrentValue = false,
+    Flag = "AutoEquipBest",
+    Callback = function(v)
+        State.AutoEquipBest = v
+    end
+})
+
+PetsTab:CreateToggle({
+    Name = "Auto Fuse Pets",
+    CurrentValue = false,
+    Flag = "AutoFuse",
+    Callback = function(v)
+        State.AutoFuse = v
+    end
+})
+
+PetsTab:CreateToggle({
+    Name = "Auto Claim Animal Index Rewards",
+    CurrentValue = false,
+    Flag = "AutoAnimalIndex",
+    Callback = function(v)
+        State.AutoAnimalIndex = v
+    end
+})
+
+PetsTab:CreateSection("Progression")
+
+PetsTab:CreateToggle({
+    Name = "Auto Rebirth",
+    CurrentValue = false,
+    Flag = "AutoRebirth",
+    Callback = function(v)
+        State.AutoRebirth = v
+    end
+})
+
+PetsTab:CreateToggle({
+    Name = "Auto Base Upgrade",
+    CurrentValue = false,
+    Flag = "AutoBaseUpgrade",
+    Callback = function(v)
+        State.AutoBaseUpgrade = v
+    end
+})
+
+local MiscTab = Window:CreateTab("Movement & Misc", 4483362458)
+
+MiscTab:CreateSection("20Hz Pathfinder Movement")
+
+MiscTab:CreateSlider({
+    Name = "WalkSpeed",
+    Range = { 16, 100 },
+    Increment = 1,
+    CurrentValue = 24,
+    Flag = "WalkSpeed",
+    Callback = function(v)
+        State.WalkSpeed = v
+    end
+})
+
+MiscTab:CreateSlider({
+    Name = "JumpPower",
+    Range = { 50, 150 },
+    Increment = 5,
+    CurrentValue = 50,
+    Flag = "JumpPower",
+    Callback = function(v)
+        State.JumpPower = v
+    end
+})
+
+MiscTab:CreateToggle({
+    Name = "Teleport Fallback If Stuck > 6s",
+    CurrentValue = false,
+    Flag = "TeleportFallback",
+    Callback = function(v)
+        State.TeleportFallback = v
+    end
+})
+
+MiscTab:CreateButton({
+    Name = "Stop Current Walk / Unstick",
+    Callback = function()
+        clearWalkTarget(99)
+        handlePostThrowCleanup()
+    end
+})
+
+MiscTab:CreateSection("Rewards, Live Game Sync & Codes")
+
+MiscTab:CreateToggle({
+    Name = "Auto Claim Daily / Playtime / Offline / OG",
+    CurrentValue = false,
+    Flag = "AutoClaimRewards",
+    Callback = function(v)
+        State.AutoClaimRewards = v
+    end
+})
+
+MiscTab:CreateToggle({
+    Name = "Auto Discover & Redeem Game Codes",
+    CurrentValue = false,
+    Flag = "AutoRedeemCodes",
+    Callback = function(v)
+        State.AutoRedeemCodes = v
+        if v then
+            redeemDiscoveredCodes()
+        end
+    end
+})
+
+MiscTab:CreateButton({
+    Name = "Redeem All Discovered Game Codes Now",
+    Callback = function()
+        local redeemed = redeemDiscoveredCodes()
+        Rayfield:Notify({
+            Title = "Game Code Scanner",
+            Content = "Redeemed " .. tostring(redeemed) .. " newly discovered codes.",
+            Duration = 3
+        })
+    end
+})
+
+MiscTab:CreateToggle({
+    Name = "Auto-Sync Configs & Remotes From Game",
+    CurrentValue = true,
+    Flag = "AutoSyncGame",
+    Callback = function(v)
+        State.AutoSyncGame = v
+    end
+})
+
+MiscTab:CreateButton({
+    Name = "Sync Game Configs & Remotes Now",
+    Callback = function()
+        syncGameData()
+        local foodCount = 0
+        for _ in pairs(FOOD_RARITY) do
+            foodCount = foodCount + 1
+        end
+        local codeCount = 0
+        for _ in pairs(GameConfig.DiscoveredCodes) do
+            codeCount = codeCount + 1
+        end
+        Rayfield:Notify({
+            Title = "Game Sync Complete",
+            Content = "Foods: " .. foodCount .. " | Rarities: " .. #RARITY_ORDER .. " | Codes: " .. codeCount,
+            Duration = 4
+        })
+    end
+})
+
+MiscTab:CreateToggle({
+    Name = "Anti-AFK",
+    CurrentValue = true,
+    Flag = "AntiAFK",
+    Callback = function(v)
+        State.AntiAFK = v
+    end
+})
