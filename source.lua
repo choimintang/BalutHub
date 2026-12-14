@@ -3,102 +3,144 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local PathfindingService = game:GetService("PathfindingService")
 local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
 local VirtualUser = game:GetService("VirtualUser")
 local CoreGui = game:GetService("CoreGui")
 
-local LocalPlayer = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait() and Players.LocalPlayer
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "BalutHubUI"
+ScreenGui.Name = "BalutHubNeon"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
 ScreenGui.DisplayOrder = 999999
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local placed = false
+local uiMounted = false
 if gethui then
     local ok, hui = pcall(gethui)
     if ok and hui then
-        local existing = hui:FindFirstChild("BalutHubUI")
-        if existing then
-            existing:Destroy()
+        local old = hui:FindFirstChild("BalutHubNeon")
+        if old then
+            old:Destroy()
         end
-        placed = pcall(function()
+        uiMounted = pcall(function()
             ScreenGui.Parent = hui
         end)
     end
 end
-if not placed then
-    local existingCore = CoreGui:FindFirstChild("BalutHubUI")
-    if existingCore then
-        existingCore:Destroy()
+if not uiMounted then
+    local oldCore = CoreGui:FindFirstChild("BalutHubNeon")
+    if oldCore then
+        oldCore:Destroy()
     end
-    placed = pcall(function()
+    uiMounted = pcall(function()
         ScreenGui.Parent = CoreGui
     end)
 end
-if not placed then
-    local existingPg = PlayerGui:FindFirstChild("BalutHubUI")
-    if existingPg then
-        existingPg:Destroy()
+if not uiMounted then
+    local oldPg = PlayerGui:FindFirstChild("BalutHubNeon")
+    if oldPg then
+        oldPg:Destroy()
     end
     ScreenGui.Parent = PlayerGui
 end
 
-local function makeCorner(parent, radius)
+local Theme = {
+    Bg = Color3.fromRGB(13, 16, 24),
+    Surface = Color3.fromRGB(20, 24, 36),
+    Card = Color3.fromRGB(26, 31, 46),
+    CardHover = Color3.fromRGB(33, 40, 58),
+    Accent = Color3.fromRGB(56, 189, 248),
+    AccentAlt = Color3.fromRGB(129, 140, 248),
+    Success = Color3.fromRGB(34, 197, 94),
+    Warning = Color3.fromRGB(250, 204, 21),
+    Danger = Color3.fromRGB(244, 63, 94),
+    Text = Color3.fromRGB(241, 245, 249),
+    Muted = Color3.fromRGB(148, 163, 184),
+    Border = Color3.fromRGB(45, 55, 78)
+}
+
+local function addCorner(obj, r)
     local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, radius or 8)
-    c.Parent = parent
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = obj
     return c
 end
 
-local function makeStroke(parent, color, thickness)
+local function addStroke(obj, color, thickness)
     local s = Instance.new("UIStroke")
-    s.Color = color or Color3.fromRGB(45, 50, 65)
+    s.Color = color or Theme.Border
     s.Thickness = thickness or 1
     s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    s.Parent = parent
+    s.Parent = obj
     return s
 end
 
-local function makeDraggable(dragHandle, targetFrame)
-    local dragging = false
-    local dragStart = nil
-    local startPos = nil
+local function addGradient(obj, c1, c2, rot)
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, c1),
+        ColorSequenceKeypoint.new(1, c2)
+    })
+    g.Rotation = rot or 0
+    g.Parent = obj
+    return g
+end
 
-    dragHandle.InputBegan:Connect(function(input)
+local function tweenObj(obj, time, props)
+    local t = TweenService:Create(obj, TweenInfo.new(time, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props)
+    t:Play()
+    return t
+end
+
+local function makeDraggable(handle, target)
+    local activeTouch = nil
+    local startInputPos = nil
+    local startFramePos = nil
+
+    handle.InputBegan:Connect(function(input)
+        if activeTouch then
+            return
+        end
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPos = targetFrame.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
+            activeTouch = input
+            startInputPos = input.Position
+            startFramePos = target.Position
         end
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            targetFrame.Position = UDim2.new(
-                startPos.X.Scale,
-                startPos.X.Offset + delta.X,
-                startPos.Y.Scale,
-                startPos.Y.Offset + delta.Y
+        if activeTouch and input == activeTouch then
+            local delta = input.Position - startInputPos
+            target.Position = UDim2.new(
+                startFramePos.X.Scale,
+                startFramePos.X.Offset + delta.X,
+                startFramePos.Y.Scale,
+                startFramePos.Y.Offset + delta.Y
             )
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if activeTouch and input == activeTouch then
+            activeTouch = nil
         end
     end)
 end
 
 local NotifyHolder = Instance.new("Frame")
 NotifyHolder.Name = "NotifyHolder"
-NotifyHolder.Size = UDim2.new(0, 240, 1, -24)
-NotifyHolder.Position = UDim2.new(1, -252, 0, 12)
+NotifyHolder.Size = UDim2.new(0, 245, 1, -24)
+NotifyHolder.Position = UDim2.new(1, -257, 0, 12)
 NotifyHolder.BackgroundTransparency = 1
-NotifyHolder.ZIndex = 50
+NotifyHolder.ZIndex = 60
 NotifyHolder.Parent = ScreenGui
 
 local NotifyLayout = Instance.new("UIListLayout")
@@ -113,38 +155,48 @@ function UI:Notify(opts)
     local title = tostring(opts.Title or "BalutHub")
     local content = tostring(opts.Content or "")
     local duration = tonumber(opts.Duration) or 3
+    local accentCol = opts.Color or Theme.Accent
 
     local card = Instance.new("Frame")
-    card.Size = UDim2.new(1, 0, 0, 52)
-    card.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
-    card.ZIndex = 51
+    card.Size = UDim2.new(1, 0, 0, 54)
+    card.BackgroundColor3 = Theme.Surface
+    card.ZIndex = 61
     card.Parent = NotifyHolder
-    makeCorner(card, 8)
-    makeStroke(card, Color3.fromRGB(59, 130, 246), 1)
+    addCorner(card, 8)
+    addStroke(card, accentCol, 1.2)
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(0, 3, 1, -12)
+    bar.Position = UDim2.new(0, 6, 0, 6)
+    bar.BackgroundColor3 = accentCol
+    bar.BorderSizePixel = 0
+    bar.ZIndex = 62
+    bar.Parent = card
+    addCorner(bar, 2)
 
     local tLbl = Instance.new("TextLabel")
-    tLbl.Size = UDim2.new(1, -16, 0, 18)
-    tLbl.Position = UDim2.new(0, 8, 0, 5)
+    tLbl.Size = UDim2.new(1, -22, 0, 18)
+    tLbl.Position = UDim2.new(0, 15, 0, 5)
     tLbl.BackgroundTransparency = 1
     tLbl.Text = title
-    tLbl.TextColor3 = Color3.fromRGB(240, 244, 255)
+    tLbl.TextColor3 = Theme.Text
     tLbl.Font = Enum.Font.SourceSansBold
     tLbl.TextSize = 15
     tLbl.TextXAlignment = Enum.TextXAlignment.Left
-    tLbl.ZIndex = 52
+    tLbl.ZIndex = 62
     tLbl.Parent = card
 
     local cLbl = Instance.new("TextLabel")
-    cLbl.Size = UDim2.new(1, -16, 0, 24)
-    cLbl.Position = UDim2.new(0, 8, 0, 23)
+    cLbl.Size = UDim2.new(1, -22, 0, 24)
+    cLbl.Position = UDim2.new(0, 15, 0, 23)
     cLbl.BackgroundTransparency = 1
     cLbl.Text = content
-    cLbl.TextColor3 = Color3.fromRGB(175, 185, 205)
+    cLbl.TextColor3 = Theme.Muted
     cLbl.Font = Enum.Font.SourceSans
     cLbl.TextSize = 13
     cLbl.TextWrapped = true
     cLbl.TextXAlignment = Enum.TextXAlignment.Left
-    cLbl.ZIndex = 52
+    cLbl.ZIndex = 62
     cLbl.Parent = card
 
     task.delay(duration, function()
@@ -154,87 +206,146 @@ function UI:Notify(opts)
     end)
 end
 
+local StatusTextLabel = nil
+local TelemetryTextLabel = nil
+
+local function setStatus(text)
+    if StatusTextLabel then
+        StatusTextLabel.Text = tostring(text)
+    end
+end
+
+local function setTelemetry(text)
+    if TelemetryTextLabel then
+        TelemetryTextLabel.Text = tostring(text)
+    end
+end
+
 function UI:CreateWindow(opts)
     local winTitle = tostring(opts.Name or "BalutHub")
 
     local PillBtn = Instance.new("TextButton")
     PillBtn.Name = "TogglePill"
-    PillBtn.Size = UDim2.new(0, 92, 0, 34)
-    PillBtn.Position = UDim2.new(0, 16, 0.5, -17)
-    PillBtn.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
-    PillBtn.Text = "BalutHub"
-    PillBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+    PillBtn.Size = UDim2.new(0, 102, 0, 34)
+    PillBtn.Position = UDim2.new(0, 14, 0.5, -17)
+    PillBtn.BackgroundColor3 = Theme.Surface
+    PillBtn.Text = "  BalutHub"
+    PillBtn.TextColor3 = Theme.Text
     PillBtn.Font = Enum.Font.SourceSansBold
     PillBtn.TextSize = 15
-    PillBtn.ZIndex = 30
+    PillBtn.ZIndex = 40
     PillBtn.Parent = ScreenGui
-    makeCorner(PillBtn, 17)
-    makeStroke(PillBtn, Color3.fromRGB(59, 130, 246), 1.5)
+    addCorner(PillBtn, 17)
+    addStroke(PillBtn, Theme.Accent, 1.5)
     makeDraggable(PillBtn, PillBtn)
+
+    local PillDot = Instance.new("Frame")
+    PillDot.Size = UDim2.new(0, 8, 0, 8)
+    PillDot.Position = UDim2.new(0, 11, 0.5, -4)
+    PillDot.BackgroundColor3 = Theme.Success
+    PillDot.BorderSizePixel = 0
+    PillDot.ZIndex = 41
+    PillDot.Parent = PillBtn
+    addCorner(PillDot, 4)
 
     local Main = Instance.new("Frame")
     Main.Name = "MainFrame"
-    Main.Size = UDim2.new(0, 420, 0, 290)
-    Main.Position = UDim2.new(0.5, -210, 0.5, -145)
-    Main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+    Main.Size = UDim2.new(0, 446, 0, 304)
+    Main.Position = UDim2.new(0.5, -223, 0.5, -152)
+    Main.BackgroundColor3 = Theme.Bg
     Main.Active = true
     Main.ZIndex = 10
     Main.Parent = ScreenGui
-    makeCorner(Main, 10)
-    makeStroke(Main, Color3.fromRGB(48, 54, 72), 1.2)
+    addCorner(Main, 12)
+    addStroke(Main, Theme.Border, 1.4)
+
+    local TopGlow = Instance.new("Frame")
+    TopGlow.Size = UDim2.new(1, -24, 0, 2)
+    TopGlow.Position = UDim2.new(0, 12, 0, 0)
+    TopGlow.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    TopGlow.BorderSizePixel = 0
+    TopGlow.ZIndex = 15
+    TopGlow.Parent = Main
+    addGradient(TopGlow, Theme.Accent, Theme.AccentAlt, 0)
 
     local TopBar = Instance.new("Frame")
     TopBar.Name = "TopBar"
-    TopBar.Size = UDim2.new(1, 0, 0, 34)
-    TopBar.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+    TopBar.Size = UDim2.new(1, 0, 0, 36)
+    TopBar.BackgroundColor3 = Theme.Surface
     TopBar.ZIndex = 11
     TopBar.Parent = Main
-    makeCorner(TopBar, 10)
+    addCorner(TopBar, 12)
     makeDraggable(TopBar, Main)
 
-    local TopCover = Instance.new("Frame")
-    TopCover.Size = UDim2.new(1, 0, 0, 10)
-    TopCover.Position = UDim2.new(0, 0, 1, -10)
-    TopCover.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
-    TopCover.BorderSizePixel = 0
-    TopCover.ZIndex = 11
-    TopCover.Parent = TopBar
+    local TopFlat = Instance.new("Frame")
+    TopFlat.Size = UDim2.new(1, 0, 0, 12)
+    TopFlat.Position = UDim2.new(0, 0, 1, -12)
+    TopFlat.BackgroundColor3 = Theme.Surface
+    TopFlat.BorderSizePixel = 0
+    TopFlat.ZIndex = 11
+    TopFlat.Parent = TopBar
+
+    local Badge = Instance.new("TextLabel")
+    Badge.Size = UDim2.new(0, 44, 0, 18)
+    Badge.Position = UDim2.new(0, 88, 0.5, -9)
+    Badge.BackgroundColor3 = Color3.fromRGB(22, 46, 74)
+    Badge.Text = "LIVE"
+    Badge.TextColor3 = Theme.Accent
+    Badge.Font = Enum.Font.SourceSansBold
+    Badge.TextSize = 11
+    Badge.ZIndex = 12
+    Badge.Parent = TopBar
+    addCorner(Badge, 5)
+    addStroke(Badge, Theme.Accent, 1)
 
     local TitleLabel = Instance.new("TextLabel")
-    TitleLabel.Size = UDim2.new(1, -90, 1, 0)
+    TitleLabel.Size = UDim2.new(0, 80, 1, 0)
     TitleLabel.Position = UDim2.new(0, 12, 0, 0)
     TitleLabel.BackgroundTransparency = 1
     TitleLabel.Text = winTitle
-    TitleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+    TitleLabel.TextColor3 = Theme.Text
     TitleLabel.Font = Enum.Font.SourceSansBold
-    TitleLabel.TextSize = 17
+    TitleLabel.TextSize = 18
     TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
     TitleLabel.ZIndex = 12
     TitleLabel.Parent = TopBar
 
+    TelemetryTextLabel = Instance.new("TextLabel")
+    TelemetryTextLabel.Size = UDim2.new(1, -210, 1, 0)
+    TelemetryTextLabel.Position = UDim2.new(0, 138, 0, 0)
+    TelemetryTextLabel.BackgroundTransparency = 1
+    TelemetryTextLabel.Text = "Syncing game..."
+    TelemetryTextLabel.TextColor3 = Theme.Muted
+    TelemetryTextLabel.Font = Enum.Font.Code
+    TelemetryTextLabel.TextSize = 11
+    TelemetryTextLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    TelemetryTextLabel.TextXAlignment = Enum.TextXAlignment.Left
+    TelemetryTextLabel.ZIndex = 12
+    TelemetryTextLabel.Parent = TopBar
+
     local MinBtn = Instance.new("TextButton")
     MinBtn.Size = UDim2.new(0, 28, 0, 24)
-    MinBtn.Position = UDim2.new(1, -66, 0, 5)
-    MinBtn.BackgroundColor3 = Color3.fromRGB(36, 41, 56)
+    MinBtn.Position = UDim2.new(1, -66, 0, 6)
+    MinBtn.BackgroundColor3 = Theme.Card
     MinBtn.Text = "-"
-    MinBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+    MinBtn.TextColor3 = Theme.Text
     MinBtn.Font = Enum.Font.SourceSansBold
     MinBtn.TextSize = 16
     MinBtn.ZIndex = 12
     MinBtn.Parent = TopBar
-    makeCorner(MinBtn, 6)
+    addCorner(MinBtn, 6)
 
     local CloseBtn = Instance.new("TextButton")
     CloseBtn.Size = UDim2.new(0, 28, 0, 24)
-    CloseBtn.Position = UDim2.new(1, -34, 0, 5)
-    CloseBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
+    CloseBtn.Position = UDim2.new(1, -34, 0, 6)
+    CloseBtn.BackgroundColor3 = Theme.Danger
     CloseBtn.Text = "X"
-    CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    CloseBtn.TextColor3 = Theme.Text
     CloseBtn.Font = Enum.Font.SourceSansBold
-    CloseBtn.TextSize = 14
+    CloseBtn.TextSize = 13
     CloseBtn.ZIndex = 12
     CloseBtn.Parent = TopBar
-    makeCorner(CloseBtn, 6)
+    addCorner(CloseBtn, 6)
 
     PillBtn.MouseButton1Click:Connect(function()
         Main.Visible = not Main.Visible
@@ -251,7 +362,7 @@ function UI:CreateWindow(opts)
     local TabBar = Instance.new("ScrollingFrame")
     TabBar.Name = "TabBar"
     TabBar.Size = UDim2.new(1, -16, 0, 30)
-    TabBar.Position = UDim2.new(0, 8, 0, 40)
+    TabBar.Position = UDim2.new(0, 8, 0, 42)
     TabBar.BackgroundTransparency = 1
     TabBar.ScrollBarThickness = 0
     TabBar.ScrollingDirection = Enum.ScrollingDirection.X
@@ -268,11 +379,43 @@ function UI:CreateWindow(opts)
 
     local PageHolder = Instance.new("Frame")
     PageHolder.Name = "PageHolder"
-    PageHolder.Size = UDim2.new(1, -16, 1, -82)
-    PageHolder.Position = UDim2.new(0, 8, 0, 74)
+    PageHolder.Size = UDim2.new(1, -16, 1, -104)
+    PageHolder.Position = UDim2.new(0, 8, 0, 76)
     PageHolder.BackgroundTransparency = 1
     PageHolder.ZIndex = 11
     PageHolder.Parent = Main
+
+    local StatusBar = Instance.new("Frame")
+    StatusBar.Name = "StatusBar"
+    StatusBar.Size = UDim2.new(1, -16, 0, 20)
+    StatusBar.Position = UDim2.new(0, 8, 1, -24)
+    StatusBar.BackgroundColor3 = Theme.Surface
+    StatusBar.ZIndex = 12
+    StatusBar.Parent = Main
+    addCorner(StatusBar, 6)
+    addStroke(StatusBar, Theme.Border, 1)
+
+    local StatusDot = Instance.new("Frame")
+    StatusDot.Size = UDim2.new(0, 6, 0, 6)
+    StatusDot.Position = UDim2.new(0, 8, 0.5, -3)
+    StatusDot.BackgroundColor3 = Theme.Accent
+    StatusDot.BorderSizePixel = 0
+    StatusDot.ZIndex = 13
+    StatusDot.Parent = StatusBar
+    addCorner(StatusDot, 3)
+
+    StatusTextLabel = Instance.new("TextLabel")
+    StatusTextLabel.Size = UDim2.new(1, -24, 1, 0)
+    StatusTextLabel.Position = UDim2.new(0, 20, 0, 0)
+    StatusTextLabel.BackgroundTransparency = 1
+    StatusTextLabel.Text = "Ready"
+    StatusTextLabel.TextColor3 = Theme.Muted
+    StatusTextLabel.Font = Enum.Font.Code
+    StatusTextLabel.TextSize = 11
+    StatusTextLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    StatusTextLabel.TextXAlignment = Enum.TextXAlignment.Left
+    StatusTextLabel.ZIndex = 13
+    StatusTextLabel.Parent = StatusBar
 
     local tabs = {}
     local WindowObj = {}
@@ -281,22 +424,22 @@ function UI:CreateWindow(opts)
         local isFirst = (#tabs == 0)
 
         local tabBtn = Instance.new("TextButton")
-        tabBtn.Size = UDim2.new(0, 96, 0, 26)
-        tabBtn.BackgroundColor3 = isFirst and Color3.fromRGB(59, 130, 246) or Color3.fromRGB(28, 32, 44)
+        tabBtn.Size = UDim2.new(0, 102, 0, 26)
+        tabBtn.BackgroundColor3 = isFirst and Theme.Accent or Theme.Card
         tabBtn.Text = tostring(tabName)
-        tabBtn.TextColor3 = isFirst and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205)
+        tabBtn.TextColor3 = isFirst and Color3.fromRGB(10, 15, 25) or Theme.Muted
         tabBtn.Font = Enum.Font.SourceSansBold
         tabBtn.TextSize = 13
         tabBtn.ZIndex = 12
         tabBtn.Parent = TabBar
-        makeCorner(tabBtn, 6)
+        addCorner(tabBtn, 7)
 
         local page = Instance.new("ScrollingFrame")
         page.Name = tostring(tabName) .. "Page"
         page.Size = UDim2.new(1, 0, 1, 0)
         page.BackgroundTransparency = 1
         page.ScrollBarThickness = 4
-        page.ScrollBarImageColor3 = Color3.fromRGB(70, 80, 105)
+        page.ScrollBarImageColor3 = Theme.Accent
         page.AutomaticCanvasSize = Enum.AutomaticSize.Y
         page.CanvasSize = UDim2.new(0, 0, 0, 0)
         page.Visible = isFirst
@@ -320,8 +463,10 @@ function UI:CreateWindow(opts)
             for _, t in ipairs(tabs) do
                 local active = (t == tabRecord)
                 t.page.Visible = active
-                t.btn.BackgroundColor3 = active and Color3.fromRGB(59, 130, 246) or Color3.fromRGB(28, 32, 44)
-                t.btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205)
+                tweenObj(t.btn, 0.15, {
+                    BackgroundColor3 = active and Theme.Accent or Theme.Card,
+                    TextColor3 = active and Color3.fromRGB(10, 15, 25) or Theme.Muted
+                })
             end
         end)
 
@@ -332,9 +477,9 @@ function UI:CreateWindow(opts)
             sec.Size = UDim2.new(1, 0, 0, 20)
             sec.BackgroundTransparency = 1
             sec.Text = string.upper(tostring(secName))
-            sec.TextColor3 = Color3.fromRGB(120, 165, 245)
+            sec.TextColor3 = Theme.Accent
             sec.Font = Enum.Font.SourceSansBold
-            sec.TextSize = 13
+            sec.TextSize = 12
             sec.TextXAlignment = Enum.TextXAlignment.Left
             sec.ZIndex = 12
             sec.Parent = page
@@ -347,47 +492,51 @@ function UI:CreateWindow(opts)
 
             local row = Instance.new("TextButton")
             row.Size = UDim2.new(1, 0, 0, 32)
-            row.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            row.BackgroundColor3 = Theme.Card
             row.Text = ""
             row.AutoButtonColor = false
             row.ZIndex = 12
             row.Parent = page
-            makeCorner(row, 7)
-            makeStroke(row, Color3.fromRGB(40, 45, 60), 1)
+            addCorner(row, 8)
+            local stroke = addStroke(row, state and Theme.Accent or Theme.Border, 1)
 
             local lbl = Instance.new("TextLabel")
-            lbl.Size = UDim2.new(1, -68, 1, 0)
+            lbl.Size = UDim2.new(1, -66, 1, 0)
             lbl.Position = UDim2.new(0, 10, 0, 0)
             lbl.BackgroundTransparency = 1
             lbl.Text = tostring(cfg.Name or "Toggle")
-            lbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            lbl.TextColor3 = Theme.Text
             lbl.Font = Enum.Font.SourceSans
             lbl.TextSize = 14
             lbl.TextXAlignment = Enum.TextXAlignment.Left
             lbl.ZIndex = 13
             lbl.Parent = row
 
-            local pill = Instance.new("Frame")
-            pill.Size = UDim2.new(0, 44, 0, 20)
-            pill.Position = UDim2.new(1, -54, 0.5, -10)
-            pill.BackgroundColor3 = state and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(55, 62, 80)
-            pill.ZIndex = 13
-            pill.Parent = row
-            makeCorner(pill, 10)
+            local track = Instance.new("Frame")
+            track.Size = UDim2.new(0, 42, 0, 20)
+            track.Position = UDim2.new(1, -52, 0.5, -10)
+            track.BackgroundColor3 = state and Theme.Success or Color3.fromRGB(48, 56, 76)
+            track.ZIndex = 13
+            track.Parent = row
+            addCorner(track, 10)
 
-            local pillTxt = Instance.new("TextLabel")
-            pillTxt.Size = UDim2.new(1, 0, 1, 0)
-            pillTxt.BackgroundTransparency = 1
-            pillTxt.Text = state and "ON" or "OFF"
-            pillTxt.TextColor3 = Color3.fromRGB(255, 255, 255)
-            pillTxt.Font = Enum.Font.SourceSansBold
-            pillTxt.TextSize = 12
-            pillTxt.ZIndex = 14
-            pillTxt.Parent = pill
+            local knob = Instance.new("Frame")
+            knob.Size = UDim2.new(0, 14, 0, 14)
+            knob.Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+            knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+            knob.BorderSizePixel = 0
+            knob.ZIndex = 14
+            knob.Parent = track
+            addCorner(knob, 7)
 
             local function updateVisual()
-                pill.BackgroundColor3 = state and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(55, 62, 80)
-                pillTxt.Text = state and "ON" or "OFF"
+                tweenObj(track, 0.14, {
+                    BackgroundColor3 = state and Theme.Success or Color3.fromRGB(48, 56, 76)
+                })
+                tweenObj(knob, 0.14, {
+                    Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+                })
+                stroke.Color = state and Theme.Accent or Theme.Border
             end
 
             row.MouseButton1Click:Connect(function()
@@ -414,21 +563,21 @@ function UI:CreateWindow(opts)
 
             local btn = Instance.new("TextButton")
             btn.Size = UDim2.new(1, 0, 0, 32)
-            btn.BackgroundColor3 = Color3.fromRGB(34, 48, 74)
+            btn.BackgroundColor3 = Color3.fromRGB(24, 42, 68)
             btn.Text = tostring(cfg.Name or "Button")
-            btn.TextColor3 = Color3.fromRGB(235, 242, 255)
+            btn.TextColor3 = Theme.Accent
             btn.Font = Enum.Font.SourceSansBold
             btn.TextSize = 14
             btn.ZIndex = 12
             btn.Parent = page
-            makeCorner(btn, 7)
-            makeStroke(btn, Color3.fromRGB(59, 130, 246), 1)
+            addCorner(btn, 8)
+            addStroke(btn, Theme.Accent, 1)
 
             btn.MouseButton1Click:Connect(function()
-                btn.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
-                task.delay(0.12, function()
+                tweenObj(btn, 0.1, { BackgroundColor3 = Color3.fromRGB(38, 72, 115) })
+                task.delay(0.14, function()
                     if btn and btn.Parent then
-                        btn.BackgroundColor3 = Color3.fromRGB(34, 48, 74)
+                        tweenObj(btn, 0.14, { BackgroundColor3 = Color3.fromRGB(24, 42, 68) })
                     end
                 end)
                 if cb then
@@ -448,18 +597,18 @@ function UI:CreateWindow(opts)
 
             local box = Instance.new("Frame")
             box.Size = UDim2.new(1, 0, 0, 44)
-            box.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            box.BackgroundColor3 = Theme.Card
             box.ZIndex = 12
             box.Parent = page
-            makeCorner(box, 7)
-            makeStroke(box, Color3.fromRGB(40, 45, 60), 1)
+            addCorner(box, 8)
+            addStroke(box, Theme.Border, 1)
 
             local lbl = Instance.new("TextLabel")
             lbl.Size = UDim2.new(1, -70, 0, 20)
             lbl.Position = UDim2.new(0, 10, 0, 3)
             lbl.BackgroundTransparency = 1
             lbl.Text = tostring(cfg.Name or "Slider")
-            lbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            lbl.TextColor3 = Theme.Text
             lbl.Font = Enum.Font.SourceSans
             lbl.TextSize = 14
             lbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -471,7 +620,7 @@ function UI:CreateWindow(opts)
             valLbl.Position = UDim2.new(1, -66, 0, 3)
             valLbl.BackgroundTransparency = 1
             valLbl.Text = tostring(curVal)
-            valLbl.TextColor3 = Color3.fromRGB(96, 165, 250)
+            valLbl.TextColor3 = Theme.Accent
             valLbl.Font = Enum.Font.SourceSansBold
             valLbl.TextSize = 14
             valLbl.TextXAlignment = Enum.TextXAlignment.Right
@@ -481,21 +630,21 @@ function UI:CreateWindow(opts)
             local track = Instance.new("TextButton")
             track.Size = UDim2.new(1, -20, 0, 10)
             track.Position = UDim2.new(0, 10, 0, 26)
-            track.BackgroundColor3 = Color3.fromRGB(42, 48, 66)
+            track.BackgroundColor3 = Color3.fromRGB(40, 48, 68)
             track.Text = ""
             track.AutoButtonColor = false
             track.ZIndex = 13
             track.Parent = box
-            makeCorner(track, 5)
+            addCorner(track, 5)
 
             local fill = Instance.new("Frame")
             fill.Size = UDim2.new(math.clamp((curVal - minVal) / math.max(maxVal - minVal, 1), 0, 1), 0, 1, 0)
-            fill.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+            fill.BackgroundColor3 = Theme.Accent
             fill.ZIndex = 14
             fill.Parent = track
-            makeCorner(fill, 5)
+            addCorner(fill, 5)
 
-            local sliding = false
+            local activeSlide = nil
 
             local function applyX(posX)
                 local rel = math.clamp((posX - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
@@ -512,20 +661,20 @@ function UI:CreateWindow(opts)
 
             track.InputBegan:Connect(function(input)
                 if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                    sliding = true
+                    activeSlide = input
                     applyX(input.Position.X)
                 end
             end)
 
             UserInputService.InputChanged:Connect(function(input)
-                if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                if activeSlide and input == activeSlide then
                     applyX(input.Position.X)
                 end
             end)
 
             UserInputService.InputEnded:Connect(function(input)
-                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                    sliding = false
+                if activeSlide and input == activeSlide then
+                    activeSlide = nil
                 end
             end)
 
@@ -549,12 +698,12 @@ function UI:CreateWindow(opts)
 
             local container = Instance.new("Frame")
             container.Size = UDim2.new(1, 0, 0, 34)
-            container.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            container.BackgroundColor3 = Theme.Card
             container.ClipsDescendants = true
             container.ZIndex = 12
             container.Parent = page
-            makeCorner(container, 7)
-            makeStroke(container, Color3.fromRGB(40, 45, 60), 1)
+            addCorner(container, 8)
+            addStroke(container, Theme.Border, 1)
 
             local header = Instance.new("TextButton")
             header.Size = UDim2.new(1, 0, 0, 34)
@@ -568,7 +717,7 @@ function UI:CreateWindow(opts)
             titleLbl.Position = UDim2.new(0, 10, 0, 0)
             titleLbl.BackgroundTransparency = 1
             titleLbl.Text = tostring(cfg.Name or "Dropdown")
-            titleLbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            titleLbl.TextColor3 = Theme.Text
             titleLbl.Font = Enum.Font.SourceSans
             titleLbl.TextSize = 14
             titleLbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -579,7 +728,7 @@ function UI:CreateWindow(opts)
             selLbl.Size = UDim2.new(0.45, -14, 1, 0)
             selLbl.Position = UDim2.new(0.55, 0, 0, 0)
             selLbl.BackgroundTransparency = 1
-            selLbl.TextColor3 = Color3.fromRGB(96, 165, 250)
+            selLbl.TextColor3 = Theme.Accent
             selLbl.Font = Enum.Font.SourceSansBold
             selLbl.TextSize = 13
             selLbl.TextTruncate = Enum.TextTruncate.AtEnd
@@ -628,15 +777,15 @@ function UI:CreateWindow(opts)
                 end
                 for _, opt in ipairs(options) do
                     local itemBtn = Instance.new("TextButton")
-                    itemBtn.Size = UDim2.new(1, 0, 0, 26)
-                    itemBtn.BackgroundColor3 = selected[opt] and Color3.fromRGB(45, 85, 155) or Color3.fromRGB(33, 38, 52)
+                    itemBtn.Size = UDim2.new(1, 0, 0, 24)
+                    itemBtn.BackgroundColor3 = selected[opt] and Color3.fromRGB(32, 74, 128) or Color3.fromRGB(33, 39, 56)
                     itemBtn.Text = tostring(opt)
-                    itemBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+                    itemBtn.TextColor3 = Theme.Text
                     itemBtn.Font = Enum.Font.SourceSans
                     itemBtn.TextSize = 13
                     itemBtn.ZIndex = 14
                     itemBtn.Parent = listHolder
-                    makeCorner(itemBtn, 5)
+                    addCorner(itemBtn, 5)
 
                     itemBtn.MouseButton1Click:Connect(function()
                         if multi then
@@ -654,7 +803,7 @@ function UI:CreateWindow(opts)
                     end)
                 end
                 if expanded then
-                    container.Size = UDim2.new(1, 0, 0, 42 + (#options * 30))
+                    container.Size = UDim2.new(1, 0, 0, 42 + (#options * 28))
                 else
                     container.Size = UDim2.new(1, 0, 0, 34)
                 end
@@ -715,12 +864,15 @@ local State = {
     AutoPullUpX2 = true,
     AutoPullUpUpgrade = false,
     AutoThrow = false,
+    AutoEquipBalut = true,
+    DayNightSmart = true,
     SkipThrowAnim = true,
     AutoGoBack = true,
     AutoBalutRain = false,
     AutoSantaPresents = false,
     AutoSantaGifts = false,
     AutoNightMarket = false,
+    AutoBuyNightMarket = false,
     AutoEquipBest = false,
     AutoFuse = false,
     AutoAnimalIndex = false,
@@ -750,9 +902,11 @@ local RARITY_ORDER = {
 
 local RARITY_RANK = {}
 local FOOD_RARITY = {}
+local FOOD_POWER = {}
 local PET_DATA = {}
-local RemoteMap = {}
+local AllRemotes = {}
 local RemoteCache = {}
+local FuzzyRemoteCache = {}
 local StationCache = {}
 local RedeemedCodes = {}
 
@@ -782,10 +936,7 @@ FarmTab:CreateToggle({
     Callback = function(v)
         State.AutoRoll = v
         if not v then
-            local r = RemoteCache["AutoRollStop"]
-            if r and r:IsA("RemoteEvent") then
-                pcall(r.FireServer, r)
-            end
+            setStatus("Auto Roll stopped")
         end
     end
 })
@@ -840,6 +991,9 @@ FarmTab:CreateToggle({
     CurrentValue = false,
     Callback = function(v)
         State.AutoPullUp = v
+        if not v then
+            setStatus("Auto Pull-Up stopped")
+        end
     end
 })
 
@@ -864,6 +1018,25 @@ FarmTab:CreateToggle({
     CurrentValue = false,
     Callback = function(v)
         State.AutoThrow = v
+        if not v then
+            setStatus("Auto Throw stopped")
+        end
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Auto Equip Best Balut Before Throw",
+    CurrentValue = true,
+    Callback = function(v)
+        State.AutoEquipBalut = v
+    end
+})
+
+FarmTab:CreateToggle({
+    Name = "Day/Night Smart Balut Selection",
+    CurrentValue = true,
+    Callback = function(v)
+        State.DayNightSmart = v
     end
 })
 
@@ -892,6 +1065,9 @@ EventTab:CreateToggle({
     CurrentValue = false,
     Callback = function(v)
         State.AutoBalutRain = v
+        if not v then
+            setStatus("Auto Balut Rain stopped")
+        end
     end
 })
 
@@ -900,6 +1076,9 @@ EventTab:CreateToggle({
     CurrentValue = false,
     Callback = function(v)
         State.AutoSantaPresents = v
+        if not v then
+            setStatus("Auto Santa Presents stopped")
+        end
     end
 })
 
@@ -923,6 +1102,17 @@ EventTab:CreateToggle({
     CurrentValue = false,
     Callback = function(v)
         State.AutoNightMarket = v
+        if not v then
+            setStatus("Auto Night Market stopped")
+        end
+    end
+})
+
+EventTab:CreateToggle({
+    Name = "Auto Buy Night Market Stock",
+    CurrentValue = false,
+    Callback = function(v)
+        State.AutoBuyNightMarket = v
     end
 })
 
@@ -1060,79 +1250,178 @@ local CODE_IGNORE = {
     Gems = true, Cash = true, Reward = true, Amount = true, Type = true,
     Expired = true, Active = true, Enabled = true, Description = true,
     Title = true, Code = true, Value = true, Currency = true, Multiplier = true,
-    Perfect = true, Good = true, Bad = true, Miss = true, VendorPrompt = true
+    Perfect = true, Good = true, Bad = true, Miss = true, VendorPrompt = true,
+    Default = true, None = true, True = true, False = true, String = true,
+    Number = true, Table = true, Function = true, Nil = true
 }
 
-local function parseDecompiledModule(mod)
-    if not decompile then
-        return
+local function registerRemote(inst)
+    if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+        RemoteCache[inst.Name] = inst
+        for i = #AllRemotes, 1, -1 do
+            if AllRemotes[i] == inst or not AllRemotes[i].Parent then
+                table.remove(AllRemotes, i)
+            end
+        end
+        table.insert(AllRemotes, inst)
+        FuzzyRemoteCache = {}
     end
-    local ok, src = pcall(decompile, mod)
-    if not ok or type(src) ~= "string" then
-        return
-    end
-    local lower = mod.Name:lower()
+end
 
-    for name, rarity in src:gmatch('Name%s*=%s*"([^"]+)".-Rarity%s*=%s*"([^"]+)"') do
-        if lower:find("animal") or lower:find("pet") then
-            PET_DATA[name] = { Name = name, Rarity = rarity }
-        else
-            FOOD_RARITY[name] = rarity
-            if not RARITY_RANK[rarity] then
-                table.insert(RARITY_ORDER, rarity)
-                rebuildRarityRanks()
+local function extractTableData(modName, data)
+    if type(data) ~= "table" or getmetatable(data) ~= nil then
+        return
+    end
+    local lower = modName:lower()
+
+    for k, v in pairs(data) do
+        if type(v) == "table" and getmetatable(v) == nil then
+            local name = rawget(v, "Name") or rawget(v, "FoodName") or rawget(v, "Id") or (type(k) == "string" and k or nil)
+            local rarity = rawget(v, "Rarity") or rawget(v, "Tier") or rawget(v, "RarityName")
+            local power = rawget(v, "Power") or rawget(v, "ThrowPower") or rawget(v, "Multiplier") or rawget(v, "Strength")
+            if name and type(rarity) == "string" then
+                if lower:find("animal") or lower:find("pet") then
+                    PET_DATA[name] = v
+                else
+                    FOOD_RARITY[name] = rarity
+                    if type(power) == "number" then
+                        FOOD_POWER[name] = power
+                    end
+                    if not RARITY_RANK[rarity] then
+                        table.insert(RARITY_ORDER, rarity)
+                        rebuildRarityRanks()
+                    end
+                end
             end
         end
     end
 
     if lower:find("throw") then
-        local interval = tonumber(src:match("MIN_THROW_INTERVAL%s*=%s*([%d%.]+)"))
-            or tonumber(src:match("MinThrowInterval%s*=%s*([%d%.]+)"))
-            or tonumber(src:match("ThrowInterval%s*=%s*([%d%.]+)"))
-        if interval then
-            GameConfig.ThrowInterval = interval
+        local iv = rawget(data, "MIN_THROW_INTERVAL") or rawget(data, "MinThrowInterval") or rawget(data, "ThrowInterval")
+        if type(iv) == "number" then
+            GameConfig.ThrowInterval = iv
         end
-        local bestMult = GameConfig.PerfectMultiplier
-        for m in src:gmatch("Multiplier%s*=%s*([%d%.]+)") do
-            local num = tonumber(m)
-            if num and num > bestMult and num <= 5 then
-                bestMult = num
-            end
-        end
-        GameConfig.PerfectMultiplier = bestMult
     end
 
     if lower:find("pullup") or lower:find("pull_up") then
-        local maxLvl = tonumber(src:match("MAX_LEVEL%s*=%s*(%d+)")) or tonumber(src:match("MaxLevel%s*=%s*(%d+)"))
-        if maxLvl then
-            GameConfig.PullUpMaxLevel = maxLvl
+        local ml = rawget(data, "MAX_LEVEL") or rawget(data, "MaxLevel")
+        if type(ml) == "number" then
+            GameConfig.PullUpMaxLevel = ml
         end
-        local x2 = tonumber(src:match("X2_INTERVAL%s*=%s*([%d%.]+)")) or tonumber(src:match("OrbInterval%s*=%s*([%d%.]+)"))
-        if x2 then
+        local x2 = rawget(data, "X2_INTERVAL") or rawget(data, "OrbInterval") or rawget(data, "BoostInterval")
+        if type(x2) == "number" then
             GameConfig.PullUpX2Interval = x2
         end
     end
 
     if lower:find("fuse") then
-        local req = tonumber(src:match("PETS_REQUIRED%s*=%s*(%d+)")) or tonumber(src:match("PetsRequired%s*=%s*(%d+)"))
-        if req then
+        local req = rawget(data, "PETS_REQUIRED") or rawget(data, "PetsRequired") or rawget(data, "RequiredPets")
+        if type(req) == "number" then
             GameConfig.PetsRequired = req
         end
     end
 
     if lower:find("night") then
-        local vp = src:match('VendorPrompt%s*=%s*"([^"]+)"') or src:match('PromptName%s*=%s*"([^"]+)"')
-        if vp then
+        local vp = rawget(data, "VendorPrompt") or rawget(data, "PromptName")
+        if type(vp) == "string" then
             GameConfig.VendorPromptName = vp
+        end
+        for _, v in pairs(data) do
+            if typeof(v) == "Vector3" then
+                table.insert(GameConfig.NightMarketPositions, v)
+            end
         end
     end
 
     if lower:find("code") or lower:find("redeem") then
-        for str in src:gmatch('"([%w_%-]+)"') do
-            if #str >= 4 and not CODE_IGNORE[str] then
-                GameConfig.DiscoveredCodes[str] = true
+        for k, v in pairs(data) do
+            if type(k) == "string" and #k >= 4 and not CODE_IGNORE[k] and not k:find("%s") then
+                if type(v) == "table" then
+                    if rawget(v, "Expired") ~= true and rawget(v, "Active") ~= false then
+                        GameConfig.DiscoveredCodes[k] = true
+                    end
+                elseif v ~= false then
+                    GameConfig.DiscoveredCodes[k] = true
+                end
+            elseif type(v) == "string" and #v >= 4 and not CODE_IGNORE[v] and not v:find("%s") then
+                GameConfig.DiscoveredCodes[v] = true
             end
         end
+    end
+end
+
+local function parseModuleSafe(mod)
+    local lower = mod.Name:lower()
+
+    if decompile then
+        local ok, src = pcall(decompile, mod)
+        if ok and type(src) == "string" then
+            for name, rarity in src:gmatch('Name%s*=%s*"([^"]+)".-Rarity%s*=%s*"([^"]+)"') do
+                if lower:find("animal") or lower:find("pet") then
+                    PET_DATA[name] = { Name = name, Rarity = rarity }
+                else
+                    FOOD_RARITY[name] = rarity
+                    if not RARITY_RANK[rarity] then
+                        table.insert(RARITY_ORDER, rarity)
+                        rebuildRarityRanks()
+                    end
+                end
+            end
+
+            if lower:find("throw") then
+                local iv = tonumber(src:match("MIN_THROW_INTERVAL%s*=%s*([%d%.]+)"))
+                    or tonumber(src:match("MinThrowInterval%s*=%s*([%d%.]+)"))
+                if iv then
+                    GameConfig.ThrowInterval = iv
+                end
+                local bestMult = GameConfig.PerfectMultiplier
+                for m in src:gmatch("Multiplier%s*=%s*([%d%.]+)") do
+                    local num = tonumber(m)
+                    if num and num > bestMult and num <= 5 then
+                        bestMult = num
+                    end
+                end
+                GameConfig.PerfectMultiplier = bestMult
+            end
+
+            if lower:find("pullup") or lower:find("pull_up") then
+                local x2 = tonumber(src:match("X2_INTERVAL%s*=%s*([%d%.]+)")) or tonumber(src:match("OrbInterval%s*=%s*([%d%.]+)"))
+                if x2 then
+                    GameConfig.PullUpX2Interval = x2
+                end
+            end
+
+            if lower:find("fuse") then
+                local req = tonumber(src:match("PETS_REQUIRED%s*=%s*(%d+)")) or tonumber(src:match("PetsRequired%s*=%s*(%d+)"))
+                if req then
+                    GameConfig.PetsRequired = req
+                end
+            end
+
+            if lower:find("night") then
+                local vp = src:match('VendorPrompt%s*=%s*"([^"]+)"') or src:match('PromptName%s*=%s*"([^"]+)"')
+                if vp then
+                    GameConfig.VendorPromptName = vp
+                end
+            end
+
+            if lower:find("code") or lower:find("redeem") then
+                for str in src:gmatch('"([%w_%-]+)"') do
+                    if #str >= 4 and not CODE_IGNORE[str] then
+                        GameConfig.DiscoveredCodes[str] = true
+                    end
+                end
+            end
+        end
+    end
+
+    if mod.Name ~= "AreaEnds" and mod.Name ~= "AnimalsConfig" then
+        task.spawn(function()
+            local ok, res = pcall(require, mod)
+            if ok and type(res) == "table" then
+                pcall(extractTableData, mod.Name, res)
+            end
+        end)
     end
 end
 
@@ -1160,25 +1449,43 @@ local function isConfigModule(inst)
     return false
 end
 
+local function updateTelemetryDisplay()
+    local foodCnt = 0
+    for _ in pairs(FOOD_RARITY) do
+        foodCnt = foodCnt + 1
+    end
+    local codeCnt = 0
+    for _ in pairs(GameConfig.DiscoveredCodes) do
+        codeCnt = codeCnt + 1
+    end
+    setTelemetry("R:" .. tostring(#AllRemotes) .. " F:" .. tostring(foodCnt) .. " C:" .. tostring(codeCnt))
+end
+
 local function syncGameData()
     StationCache = {}
     for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
         if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
-            RemoteCache[desc.Name] = desc
+            registerRemote(desc)
         elseif desc:IsA("StringValue") then
             local pName = desc.Parent and desc.Parent.Name:lower() or ""
             local dName = desc.Name:lower()
             if pName:find("code") or dName:find("code") then
                 local val = desc.Value
-                if val and #val >= 3 and not val:find("%s") then
+                if val and #val >= 4 and not val:find("%s") and not CODE_IGNORE[val] then
                     GameConfig.DiscoveredCodes[val] = true
                 end
             end
         elseif isConfigModule(desc) then
-            task.spawn(parseDecompiledModule, desc)
+            task.spawn(parseModuleSafe, desc)
+        end
+    end
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
+            registerRemote(desc)
         end
     end
     GameConfig.LastSync = os.clock()
+    updateTelemetryDisplay()
 
     if MinRarityDropdown then
         pcall(function()
@@ -1196,41 +1503,139 @@ task.spawn(syncGameData)
 
 ReplicatedStorage.DescendantAdded:Connect(function(desc)
     if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
-        RemoteCache[desc.Name] = desc
+        registerRemote(desc)
+        updateTelemetryDisplay()
     elseif State.AutoSyncGame and isConfigModule(desc) then
-        task.spawn(parseDecompiledModule, desc)
+        task.spawn(parseModuleSafe, desc)
     end
 end)
 
-local function getRemote(logicalName)
-    local targetName = RemoteMap[logicalName] or logicalName
-    local cached = RemoteCache[targetName]
-    if cached and cached.Parent then
-        return cached
-    end
-    for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
-        if desc.Name == targetName and (desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")) then
-            RemoteCache[targetName] = desc
-            return desc
-        end
-    end
-    return nil
-end
+local BLOCKED_REMOTE_TERMS = {
+    "sell", "delete", "remove", "reset", "wipe", "kick", "ban", "report"
+}
 
-local function fireRemote(name, ...)
-    local remote = getRemote(name)
-    if remote and remote:IsA("RemoteEvent") then
-        return pcall(remote.FireServer, remote, ...)
+local function isBlockedRemoteName(lowerName)
+    for _, bad in ipairs(BLOCKED_REMOTE_TERMS) do
+        if lowerName:find(bad, 1, true) then
+            return true
+        end
     end
     return false
 end
 
-local function invokeRemote(name, ...)
-    local remote = getRemote(name)
-    if remote and remote:IsA("RemoteFunction") then
-        return pcall(remote.InvokeServer, remote, ...)
+local function getMatchingRemotes(exactName, keywordGroups)
+    local cacheKey = exactName or tostring(keywordGroups)
+    if FuzzyRemoteCache[cacheKey] then
+        return FuzzyRemoteCache[cacheKey]
     end
-    return false, nil
+
+    local results = {}
+    local seen = {}
+
+    if exactName and RemoteCache[exactName] and RemoteCache[exactName].Parent then
+        results[1] = RemoteCache[exactName]
+        seen[RemoteCache[exactName]] = true
+    end
+
+    if keywordGroups then
+        for _, remote in ipairs(AllRemotes) do
+            if remote and remote.Parent and not seen[remote] then
+                local ln = remote.Name:lower()
+                if not isBlockedRemoteName(ln) then
+                    for _, group in ipairs(keywordGroups) do
+                        local matchedAll = true
+                        for _, kw in ipairs(group) do
+                            if not ln:find(kw, 1, true) then
+                                matchedAll = false
+                                break
+                            end
+                        end
+                        if matchedAll then
+                            seen[remote] = true
+                            table.insert(results, remote)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    FuzzyRemoteCache[cacheKey] = results
+    return results
+end
+
+local function triggerRemotes(exactName, keywordGroups, ...)
+    local list = getMatchingRemotes(exactName, keywordGroups)
+    local firedAny = false
+    local lastReturn = nil
+    for _, remote in ipairs(list) do
+        if remote:IsA("RemoteEvent") then
+            local ok = pcall(remote.FireServer, remote, ...)
+            if ok then
+                firedAny = true
+            end
+        elseif remote:IsA("RemoteFunction") then
+            local ok, res = pcall(remote.InvokeServer, remote, ...)
+            if ok then
+                firedAny = true
+                if res ~= nil then
+                    lastReturn = res
+                end
+            end
+        end
+    end
+    return firedAny, lastReturn
+end
+
+local function clickGuiButton(btn)
+    if not btn or not btn:IsA("GuiButton") then
+        return
+    end
+    if getconnections then
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+            local ok, conns = pcall(getconnections, btn[sigName])
+            if ok and type(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    pcall(function()
+                        conn:Fire()
+                    end)
+                end
+            end
+        end
+    end
+    if firesignal then
+        pcall(firesignal, btn.Activated)
+        pcall(firesignal, btn.MouseButton1Click)
+        pcall(firesignal, btn.MouseButton1Down)
+        pcall(firesignal, btn.MouseButton1Up)
+    end
+end
+
+local function clickGuiByKeywords(keywords, requireVisible)
+    local clicked = false
+    for _, gui in ipairs(PlayerGui:GetDescendants()) do
+        if gui:IsA("GuiButton") and (not requireVisible or gui.Visible) then
+            local n = gui.Name:lower()
+            local t = ""
+            if gui:IsA("TextButton") then
+                t = gui.Text:lower()
+            else
+                local lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
+                if lbl then
+                    t = lbl.Text:lower()
+                end
+            end
+            for _, kw in ipairs(keywords) do
+                if n:find(kw, 1, true) or t:find(kw, 1, true) then
+                    clickGuiButton(gui)
+                    clicked = true
+                    break
+                end
+            end
+        end
+    end
+    return clicked
 end
 
 local function redeemDiscoveredCodes()
@@ -1239,8 +1644,7 @@ local function redeemDiscoveredCodes()
     for code, _ in pairs(GameConfig.DiscoveredCodes) do
         if not RedeemedCodes[code] then
             RedeemedCodes[code] = true
-            invokeRemote("RedeemCode", code)
-            fireRemote("RedeemCode", code)
+            triggerRemotes("RedeemCode", { { "code" }, { "redeem" } }, code)
             count = count + 1
             task.wait(0.15)
         end
@@ -1285,6 +1689,11 @@ local function passesRarityFilter(item)
     end
 end
 
+local function isNightTime()
+    local clock = Lighting.ClockTime
+    return clock >= 18 or clock < 6
+end
+
 local function getCharacter()
     local char = LocalPlayer.Character
     if not char then
@@ -1293,6 +1702,60 @@ local function getCharacter()
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local hum = char:FindFirstChildOfClass("Humanoid")
     return char, hrp, hum
+end
+
+local function equipBestBalutTool()
+    local char, _, hum = getCharacter()
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if not char or not hum or not backpack then
+        return
+    end
+
+    local candidates = {}
+    for _, tool in ipairs(backpack:GetChildren()) do
+        if tool:IsA("Tool") then
+            table.insert(candidates, tool)
+        end
+    end
+    for _, tool in ipairs(char:GetChildren()) do
+        if tool:IsA("Tool") then
+            table.insert(candidates, tool)
+        end
+    end
+
+    if #candidates == 0 then
+        return
+    end
+
+    local night = isNightTime()
+    local bestTool = nil
+    local bestScore = -1
+
+    for _, tool in ipairs(candidates) do
+        local rarity = resolveRarity(tool.Name)
+        local rank = RARITY_RANK[rarity] or 1
+        local power = FOOD_POWER[tool.Name] or (rank * 10)
+        local score = power + (rank * 100)
+
+        if State.DayNightSmart then
+            if night then
+                score = score * 2
+            else
+                if rank >= 6 then
+                    score = score - 500
+                end
+            end
+        end
+
+        if score > bestScore then
+            bestScore = score
+            bestTool = tool
+        end
+    end
+
+    if bestTool and bestTool.Parent == backpack then
+        pcall(hum.EquipTool, hum, bestTool)
+    end
 end
 
 local WalkTask = {
@@ -1440,13 +1903,12 @@ local function triggerPrompt(prompt)
     end
     if fireproximityprompt then
         pcall(fireproximityprompt, prompt)
-    else
-        pcall(function()
-            prompt:InputHoldBegin()
-            task.wait((prompt.HoldDuration or 0) + 0.05)
-            prompt:InputHoldEnd()
-        end)
     end
+    pcall(function()
+        prompt:InputHoldBegin()
+        task.wait((prompt.HoldDuration or 0) + 0.05)
+        prompt:InputHoldEnd()
+    end)
 end
 
 local function triggerClick(detector)
@@ -1522,9 +1984,12 @@ local function findStationPosition(key, patterns)
         return StationCache[key]
     end
     for _, desc in ipairs(Workspace:GetDescendants()) do
-        local nameLower = desc.Name:lower()
+        local searchStr = desc.Name:lower()
+        if desc:IsA("ProximityPrompt") then
+            searchStr = searchStr .. " " .. tostring(desc.ActionText):lower() .. " " .. tostring(desc.ObjectText):lower()
+        end
         for _, pat in ipairs(patterns) do
-            if nameLower:find(pat, 1, true) then
+            if searchStr:find(pat, 1, true) then
                 local pos = getObjectPosition(desc)
                 if pos then
                     StationCache[key] = pos
@@ -1536,13 +2001,14 @@ local function findStationPosition(key, patterns)
     return nil
 end
 
-local function clickGuiButton(btn)
-    if not btn or not btn:IsA("GuiButton") then
-        return
-    end
-    if firesignal then
-        pcall(firesignal, btn.MouseButton1Click)
-        pcall(firesignal, btn.Activated)
+local function triggerNearbyPrompts(pos, radius)
+    for _, desc in ipairs(Workspace:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") and desc.Enabled then
+            local pPos = getObjectPosition(desc)
+            if pPos and (pPos - pos).Magnitude <= (radius or 16) then
+                triggerPrompt(desc)
+            end
+        end
     end
 end
 
@@ -1566,55 +2032,41 @@ local function handlePostThrowCleanup()
         hrp.Anchored = false
     end
     if State.AutoGoBack then
-        for _, gui in ipairs(PlayerGui:GetDescendants()) do
-            if gui:IsA("GuiButton") and gui.Visible then
-                local n = gui.Name:lower()
-                local t = ""
-                if gui:IsA("TextButton") then
-                    t = gui.Text:lower()
-                else
-                    local lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
-                    if lbl then
-                        t = lbl.Text:lower()
-                    end
-                end
-                if n:find("back") or t:find("go back") or t == "back" or t:find("return") then
-                    clickGuiButton(gui)
-                end
-            end
-        end
+        clickGuiByKeywords({ "go back", "back", "return", "lobby", "continue", "done", "next" }, true)
     end
 end
 
 local function triggerSkipGui()
-    for _, gui in ipairs(PlayerGui:GetDescendants()) do
-        if gui:IsA("GuiButton") and gui.Visible then
-            local n = gui.Name:lower()
-            local t = gui:IsA("TextButton") and gui.Text:lower() or ""
-            if n:find("skip") or t:find("skip") then
-                clickGuiButton(gui)
-            end
-        end
-    end
+    clickGuiByKeywords({ "skip" }, true)
 end
 
 task.spawn(function()
     while true do
         task.wait(0.25)
         if State.AutoRoll then
-            local stationPos = findStationPosition("RollStation", {"rollstation", "foodroll", "gacha", "rollpad", "balutroll"})
+            local stationPos = findStationPosition("RollStation", {
+                "rollstation", "foodroll", "gacha", "rollpad", "balutroll", "roll balut", "roll food", "foodshop"
+            })
             local _, hrp = getCharacter()
             if stationPos and hrp and (hrp.Position - stationPos).Magnitude > 14 then
-                setWalkTarget(stationPos, 2, 8)
+                setStatus("Walking -> Roll Station")
+                setWalkTarget(stationPos, 2, 8, function()
+                    triggerNearbyPrompts(stationPos, 16)
+                end)
             else
-                local ok, rolled = invokeRemote("RollFood")
+                setStatus("Rolling Balut...")
+                local ok, rolled = triggerRemotes("RollFood", { { "roll", "food" }, { "roll", "balut" }, { "roll" }, { "gacha" } })
+                clickGuiByKeywords({ "roll" }, true)
                 if ok and rolled ~= nil then
                     if passesRarityFilter(rolled) then
-                        invokeRemote("BuyRolledFood")
+                        triggerRemotes("BuyRolledFood", { { "buy", "roll" }, { "buy", "food" }, { "keep" }, { "accept" } }, rolled)
+                        clickGuiByKeywords({ "buy", "keep", "accept" }, true)
                     end
+                else
+                    triggerRemotes("BuyRolledFood", { { "buy", "roll" }, { "keep" } })
                 end
                 if State.AutoUpgradeRoll then
-                    invokeRemote("UpgradeFoodRoll")
+                    triggerRemotes("UpgradeFoodRoll", { { "upgrade", "roll" }, { "upgrade", "food" } })
                 end
             end
         end
@@ -1626,45 +2078,50 @@ task.spawn(function()
     local lastUpgrade = 0
     local wasAutoPulling = false
     while true do
-        task.wait(0.35)
+        task.wait(0.3)
         if State.AutoPullUp then
             wasAutoPulling = true
-            local barPos = findStationPosition("PullUpBar", {"pullup", "pull_up", "gym", "barstation"})
+            local barPos = findStationPosition("PullUpBar", {
+                "pullup", "pull_up", "pull up", "gym", "barstation", "workout", "train"
+            })
             local _, hrp = getCharacter()
             if barPos and hrp and (hrp.Position - barPos).Magnitude > 12 then
+                setStatus("Walking -> Pull-Up Bar")
                 setWalkTarget(barPos, 2, 6, function()
-                    local nearestBar = nil
-                    local bestDist = 18
-                    for _, desc in ipairs(Workspace:GetDescendants()) do
-                        if desc:IsA("ProximityPrompt") then
-                            local pos = getObjectPosition(desc)
-                            if pos and (pos - barPos).Magnitude < bestDist then
-                                bestDist = (pos - barPos).Magnitude
-                                nearestBar = desc
-                            end
-                        end
-                    end
-                    if nearestBar then
-                        triggerPrompt(nearestBar)
-                    end
+                    triggerNearbyPrompts(barPos, 18)
                 end)
             else
-                fireRemote("SetAutoClick", true)
+                setStatus("Training Pull-Up Bar...")
+                if barPos then
+                    triggerNearbyPrompts(barPos, 14)
+                end
+                triggerRemotes("SetAutoClick", { { "autoclick" }, { "pullup" }, { "pull_up" }, { "train" }, { "workout" } }, true)
+                triggerRemotes("DoPullUp", { { "pullup" }, { "pull_up" }, { "lift" }, { "gain" } })
+
+                local char = LocalPlayer.Character
+                if char then
+                    local tool = char:FindFirstChildOfClass("Tool")
+                    if tool then
+                        pcall(tool.Activate, tool)
+                    end
+                end
+
                 local now = os.clock()
                 local x2Delay = (GameConfig.PullUpX2Interval or 6) + 0.1
                 if State.AutoPullUpX2 and (now - lastX2 >= x2Delay) then
                     lastX2 = now
-                    invokeRemote("RequestPullUpBarX2Boost")
+                    triggerRemotes("RequestPullUpBarX2Boost", { { "x2" }, { "boost", "orb" }, { "pullup", "boost" } })
+                    clickGuiByKeywords({ "x2", "2x", "boost" }, true)
                 end
                 if State.AutoPullUpUpgrade and (now - lastUpgrade >= 5) then
                     lastUpgrade = now
-                    invokeRemote("RequestPullUpBarUpgrade")
+                    triggerRemotes("RequestPullUpBarUpgrade", { { "pullup", "upgrade" }, { "bar", "upgrade" } })
                 end
             end
         elseif wasAutoPulling then
             wasAutoPulling = false
-            fireRemote("SetAutoClick", false)
-            fireRemote("RequestPullUpBarStopTraining")
+            triggerRemotes("SetAutoClick", { { "autoclick" }, { "stop", "train" } }, false)
+            triggerRemotes("RequestPullUpBarStopTraining", { { "stop", "pullup" }, { "stop", "train" } })
             clearWalkTarget(2)
         end
     end
@@ -1678,23 +2135,37 @@ task.spawn(function()
             local now = os.clock()
             local interval = (GameConfig.ThrowInterval or 3) + 0.15
             if now - lastThrowTime >= interval then
-                local throwPos = findStationPosition("ThrowPad", {"throwpad", "throwstation", "throwzone", "arena"})
+                local throwPos = findStationPosition("ThrowPad", {
+                    "throwpad", "throwstation", "throwzone", "throw", "arena", "launch"
+                })
                 local _, hrp = getCharacter()
                 if throwPos and hrp and (hrp.Position - throwPos).Magnitude > 14 then
-                    setWalkTarget(throwPos, 3, 8)
+                    setStatus("Walking -> Throw Zone")
+                    setWalkTarget(throwPos, 3, 8, function()
+                        triggerNearbyPrompts(throwPos, 16)
+                    end)
                 else
                     lastThrowTime = now
-                    fireRemote("EnterThrow")
-                    task.wait(0.1)
-                    invokeRemote("RequestThrow", GameConfig.PerfectMultiplier)
-                    if State.SkipThrowAnim then
-                        task.wait(0.12)
-                        fireRemote("FinishThrow")
-                        triggerSkipGui()
-                        task.wait(0.1)
-                        fireRemote("FinishThrow")
+                    setStatus("Executing Perfect Throw...")
+                    if State.AutoEquipBalut then
+                        equipBestBalutTool()
                     end
-                    task.wait(0.15)
+                    if throwPos then
+                        triggerNearbyPrompts(throwPos, 14)
+                    end
+                    triggerRemotes("EnterThrow", { { "enter", "throw" }, { "start", "throw" } })
+                    task.wait(0.08)
+                    triggerRemotes("RequestThrow", { { "request", "throw" }, { "throw" }, { "launch" } }, GameConfig.PerfectMultiplier)
+                    clickGuiByKeywords({ "throw", "release", "stop" }, true)
+
+                    if State.SkipThrowAnim then
+                        task.wait(0.1)
+                        triggerRemotes("FinishThrow", { { "finish", "throw" }, { "skip", "throw" }, { "end", "throw" } })
+                        triggerSkipGui()
+                        task.wait(0.08)
+                        triggerRemotes("FinishThrow", { { "finish", "throw" } })
+                    end
+                    task.wait(0.12)
                     handlePostThrowCleanup()
                 end
             end
@@ -1706,24 +2177,26 @@ local ActiveUlanDrops = {}
 
 task.spawn(function()
     task.wait(1)
-    local dropRemote = getRemote("UlanDrop")
-    if dropRemote and dropRemote:IsA("RemoteEvent") then
-        dropRemote.OnClientEvent:Connect(function(data)
-            if type(data) == "table" then
-                local id = rawget(data, "Id") or rawget(data, "DropId") or rawget(data, "id") or tostring(os.clock())
-                ActiveUlanDrops[id] = data
-            elseif data ~= nil then
-                ActiveUlanDrops[tostring(data)] = data
+    for _, remote in ipairs(AllRemotes) do
+        local ln = remote.Name:lower()
+        if remote:IsA("RemoteEvent") and (ln:find("ulan") or ln:find("rain")) then
+            if ln:find("drop") or ln:find("spawn") or ln:find("start") then
+                remote.OnClientEvent:Connect(function(data)
+                    if type(data) == "table" then
+                        local id = rawget(data, "Id") or rawget(data, "DropId") or rawget(data, "id") or tostring(os.clock())
+                        ActiveUlanDrops[id] = data
+                    elseif data ~= nil then
+                        ActiveUlanDrops[tostring(data)] = data
+                    end
+                end)
+            elseif ln:find("caught") or ln:find("collect") or ln:find("despawn") then
+                remote.OnClientEvent:Connect(function(id)
+                    if id ~= nil then
+                        ActiveUlanDrops[tostring(id)] = nil
+                    end
+                end)
             end
-        end)
-    end
-    local caughtRemote = getRemote("UlanCaught")
-    if caughtRemote and caughtRemote:IsA("RemoteEvent") then
-        caughtRemote.OnClientEvent:Connect(function(id)
-            if id ~= nil then
-                ActiveUlanDrops[tostring(id)] = nil
-            end
-        end)
+        end
     end
 end)
 
@@ -1737,15 +2210,17 @@ local function findNearestUlanDrop()
     local bestDist = math.huge
 
     for _, desc in ipairs(Workspace:GetDescendants()) do
-        local n = desc.Name:lower()
-        if n:find("ulan") or n:find("balutdrop") or n:find("raindrop") or n:find("rainbalut") then
-            local pos = getObjectPosition(desc)
-            if pos then
-                local d = (pos - hrp.Position).Magnitude
-                if d < bestDist then
-                    bestDist = d
-                    bestObj = desc
-                    bestPos = pos
+        if desc:IsA("Model") or desc:IsA("BasePart") then
+            local full = desc:GetFullName():lower()
+            if full:find("ulan") or full:find("balutdrop") or full:find("raindrop") or full:find("rainbalut") or full:find("balutrain") then
+                local pos = getObjectPosition(desc)
+                if pos then
+                    local d = (pos - hrp.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestObj = desc
+                        bestPos = pos
+                    end
                 end
             end
         end
@@ -1786,7 +2261,7 @@ task.spawn(function()
             local now = os.clock()
             if now - lastPoll >= 2 then
                 lastPoll = now
-                local ok, drops = invokeRemote("UlanGetDrops")
+                local ok, drops = triggerRemotes("UlanGetDrops", { { "ulan", "get" }, { "rain", "get" }, { "ulan", "drop" } })
                 if ok and type(drops) == "table" then
                     for k, v in pairs(drops) do
                         local key = (type(v) == "table" and (rawget(v, "Id") or rawget(v, "DropId"))) or k
@@ -1797,21 +2272,22 @@ task.spawn(function()
 
             for id, data in pairs(ActiveUlanDrops) do
                 local dropArg = (type(data) == "table" and (rawget(data, "Id") or rawget(data, "DropId"))) or data
-                fireRemote("UlanCatch", dropArg)
+                triggerRemotes("UlanCatch", { { "ulan", "catch" }, { "rain", "catch" }, { "ulan", "collect" } }, dropArg)
                 if tostring(dropArg) ~= id then
-                    fireRemote("UlanCatch", id)
+                    triggerRemotes("UlanCatch", { { "ulan", "catch" }, { "rain", "catch" } }, id)
                 end
             end
 
             local dropObj, dropPos = findNearestUlanDrop()
             if dropPos then
+                setStatus("Catching Balut Rain...")
                 setWalkTarget(dropPos, 5, 6, function()
                     if typeof(dropObj) == "Instance" then
                         interactWithObject(dropObj)
-                        fireRemote("UlanCatch", dropObj.Name)
-                        fireRemote("UlanCatch", dropObj)
+                        triggerRemotes("UlanCatch", { { "ulan", "catch" }, { "rain", "catch" } }, dropObj.Name)
+                        triggerRemotes("UlanCatch", { { "ulan", "catch" }, { "rain", "catch" } }, dropObj)
                     elseif dropObj ~= nil then
-                        fireRemote("UlanCatch", dropObj)
+                        triggerRemotes("UlanCatch", { { "ulan", "catch" }, { "rain", "catch" } }, dropObj)
                     end
                 end)
             end
@@ -1831,22 +2307,20 @@ local function findNearestSantaPresent()
     local bestDist = math.huge
 
     for _, desc in ipairs(Workspace:GetDescendants()) do
-        if not ClaimedPresents[desc] then
-            local n = desc.Name:lower()
-            if (n:find("present") or n:find("santagift") or n:find("paskogift") or (n:find("gift") and not n:find("gui"))) then
-                if desc:IsA("Model") or desc:IsA("BasePart") then
-                    local hasInteract = desc:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        or desc:FindFirstChildWhichIsA("ClickDetector", true)
-                        or desc:FindFirstChildWhichIsA("TouchTransmitter", true)
-                    if hasInteract then
-                        local pos = getObjectPosition(desc)
-                        if pos then
-                            local d = (pos - hrp.Position).Magnitude
-                            if d < bestDist then
-                                bestDist = d
-                                bestObj = desc
-                                bestPos = pos
-                            end
+        if not ClaimedPresents[desc] and (desc:IsA("Model") or desc:IsA("BasePart")) then
+            local full = desc:GetFullName():lower()
+            if full:find("present") or full:find("santagift") or full:find("paskogift") or (full:find("gift") and not full:find("gui")) then
+                local hasInteract = desc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    or desc:FindFirstChildWhichIsA("ClickDetector", true)
+                    or desc:FindFirstChildWhichIsA("TouchTransmitter", true)
+                if hasInteract then
+                    local pos = getObjectPosition(desc)
+                    if pos then
+                        local d = (pos - hrp.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestObj = desc
+                            bestPos = pos
                         end
                     end
                 end
@@ -1862,6 +2336,7 @@ task.spawn(function()
         if State.AutoSantaPresents then
             local present, pos = findNearestSantaPresent()
             if present and pos then
+                setStatus("Walking -> Santa Present")
                 setWalkTarget(pos, 6, 5, function()
                     if present and present.Parent then
                         interactWithObject(present)
@@ -1874,23 +2349,11 @@ task.spawn(function()
 end)
 
 local function claimAllSantaGifts()
-    invokeRemote("SimbangGabiStatus")
-    task.wait(0.15)
-    invokeRemote("SimbangGabiClaim")
-    task.wait(0.15)
-    invokeRemote("PaskoAguinaldo")
-    task.wait(0.15)
-    invokeRemote("PaskoCarolerAvatars")
-    for name, remote in pairs(RemoteCache) do
-        local ln = name:lower()
-        if (ln:find("pasko") or ln:find("santa") or ln:find("simbang")) and not ln:find("status") then
-            if remote:IsA("RemoteFunction") then
-                pcall(remote.InvokeServer, remote)
-            elseif remote:IsA("RemoteEvent") then
-                pcall(remote.FireServer, remote)
-            end
-        end
-    end
+    setStatus("Claiming Santa Gifts...")
+    triggerRemotes("SimbangGabiStatus", { { "simbang", "status" } })
+    task.wait(0.1)
+    triggerRemotes("SimbangGabiClaim", { { "simbang" }, { "pasko" }, { "santa" }, { "aguinaldo" }, { "christmas" }, { "xmas" }, { "advent" } })
+    clickGuiByKeywords({ "claim", "simbang", "aguinaldo", "gift" }, true)
 end
 
 claimSantaGiftsBtn.MouseButton1Click:Connect(function()
@@ -1900,6 +2363,7 @@ end)
 stopWalkBtn.MouseButton1Click:Connect(function()
     clearWalkTarget(99)
     handlePostThrowCleanup()
+    setStatus("Walk cleared & unstuck")
 end)
 
 redeemNowBtn.MouseButton1Click:Connect(function()
@@ -1907,7 +2371,7 @@ redeemNowBtn.MouseButton1Click:Connect(function()
         local redeemed = redeemDiscoveredCodes()
         UI:Notify({
             Title = "Game Code Scanner",
-            Content = "Redeemed " .. tostring(redeemed) .. " newly discovered codes.",
+            Content = "Redeemed " .. tostring(redeemed) .. " discovered codes.",
             Duration = 3
         })
     end)
@@ -1926,7 +2390,7 @@ syncNowBtn.MouseButton1Click:Connect(function()
         end
         UI:Notify({
             Title = "Game Sync Complete",
-            Content = "Foods: " .. foodCount .. " | Rarities: " .. #RARITY_ORDER .. " | Codes: " .. codeCount,
+            Content = "Remotes: " .. #AllRemotes .. " | Foods: " .. foodCount .. " | Codes: " .. codeCount,
             Duration = 4
         })
     end)
@@ -1948,16 +2412,26 @@ task.spawn(function()
             local vendorPrompt = nil
             local targetPromptName = GameConfig.VendorPromptName or "VendorPrompt"
             for _, desc in ipairs(Workspace:GetDescendants()) do
-                if desc:IsA("ProximityPrompt") and desc.Enabled and desc.Name == targetPromptName then
-                    vendorPrompt = desc
-                    break
+                if desc:IsA("ProximityPrompt") and desc.Enabled then
+                    local full = desc:GetFullName():lower()
+                    local act = tostring(desc.ActionText):lower() .. " " .. tostring(desc.ObjectText):lower()
+                    if desc.Name == targetPromptName or full:find("nightmarket") or full:find("night_market") or full:find("merchant") or act:find("market") or act:find("vendor") then
+                        vendorPrompt = desc
+                        break
+                    end
                 end
             end
             if vendorPrompt then
                 local vPos = getObjectPosition(vendorPrompt)
                 if vPos then
+                    setStatus("Walking -> Night Market")
                     setWalkTarget(vPos, 4, 6, function()
                         triggerPrompt(vendorPrompt)
+                        if State.AutoBuyNightMarket then
+                            task.wait(0.25)
+                            triggerRemotes("BuyNightMarket", { { "night", "buy" }, { "market", "buy" }, { "vendor", "buy" } })
+                            clickGuiByKeywords({ "buy" }, true)
+                        end
                     end)
                 end
             elseif #GameConfig.NightMarketPositions > 0 then
@@ -1969,17 +2443,17 @@ end)
 
 task.spawn(function()
     while true do
-        task.wait(5)
+        task.wait(4)
         if State.AutoEquipBest then
-            fireRemote("EquipBestAnimals")
-            invokeRemote("EquipBestAnimals")
+            triggerRemotes("EquipBestAnimals", { { "equip", "best" }, { "equipbest" } })
+            clickGuiByKeywords({ "equip best" }, true)
         end
         if State.AutoAnimalIndex then
-            invokeRemote("ClaimAllAnimalRewards")
+            triggerRemotes("ClaimAllAnimalRewards", { { "index", "claim" }, { "animal", "reward" }, { "pet", "index" } })
         end
         if State.AutoFuse then
             local required = GameConfig.PetsRequired or 3
-            local ok, owned = invokeRemote("GetOwnedFoods")
+            local ok, owned = triggerRemotes("GetOwnedFoods", { { "get", "owned" }, { "get", "food" }, { "get", "pet" }, { "get", "animal" } })
             if ok and type(owned) == "table" then
                 local counts = {}
                 for _, entry in ipairs(owned) do
@@ -1997,10 +2471,12 @@ task.spawn(function()
                         for i = 1, required do
                             table.insert(batch, ids[i])
                         end
-                        invokeRemote("FusePets", batch)
-                        task.wait(0.5)
+                        triggerRemotes("FusePets", { { "fuse" } }, batch)
+                        task.wait(0.4)
                     end
                 end
+            else
+                triggerRemotes("FuseAllPets", { { "fuse", "all" }, { "auto", "fuse" } })
             end
         end
     end
@@ -2010,12 +2486,10 @@ task.spawn(function()
     while true do
         task.wait(4)
         if State.AutoRebirth then
-            fireRemote("RequestRebirth")
-            invokeRemote("RequestRebirth")
+            triggerRemotes("RequestRebirth", { { "rebirth" } })
         end
         if State.AutoBaseUpgrade then
-            fireRemote("RequestBaseUpgrade")
-            invokeRemote("RequestBaseUpgrade")
+            triggerRemotes("RequestBaseUpgrade", { { "base", "upgrade" }, { "upgrade", "base" } })
         end
     end
 end)
@@ -2024,13 +2498,7 @@ task.spawn(function()
     while true do
         task.wait(15)
         if State.AutoClaimRewards then
-            invokeRemote("ClaimDailyReward")
-            task.wait(0.2)
-            invokeRemote("ClaimPlaytimeReward")
-            task.wait(0.2)
-            invokeRemote("ClaimOfflineEarnings")
-            task.wait(0.2)
-            invokeRemote("OGClaim")
+            triggerRemotes("ClaimDailyReward", { { "daily" }, { "playtime" }, { "offline" }, { "ogclaim" }, { "reward", "claim" } })
         end
         if State.AutoRedeemCodes then
             redeemDiscoveredCodes()
@@ -2056,6 +2524,6 @@ end)
 
 UI:Notify({
     Title = "BalutHub Loaded",
-    Content = "Tap BalutHub pill on left edge to toggle.",
+    Content = "Neon UI active. Tap BalutHub pill on left edge to toggle.",
     Duration = 4
 })
