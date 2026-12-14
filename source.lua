@@ -84,6 +84,11 @@ local RedeemedCodes = {}
 local MinRarityDropdown = nil
 local SpecificRaritiesDropdown = nil
 
+local UNSAFE_REQUIRE_MODULES = {
+    AnimalsConfig = true,
+    AreaEnds = true
+}
+
 local function rebuildRarityRanks()
     RARITY_RANK = {}
     for i, r in ipairs(RARITY_ORDER) do
@@ -111,7 +116,7 @@ local function isConfigModule(inst)
     if inst:FindFirstAncestor("Packages") or inst:FindFirstAncestor("topbarplus") then
         return false
     end
-    if inst:FindFirstAncestor("Configs") or inst:FindFirstAncestor("Data") then
+    if inst:FindFirstAncestor("ZZ_Cfg") or inst:FindFirstAncestor("Configs") or inst:FindFirstAncestor("Data") then
         return true
     end
     local n = inst.Name:lower()
@@ -119,7 +124,7 @@ local function isConfigModule(inst)
         "config", "food", "balut", "throw",
         "pullup", "pull_up", "fuse", "night", "market", "code",
         "redeem", "remote", "animal", "pet", "pasko", "santa",
-        "ulan", "rain", "rarity", "area", "update", "reward",
+        "ulan", "rain", "rarity", "update", "reward",
         "boost", "rebirth", "base"
     }
     for _, kw in ipairs(keywords) do
@@ -374,6 +379,23 @@ local function parseConfigTable(modName, data)
     end
 end
 
+local function parseDecompiledModule(mod)
+    if not decompile then
+        return
+    end
+    local ok, src = pcall(decompile, mod)
+    if not ok or type(src) ~= "string" then
+        return
+    end
+    for name, rarity in src:gmatch('Name%s*=%s*"([^"]+)".-Rarity%s*=%s*"([^"]+)"') do
+        if mod.Name:lower():find("animal") or mod.Name:lower():find("pet") then
+            PET_DATA[name] = { Name = name, Rarity = rarity }
+        else
+            FOOD_RARITY[name] = rarity
+        end
+    end
+end
+
 local function scanStringValuesForCodes(root)
     for _, desc in ipairs(root:GetDescendants()) do
         if desc:IsA("StringValue") then
@@ -389,16 +411,24 @@ local function scanStringValuesForCodes(root)
     end
 end
 
+local function processConfigModule(mod)
+    if UNSAFE_REQUIRE_MODULES[mod.Name] then
+        parseDecompiledModule(mod)
+        return
+    end
+    local ok, data = pcall(require, mod)
+    if ok and isPlainTable(data) then
+        pcall(parseConfigTable, mod.Name, data)
+    end
+end
+
 local function syncGameData()
     StationCache = {}
     for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
         if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
             RemoteCache[desc.Name] = desc
         elseif isConfigModule(desc) then
-            local ok, data = pcall(require, desc)
-            if ok and isPlainTable(data) then
-                pcall(parseConfigTable, desc.Name, data)
-            end
+            processConfigModule(desc)
         end
     end
     scanStringValuesForCodes(ReplicatedStorage)
@@ -423,10 +453,7 @@ ReplicatedStorage.DescendantAdded:Connect(function(desc)
         RemoteCache[desc.Name] = desc
     elseif State.AutoSyncGame and isConfigModule(desc) then
         task.defer(function()
-            local ok, data = pcall(require, desc)
-            if ok and isPlainTable(data) then
-                pcall(parseConfigTable, desc.Name, data)
-            end
+            processConfigModule(desc)
         end)
     end
 end)
