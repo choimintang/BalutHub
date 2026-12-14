@@ -973,6 +973,9 @@ local function syncGameData()
 	if Fn.setupUlanListeners then
 		Fn.setupUlanListeners()
 	end
+	if Fn.startSantaWatcher then
+		Fn.startSantaWatcher()
+	end
 end
 
 function Fn.getBalutRarityRank(rarityName)
@@ -1926,6 +1929,9 @@ end
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
 local ChristmasAttemptCounts = setmetatable({}, { __mode = "k" })
 local HookedUlanRemotes = {}
+local HookedSantaFolders = setmetatable({}, { __mode = "k" })
+local SantaWatcherStarted = false
+local SantaWakeSignal = false
 
 function Fn.getSantaGiftsFolder()
 	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
@@ -1987,6 +1993,72 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 	return targets
 end
 
+function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
+	local deadline = os.clock() + (maxTime or 25)
+	local lastCheckTime = os.clock()
+	local lastPos = nil
+	local strafeSign = 1
+
+	while os.clock() < deadline do
+		if not isAlive() or not State.autoChristmasWorldEnabled then
+			break
+		end
+		if not targetPart or not targetPart.Parent or Fn.isSantaGiftOpened(targetPart) then
+			break
+		end
+
+		local character = LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (root and humanoid and humanoid.Health > 0) then
+			break
+		end
+
+		local goal = targetPart.Position
+		local flatDelta = (goal - root.Position) * Vector3.new(1, 0, 1)
+		local dist = flatDelta.Magnitude
+
+		if dist <= stopRange then
+			humanoid:MoveTo(root.Position)
+			return true
+		end
+
+		if not lastPos then
+			lastPos = root.Position
+		end
+
+		if os.clock() - lastCheckTime >= 0.65 then
+			local moved = ((root.Position - lastPos) * Vector3.new(1, 0, 1)).Magnitude
+			lastPos = root.Position
+			lastCheckTime = os.clock()
+			if moved < 1.2 then
+				humanoid.Jump = true
+				local side = Vector3.new(-flatDelta.Z, 0, flatDelta.X)
+				if side.Magnitude > 0.01 then
+					side = side.Unit * (4 * strafeSign)
+					strafeSign = -strafeSign
+					humanoid:MoveTo(root.Position + side)
+					task.wait(0.18)
+				end
+			end
+		end
+
+		humanoid:MoveTo(goal)
+		if Fn.updateChristmasStatus then
+			Fn.updateChristmasStatus(string.format("Walking to present (%d studs)...", math.floor(dist)))
+		end
+		task.wait(0.1)
+	end
+
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if root and humanoid then
+		humanoid:MoveTo(root.Position)
+	end
+	return false
+end
+
 function Fn.triggerSantaPrompt(part, prompt, attempt)
 	if not part or not part.Parent or Fn.isSantaGiftOpened(part) then
 		return false
@@ -2006,24 +2078,189 @@ function Fn.triggerSantaPrompt(part, prompt, attempt)
 		prompt.RequiresLineOfSight = false
 	end)
 
-	if attempt == 1 then
-		if Fn.interactWithWorldTarget then
-			Fn.interactWithWorldTarget(part, part, prompt)
+	if attempt == 1 and typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		task.wait(0.15)
+		if Fn.isSantaGiftOpened(part) then
+			return true
 		end
-		if not Fn.isSantaGiftOpened(part) and typeof(fireproximityprompt) == "function" then
-			pcall(fireproximityprompt, prompt)
-		end
-	else
-		pcall(function()
-			prompt:InputHoldBegin()
-		end)
-		task.wait(holdDur + 0.16)
-		pcall(function()
-			prompt:InputHoldEnd()
-		end)
 	end
 
+	pcall(function()
+		prompt:InputHoldBegin()
+	end)
+	task.wait(holdDur + 0.16)
+	pcall(function()
+		prompt:InputHoldEnd()
+	end)
+
 	return true
+end
+
+function Fn.collectChristmasWorldTargets()
+	if State.christmasBusy then
+		return 0
+	end
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not (root and humanoid and humanoid.Health > 0) then
+		return 0
+	end
+
+	local sessionSkipped = {}
+	if #Fn.findChristmasWorldTargets(sessionSkipped) == 0 then
+		return 0
+	end
+
+	State.christmasBusy = true
+	local collected = 0
+
+	pcall(function()
+		if OnPullUpBar and OnPullUpBar.Value and Mod.StopTraining then
+			Mod.StopTraining:FireServer()
+			task.wait(0.45)
+		end
+
+		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+		local actDist = (typeof(santaCfg) == "table" and safeGet(santaCfg, "ACTIVATION_DISTANCE")) or 11
+		local stopRange = math.max(4.5, actDist - 4.5)
+
+		while isAlive() and State.autoChristmasWorldEnabled do
+			character = LocalPlayer.Character
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not root then
+				break
+			end
+
+			local targets = Fn.findChristmasWorldTargets(sessionSkipped)
+			if #targets == 0 then
+				break
+			end
+
+			local now = Workspace:GetServerTimeNow()
+			table.sort(targets, function(a, b)
+				local aReady = now >= a.landTime
+				local bReady = now >= b.landTime
+				if aReady ~= bReady then
+					return aReady
+				end
+				return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
+			end)
+
+			local target = targets[1]
+			local dist = ((root.Position - target.part.Position) * Vector3.new(1, 0, 1)).Magnitude
+
+			if dist > stopRange then
+				local walkMax = math.clamp(dist / 10 + 12, 14, 45)
+				Fn.walkToSantaTarget(target.part, stopRange, walkMax)
+			end
+
+			if not isAlive() or not State.autoChristmasWorldEnabled then
+				break
+			end
+			if not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+				continue
+			end
+
+			local waitUntil = target.landTime + 0.15
+			while isAlive() and State.autoChristmasWorldEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
+				local remFall = waitUntil - Workspace:GetServerTimeNow()
+				if remFall <= 0 then
+					break
+				end
+				if Fn.updateChristmasStatus then
+					Fn.updateChristmasStatus(string.format("Waiting for present to land (%.1fs)...", remFall))
+				end
+				task.wait(math.min(0.2, remFall))
+			end
+
+			character = LocalPlayer.Character
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+				continue
+			end
+
+			if (root.Position - target.part.Position).Magnitude <= actDist + 2.0 then
+				for attempt = 1, 3 do
+					if not isAlive() or not State.autoChristmasWorldEnabled or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+						break
+					end
+					if Fn.updateChristmasStatus then
+						Fn.updateChristmasStatus("Opening present...")
+					end
+					Fn.triggerSantaPrompt(target.part, target.prompt, attempt)
+					task.wait(0.2)
+					if Fn.isSantaGiftOpened(target.part) then
+						break
+					end
+				end
+
+				if Fn.isSantaGiftOpened(target.part) then
+					collected += 1
+					Counts.christmasPresents += 1
+					if Fn.updateChristmasStatus then
+						Fn.updateChristmasStatus("Opened present!")
+					end
+				else
+					sessionSkipped[target.part] = true
+				end
+			else
+				sessionSkipped[target.part] = true
+			end
+		end
+	end)
+
+	State.christmasBusy = false
+	return collected
+end
+
+function Fn.bindSantaFolder(folder)
+	if not folder or HookedSantaFolders[folder] then
+		return
+	end
+	HookedSantaFolders[folder] = true
+	trackConnection(folder.ChildAdded, function()
+		SantaWakeSignal = true
+	end)
+end
+
+function Fn.startSantaWatcher()
+	local folder = Fn.getSantaGiftsFolder()
+	if folder then
+		Fn.bindSantaFolder(folder)
+	end
+	if SantaWatcherStarted then
+		return
+	end
+	SantaWatcherStarted = true
+
+	trackConnection(Workspace.ChildAdded, function(child)
+		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+		local folderName = (typeof(santaCfg) == "table" and safeGet(santaCfg, "FOLDER")) or "SantaGifts"
+		if child.Name == folderName then
+			Fn.bindSantaFolder(child)
+			SantaWakeSignal = true
+		end
+	end)
+
+	task.spawn(function()
+		while true do
+			pcall(function()
+				local f = Fn.getSantaGiftsFolder()
+				if f then
+					Fn.bindSantaFolder(f)
+				end
+				if State.autoChristmasWorldEnabled and not State.christmasBusy and isAlive() then
+					if SantaWakeSignal or #Fn.findChristmasWorldTargets() > 0 then
+						SantaWakeSignal = false
+						Fn.collectChristmasWorldTargets()
+					end
+				end
+			end)
+			task.wait(0.35)
+		end
+	end)
 end
 
 function Fn.collectChristmasWorldTargets()
@@ -2381,7 +2618,7 @@ function Fn.catchUlanDrops()
 	end
 
 	local pollInterval = if hasAny then 2.5 else 1.0
-	if os.clock() - Timers.ulanPoll >= pollInterval then
+    if os.clock() - (Timers.ulanPoll or 0) >= pollInterval then
 		Timers.ulanPoll = os.clock()
 		local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
 		if ok and typeof(drops) == "table" then
