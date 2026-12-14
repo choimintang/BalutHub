@@ -1,32 +1,4 @@
---[[
-	Balut Hub v2.10  —  "Roll and Throw a Balut" (Duwende)
-	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
-	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
-	[Patched: Continuous 20Hz lookahead pathfinder, priority nav lock, smooth station loops]
-
-	TABLE OF CONTENTS
-	  1.  Bootstrap & executor identity
-	  2.  Services, LocalPlayer, UI window, tabs (incl. Extra)
-	  3.  Persistent state (State / Counts / Timers / UI handles)
-	  4.  Cache + connection tracking helpers
-	  5.  Status paragraph plumbing
-	  6.  Game module loader (optional modules are non-fatal)
-	  7.  Live data from game configs (rarities, baluts, mutations)
-	  8.  Core helpers (numbers, rarity, world/player queries)
-	  9.  Bench automation (+ official AutoClick)
-	  10. Roll & Night Vendor (+ official AutoRoll)
-	  11. Throw automation
-	  12. Pets (equip / fuse / sell)
-	  13. Config save / load / reset
-	  14. Remote invocation helpers
-	  15. Game-module hooks (throw/skip/shake)
-	  16. Cleanup / unload
-	  17. UI construction
-	  18. Event listeners & startup
-	  19. Background loops
---]]
-
-local synLib: any = (_G :: any).syn
+local synLib = (_G).syn
 local getIdentity = getthreadidentity or (synLib and synLib.get_thread_identity)
 local setIdentity = setthreadidentity or (synLib and synLib.set_thread_identity)
 local EXECUTOR_IDENTITY = (typeof(getIdentity) == "function" and select(2, pcall(getIdentity))) or 8
@@ -42,10 +14,26 @@ end
 
 restoreExecutorIdentity()
 
--- ============================================================================
--- 2. SERVICES, LOCALPLAYER, UI WINDOW, TABS
--- ============================================================================
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local Rayfield
+do
+	local urls = {
+		"https://sirius.menu/rayfield",
+		"https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+	}
+	for _, url in ipairs(urls) do
+		local ok, lib = pcall(function()
+			return loadstring(game:HttpGet(url))()
+		end)
+		if ok and typeof(lib) == "table" then
+			Rayfield = lib
+			break
+		end
+	end
+end
+
+if not Rayfield then
+	return { loaded = false }
+end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -54,26 +42,31 @@ local ContextActionService = game:GetService("ContextActionService")
 local VirtualUser = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local GuiService = game:GetService("GuiService")
-local HttpService = game:GetService("HttpService")
 local PathfindingService = game:GetService("PathfindingService")
 local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
 local SharedFolder = ReplicatedStorage:WaitForChild("Shared")
 local NetFolder = SharedFolder:WaitForChild("Packages"):WaitForChild("Net")
 local PlayerData = LocalPlayer:WaitForChild("PlayerData")
-local OnPullUpBar = PlayerData:WaitForChild("OnPullUpBar") :: BoolValue
-local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolValue
-
-local CONFIG_FILE = "BalutHub_Config.json"
+local OnPullUpBar = PlayerData:WaitForChild("OnPullUpBar")
+local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active")
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.10",
+	Name = "Balut Hub",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.10 • Area power targeting • Index QoL",
+	LoadingSubtitle = "Paywall-Free Automation",
 	Theme = "Ocean",
 	ConfigurationSaving = {
-		Enabled = false,
+		Enabled = true,
+		FolderName = "BalutHub",
+		FileName = "BalutHub_Config",
 	},
 })
 
@@ -83,58 +76,41 @@ local Tabs = {
 	roll = Window:CreateTab("Roll & Vendor"),
 	throw = Window:CreateTab("Throw"),
 	pets = Window:CreateTab("Pets"),
-	extra = Window:CreateTab("Extra"),
-	config = Window:CreateTab("Configs"),
+	extra = Window:CreateTab("Events & Extra"),
 }
 
--- ============================================================================
--- 3. PERSISTENT STATE
--- ============================================================================
 local State = {
-	-- Merged Bench + 2x Boost + QoL
 	autoBenchPressEnabled = false,
 	autoUpgradeBenchEnabled = false,
 	unlockBenchShiftEnabled = true,
-	useOfficialAutoClick = false, -- removed: needs gamepass
-	useOfficialAutoRoll = false,
-
-	-- Roll & Buy
 	autoRollBuyEnabled = false,
 	autoUpgradeRollEnabled = false,
 	rollBuyMode = "Minimum Rarity",
 	minBuyRarity = "Rare",
 	targetBalutName = "Balut",
-
-	-- Night Vendor (One-time purchase per night stock)
 	autoBuyVendorEnabled = false,
 	vendorBusy = false,
 	vendorNightDone = false,
 	vendorSessionKey = "",
-	vendorPurchasedCounts = {} :: { [string]: number },
-	vendorInitialStock = {} :: { [string]: number },
-	vendorSoldOutItems = {} :: { [string]: boolean },
+	vendorPurchasedCounts = {},
+	vendorInitialStock = {},
+	vendorSoldOutItems = {},
 	vendorBuyMode = "All Affordable",
 	minVendorRarity = "Rare",
 	targetVendorBalutName = "Admin Balut",
-
-	-- Merged Throw + Skip Animations + Telemetry
 	autoThrowEnabled = false,
 	autoThrowAtNightEnabled = false,
 	skipThrowEnabled = false,
+	autoGoBackEnabled = true,
 	appliedSkipActive = false,
-	savedSkipSetting = nil :: boolean?,
+	savedSkipSetting = nil,
 	reserveBalutRarity = "None (Throw All)",
 	throwBestAtNightEnabled = true,
 	minDayThrowRarity = "Common",
-	autoAreaPowerEnabled = true,
-	targetThrowArea = "Max Power",
-	areaPowerMode = "Target Area", -- Target Area | Max Power
 	fallbackBenchWhenNoBalut = true,
 	rearmingThrowPad = false,
-	lastLandedLuck = nil :: number?,
+	lastLandedLuck = nil,
 	lastLandedRecord = false,
-
-	-- Full AFK, Events & Performance
 	fullAfkEnabled = false,
 	afkPhase = "Idle",
 	afkBenchSeconds = 60,
@@ -142,23 +118,20 @@ local State = {
 	afkThrowSeconds = 30,
 	autoClaimAfkRewardsEnabled = false,
 	autoLiveEventsEnabled = false,
-	autoSantaGiftsEnabled = false,
+	autoChristmasWorldEnabled = false,
+	autoChristmasClaimsEnabled = false,
+	christmasBusy = false,
+	christmasStatusLabel = "Idle",
 	autoUlanCatchEnabled = false,
 	autoFreeGiftsEnabled = false,
-	autoSimbangGabiEnabled = false,
-	autoGroupRewardsEnabled = false,
-	autoLuckyThrowEnabled = false,
-	autoIndexClaimEnabled = false,
-	autoLeaveRewardEnabled = false,
-	autoOfflineEarningsEnabled = false,
 	autoDailyRewardsEnabled = false,
+	autoOfflineEarningsEnabled = false,
+	autoIndexClaimEnabled = false,
+	autoLuckyThrowEnabled = false,
+	autoGroupRewardsEnabled = false,
 	autoRebirthEnabled = false,
 	noLevelUpShakeEnabled = true,
 	antiAfkEnabled = true,
-	allowTeleportFallback = false,
-	autoLoadConfigEnabled = false,
-
-	-- Pets
 	autoEquipBestPetsEnabled = false,
 	autoEquipInterval = 25,
 	petsDirty = true,
@@ -171,17 +144,16 @@ local State = {
 	autoFusePetsEnabled = false,
 	maxFuseRarity = "Legendary",
 	petActionLabel = "Idle",
-	resolvedSellMethod = nil :: { remoteName: string, mode: string }?,
-	resolvedFuseMethod = nil :: { remoteName: string, mode: string }?,
-
-	-- Runtime Labels
-	benchUpgradePhase = nil :: string?,
-	pendingRollLabel = nil :: string?,
-	pendingThrowLabel = nil :: string?,
-	pendingVendorLabel = nil :: string?,
-	pendingEventLabel = nil :: string?,
+	resolvedSellMethod = nil,
+	resolvedFuseMethod = nil,
+	benchUpgradePhase = nil,
+	pendingRollLabel = nil,
+	pendingThrowLabel = nil,
+	pendingVendorLabel = nil,
+	pendingEventLabel = nil,
 	running = true,
-	hookedButton = nil :: GuiObject?,
+	hookedButton = nil,
+	modulesReady = false,
 }
 
 local Counts = {
@@ -194,6 +166,9 @@ local Counts = {
 	soldPets = 0,
 	fusedPets = 0,
 	claimedAfk = 0,
+	christmasPresents = 0,
+	christmasRewards = 0,
+	ulanCaught = 0,
 }
 
 local Timers = {
@@ -211,7 +186,8 @@ local Timers = {
 	fusePets = 0,
 	afkRewardCheck = 0,
 	freeGifts = 0,
-	simbang = 0,
+	christmasClaims = 0,
+	christmasWorld = 0,
 	groupReward = 0,
 	indexClaim = 0,
 	offlineEarn = 0,
@@ -220,24 +196,19 @@ local Timers = {
 	revealClick = 0,
 	onPadIdleSince = 0,
 	noBalutSince = 0,
+	ulanPoll = 0,
 }
 
 local UI = {
-	controls = {} :: { [string]: any },
-	dropdowns = {} :: { [string]: any },
+	controls = {},
+	dropdowns = {},
 }
 
--- ============================================================================
--- 4. CACHE + CONNECTION TRACKING
--- Many lookups (own plot, markers, station prompts, equipped pets, event state)
--- are read every tick by several loops. They change slowly, so memoise them.
--- ============================================================================
-local connections: { RBXScriptConnection } = {}
-local liveState = (getfenv() :: { [string]: any }).STATE
+local connections = {}
+local liveState = (getfenv()).STATE
+local Cache = {}
 
-local Cache: { [string]: { val: any, at: number } } = {}
-
-local function cacheGet(key: string, ttl: number, build: () -> any): any
+local function cacheGet(key, ttl, build)
 	local hit = Cache[key]
 	local now = os.clock()
 	if hit and (now - hit.at) < ttl then
@@ -248,7 +219,7 @@ local function cacheGet(key: string, ttl: number, build: () -> any): any
 	return val
 end
 
-local function trackConnection(signal: RBXScriptSignal, fn: (...any) -> ())
+local function trackConnection(signal, fn)
 	if liveState and liveState.connect then
 		return liveState.connect(signal, fn)
 	end
@@ -257,14 +228,14 @@ local function trackConnection(signal: RBXScriptSignal, fn: (...any) -> ())
 	return conn
 end
 
-local function isAlive(): boolean
+local function isAlive()
 	if liveState and liveState.alive then
 		return liveState.alive()
 	end
 	return State.running
 end
 
-local function notify(title: string, content: string, duration: number?)
+local function notify(title, content, duration)
 	restoreExecutorIdentity()
 	pcall(function()
 		Rayfield:Notify({
@@ -275,20 +246,17 @@ local function notify(title: string, content: string, duration: number?)
 	end)
 end
 
--- ============================================================================
--- 5. STATUS PARAGRAPH PLUMBING
--- ============================================================================
-local Status: { [string]: any } = {}
+local Status = {}
 do
-	local function createStatusParagraph(tab: any, title: string, initialContent: string)
+	local function createStatusParagraph(tab, title, initialContent)
 		restoreExecutorIdentity()
 		local para = tab:CreateParagraph({
 			Title = title,
 			Content = initialContent,
 		})
-		local lastContent: string? = initialContent
+		local lastContent = initialContent
 		local lastAt = 0
-		local function apply(newContent: string)
+		local function apply(newContent)
 			if not (para and typeof(para.Set) == "function") then
 				return
 			end
@@ -310,7 +278,7 @@ do
 			end)
 		end
 		return {
-			Set = function(_, newContent: string)
+			Set = function(_, newContent)
 				apply(newContent)
 			end,
 		}
@@ -321,266 +289,113 @@ do
 	Status.bench = createStatusParagraph(Tabs.bench, "Bench & 2x Boost Telemetry", "Disabled | 0 XP/s | Upgrade: OFF")
 	Status.roll = createStatusParagraph(Tabs.roll, "Roll Station Status", "Disabled | Rolls: 0 | Bought: 0")
 	Status.vendor = createStatusParagraph(Tabs.roll, "Night Vendor Status", "Disabled | Bought: 0")
-	Status.throw = createStatusParagraph(Tabs.throw, "Throw & Area Telemetry", "Disabled | Throws: 0")
+	Status.throw = createStatusParagraph(Tabs.throw, "Throw Telemetry", "Disabled | Throws: 0")
 	Status.pet = createStatusParagraph(Tabs.pets, "Pet Manager Status", "Idle | Sold: 0 | Fused: 0")
-	Status.config = createStatusParagraph(Tabs.config, "Config Status", "Ready (" .. CONFIG_FILE .. ")")
+	Status.christmas = createStatusParagraph(Tabs.extra, "Christmas Event Status", "Idle | Presents: 0 | Rewards: 0")
 end
 
--- ============================================================================
--- 6. GAME MODULE LOADER
--- Rayfield must be loaded BEFORE game modules are required (requiring them
--- lowers thread identity, which breaks Rayfield's CoreGui lookup on Real).
--- ============================================================================
--- Require game modules inside a separate coroutine so the main thread keeps full executor capabilities
-local Mod: { [string]: any } = {}
-do
-	local modulesLoaded = false
-	local loadErr: any = nil
-
-	task.spawn(function()
-		local ok, err = pcall(function()
-			local dynRequire = require :: any
-			local ConfigsFolder = SharedFolder:WaitForChild("Configs")
-			local ClientFolder = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client")
-			local ThrowFolder = ClientFolder:WaitForChild("Throw")
-
-			Mod.RequestX2 = NetFolder:WaitForChild("RE/RequestPullUpBarX2Boost") :: RemoteEvent
-			Mod.StopTraining = NetFolder:WaitForChild("RE/RequestPullUpBarStopTraining") :: RemoteEvent
-			Mod.RequestUpgrade = NetFolder:WaitForChild("RE/RequestPullUpBarUpgrade") :: RemoteEvent
-			Mod.RollFood = NetFolder:WaitForChild("RF/RollFood") :: RemoteFunction
-			Mod.BuyRolledFood = NetFolder:WaitForChild("RF/BuyRolledFood") :: RemoteFunction
-			Mod.UpgradeFoodRoll = NetFolder:WaitForChild("RF/UpgradeFoodRoll") :: RemoteFunction
-
-			Mod.NetModule = dynRequire(SharedFolder:WaitForChild("Packages"):WaitForChild("Net"))
-			Mod.RemoteConfig = dynRequire(ConfigsFolder:WaitForChild("RemoteConfig"))
-			Mod.FoodConfig = dynRequire(ConfigsFolder:WaitForChild("FoodConfig"))
-			Mod.FoodRollConfig = dynRequire(ConfigsFolder:WaitForChild("FoodRollConfig"))
-			Mod.PullUpBarConfig = dynRequire(ConfigsFolder:WaitForChild("PullUpBarConfig"))
-			Mod.RebirthConfig = dynRequire(ConfigsFolder:WaitForChild("RebirthConfig"))
-			Mod.InventoryConfig = dynRequire(ConfigsFolder:WaitForChild("InventoryConfig"))
-			Mod.ThrowConfig = dynRequire(ConfigsFolder:WaitForChild("ThrowConfig"))
-			local okAreas, areasCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("AreasConfig"))
-			end)
-			Mod.AreasConfig = if okAreas then areasCfg else nil
-			Mod.NightMarketConfig = dynRequire(ConfigsFolder:WaitForChild("NightMarketConfig"))
-
-			local okLevelUp, lvlCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("LevelUpConfig"))
-			end)
-			Mod.LevelUpConfig = if okLevelUp then lvlCfg else nil
-			if typeof(Mod.LevelUpConfig) == "table" then
-				Mod.origLevelUp = {
-					FOV_PUNCH = Mod.LevelUpConfig.FOV_PUNCH,
-					SHAKE = Mod.LevelUpConfig.SHAKE,
-					BANNER_SPARKS = Mod.LevelUpConfig.BANNER_SPARKS,
-					BAR_SPARKS = Mod.LevelUpConfig.BAR_SPARKS,
-				}
-			end
-
-			if typeof(Mod.ThrowConfig) == "table" then
-				Mod.origThrowEffects = {
-					PRESS_FOV_PUNCH = Mod.ThrowConfig.PRESS_FOV_PUNCH,
-					PRESS_SHAKE = Mod.ThrowConfig.PRESS_SHAKE,
-					SPEED_FOV_WIDEN = Mod.ThrowConfig.SPEED_FOV_WIDEN,
-					SLOWMO_FOV_ZOOM = Mod.ThrowConfig.SLOWMO_FOV_ZOOM,
-					LAND_SHAKE = Mod.ThrowConfig.LAND_SHAKE,
-					FOOTSTEP_SHAKE = Mod.ThrowConfig.FOOTSTEP_SHAKE,
-					REVEAL_FOV_PUNCH = Mod.ThrowConfig.REVEAL_FOV_PUNCH,
-					REVEAL_SHAKE = Mod.ThrowConfig.REVEAL_SHAKE,
-				}
-				Mod.origThrowSkipTimers = {
-					STANCE_HOLD = Mod.ThrowConfig.STANCE_TRANSITION and Mod.ThrowConfig.STANCE_TRANSITION.Hold or 0.25,
-					ATTRACT_HOLD = Mod.ThrowConfig.ATTRACT_TRANSITION and Mod.ThrowConfig.ATTRACT_TRANSITION.Hold or 0.15,
-					REVEAL_HOLD = Mod.ThrowConfig.REVEAL_TRANSITION and Mod.ThrowConfig.REVEAL_TRANSITION.Hold or 0.15,
-					LANDED_PAUSE = Mod.ThrowConfig.LANDED_PAUSE,
-					REVEAL_EAT_TIME = Mod.ThrowConfig.REVEAL_EAT_TIME,
-					REVEAL_HOP_CROUCH_TIME = Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME,
-					REVEAL_HOP_TIME = Mod.ThrowConfig.REVEAL_HOP_TIME,
-					REVEAL_HOP_SETTLE_TIME = Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME,
-					REVEAL_DETAIL_STAGGER = Mod.ThrowConfig.REVEAL_DETAIL_STAGGER,
-					REVEAL_INCOME_COUNT_TIME = Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME,
-				}
-			end
-
-			local okAFK, afkCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("AFKConfig"))
-			end)
-			Mod.AFKConfig = if okAFK then afkCfg else nil
-
-			local okPlaytime, ptCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("PlaytimeRewardsConfig"))
-			end)
-			Mod.PlaytimeRewardsConfig = if okPlaytime then ptCfg else nil
-
-			local okAnimals, animCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("AnimalsConfig"))
-			end)
-			Mod.AnimalsConfig = if okAnimals then animCfg else nil
-
-			local okFuse, fuseCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("FuseConfig"))
-			end)
-			Mod.FuseConfig = if okFuse then fuseCfg else nil
-
-			local okSell, sellCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("SellConfig"))
-			end)
-			Mod.SellConfig = if okSell then sellCfg else nil
-
-			local okTags, tagsCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("Tags"))
-			end)
-			Mod.Tags = if okTags then tagsCfg else nil
-
-			local okMut, mutCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("MutationsConfig"))
-			end)
-			Mod.MutationsConfig = if okMut then mutCfg else nil
-
-			local okSanta, santaCfg = pcall(function()
-				local ev = ConfigsFolder:FindFirstChild("Events")
-				if ev then
-					return dynRequire(ev:WaitForChild("SantaConfig"))
-				end
-				return nil
-			end)
-			Mod.SantaConfig = if okSanta then santaCfg else nil
-
-			local okMonet, monetCfg = pcall(function()
-				return dynRequire(ConfigsFolder:WaitForChild("MonetizationConfig"))
-			end)
-			Mod.MonetizationConfig = if okMonet then monetCfg else nil
-
-			Mod.ThrowInput = dynRequire(ThrowFolder:WaitForChild("ThrowInput"))
-			Mod.ThrowTimingBar = dynRequire(ThrowFolder:WaitForChild("ThrowTimingBar"))
-			Mod.ThrowRevealChoices = dynRequire(ThrowFolder:WaitForChild("ThrowRevealChoices"))
-			Mod.ThrowState = dynRequire(ThrowFolder:WaitForChild("ThrowState"))
-
-			local okThrowWorld, twMod = pcall(function()
-				return dynRequire(ThrowFolder:WaitForChild("ThrowWorld"))
-			end)
-			Mod.ThrowWorld = if okThrowWorld then twMod else nil
-
-			local okPowerChoice, tpcMod = pcall(function()
-				return dynRequire(ThrowFolder:WaitForChild("ThrowPowerChoice"))
-			end)
-			Mod.ThrowPowerChoice = if okPowerChoice then tpcMod else nil
-
-			local okLuckCounter, tlcMod = pcall(function()
-				return dynRequire(ThrowFolder:WaitForChild("ThrowLuckCounter"))
-			end)
-			Mod.ThrowLuckCounter = if okLuckCounter then tlcMod else nil
-
-			Mod.SkipSetting = dynRequire(ClientFolder:WaitForChild("Settings"):WaitForChild("SkipSetting"))
-			Mod.origSkipPressed = Mod.SkipSetting.Pressed
-			Mod.origSkipScale = Mod.SkipSetting.Scale
-		end)
-		if not ok then
-			loadErr = err
+local function isSignalLike(val)
+	local t = typeof(val)
+	if t == "RBXScriptSignal" or t == "Instance" or t == "function" then
+		return true
+	end
+	if t == "table" then
+		if rawget(val, "Connect") ~= nil or rawget(val, "connect") ~= nil or rawget(val, "_handlerListHead") ~= nil then
+			return true
 		end
-		modulesLoaded = true
+	end
+	return false
+end
+
+local function safeGet(tbl, key)
+	if typeof(tbl) ~= "table" or isSignalLike(tbl) then
+		return nil
+	end
+	local direct = rawget(tbl, key)
+	if direct ~= nil then
+		if isSignalLike(direct) then
+			return nil
+		end
+		return direct
+	end
+	if getmetatable(tbl) == nil then
+		return nil
+	end
+	local ok, val = pcall(function()
+		return tbl[key]
 	end)
-
-	while not modulesLoaded do
-		task.wait()
+	if not ok or isSignalLike(val) then
+		return nil
 	end
-	restoreExecutorIdentity()
-	if loadErr then
-		error(loadErr)
-	end
+	return val
 end
 
--- ============================================================================
--- 7. STATIC DATA PULLED FROM GAME CONFIGS
--- ============================================================================
-local Data: { [string]: any } = {}
-do
-	local x2Cfg = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.X2Boost) or {}
-	Data.PERFECT_SECTION = (typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.TIMING_SECTIONS) == "table")
-		and #Mod.ThrowConfig.TIMING_SECTIONS
-		or 7
-	Data.UPGRADE_BUY_RANGE = 6
-	Data.BENCH_UPGRADE_OFFSET = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.UPGRADE_PAD_OFFSET) or Vector3.new(0, -5.208, 11)
-	Data.BENCH_RING_Y_OFFSET = (typeof(Mod.PullUpBarConfig) == "table" and Mod.PullUpBarConfig.RANGE_RING_HEIGHT_OFFSET) or -5.17
-	Data.X2_MULTIPLIER = x2Cfg.MULTIPLIER or 2
-	Data.X2_DURATION = x2Cfg.DURATION or 5
-	Data.X2_FIRST_DELAY = x2Cfg.FIRST_APPEAR_DELAY or 6
-	Data.X2_REAPPEAR_DELAY = x2Cfg.REAPPEAR_DELAY or 6
-	Data.X2_RETRY_DELAY = x2Cfg.RETRY_DELAY or 1
-	Data.X2_COOLDOWN_TOLERANCE = x2Cfg.SERVER_COOLDOWN_TOLERANCE or 0.25
+local Mod = {
+	RequestX2 = NetFolder:FindFirstChild("RE/RequestPullUpBarX2Boost"),
+	StopTraining = NetFolder:FindFirstChild("RE/RequestPullUpBarStopTraining"),
+	RequestUpgrade = NetFolder:FindFirstChild("RE/RequestPullUpBarUpgrade"),
+	RollFood = NetFolder:FindFirstChild("RF/RollFood"),
+	BuyRolledFood = NetFolder:FindFirstChild("RF/BuyRolledFood"),
+	UpgradeFoodRoll = NetFolder:FindFirstChild("RF/UpgradeFoodRoll"),
+	ChristmasConfigs = {},
+}
 
-	Data.ROLL_STATION_RANGE = math.max(10, (Mod.FoodRollConfig.LEVER_PROMPT_DISTANCE or 11) - 1)
-	Data.FUSE_REQUIRED_COUNT = (typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.PETS_REQUIRED) or 3
-	Data.FUSE_STATION_NAME = (typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.STATION_NAME) or "Fuse"
-	Data.FUSE_STATION_RANGE = math.max(8, ((typeof(Mod.FuseConfig) == "table" and Mod.FuseConfig.STATION_SLACK) or 15) - 2)
-	Data.SELL_MAX_DISTANCE = (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.MAX_SELL_DISTANCE) or 30
-	Data.SELL_STATION_RANGE = math.min(8, math.max(6, Data.SELL_MAX_DISTANCE - 4))
-	Data.SELL_BATCH_SIZE = math.min(100, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.MAX_ITEMS_PER_SELL) or 100)
+local BALUT_CANONICAL_RARITIES = {
+	"Common",
+	"UnCommon",
+	"Rare",
+	"Epic",
+	"Legendary",
+	"Mythic",
+	"Divine",
+	"Secret",
+	"Admin",
+	"Event",
+	"Limited",
+}
 
-	-- Live rarity list: discovered from FoodConfig / AnimalsConfig (not hardcoded)
-	local raritySeen: { [string]: boolean } = {}
-	local rarityList: { string } = {}
-	local function addRarity(name: any)
-		if typeof(name) ~= "string" or name == "" or raritySeen[name] then
-			return
-		end
-		raritySeen[name] = true
-		table.insert(rarityList, name)
-	end
-	-- Prefer explicit order if AnimalsConfig exposes one
-	if typeof(Mod.AnimalsConfig) == "table" then
-		local order = Mod.AnimalsConfig.RarityOrder or Mod.AnimalsConfig.Rarities or Mod.AnimalsConfig.RarityList
-		if typeof(order) == "table" then
-			for _, n in ipairs(order) do
-				addRarity(n)
-			end
-		end
-	end
-	if typeof(Mod.FoodConfig) == "table" and typeof(Mod.FoodConfig.Foods) == "table" then
-		for _, food in ipairs(Mod.FoodConfig.Foods) do
-			if typeof(food) == "table" then
-				addRarity(food.Rarity)
-			end
-		end
-	end
-	if typeof(Mod.AnimalsConfig) == "table" then
-		local animals = Mod.AnimalsConfig.Animals or Mod.AnimalsConfig.List or Mod.AnimalsConfig
-		if typeof(animals) == "table" then
-			for _, entry in pairs(animals) do
-				if typeof(entry) == "table" then
-					addRarity(entry.Rarity or entry.rarity)
-				end
-			end
-		end
-	end
-	-- Fallback baseline if configs empty
-	if #rarityList == 0 then
-		for _, n in ipairs({ "Common", "UnCommon", "Rare", "Epic", "Legendary", "Mythic", "Divine", "Cosmic", "Eternal", "Secret" }) do
-			addRarity(n)
-		end
-	end
-	Data.RARITY_ORDER = rarityList
+local PET_CANONICAL_RARITIES = {
+	"Common",
+	"UnCommon",
+	"Rare",
+	"Epic",
+	"Legendary",
+	"Mythic",
+	"Divine",
+	"Cosmic",
+	"Eternal",
+	"Secret",
+	"Limited",
+}
 
-	Data.MUTATION_ORDER = {}
-	if typeof(Mod.MutationsConfig) == "table" and typeof(Mod.MutationsConfig.Order) == "table" then
-		for _, n in ipairs(Mod.MutationsConfig.Order) do
-			table.insert(Data.MUTATION_ORDER, n)
-		end
-	end
-
-	Data.KEEP_RARITY_OPTIONS = { "None (Sell All Below $)" }
-	Data.RESERVE_BALUT_OPTIONS = { "None (Throw All)" }
-	Data.RARITY_RANK = {}
-	Data.RARITY_RANK_LOWER = {}
-	for idx, rarityName in ipairs(Data.RARITY_ORDER) do
-		Data.RARITY_RANK[rarityName] = idx
-		Data.RARITY_RANK_LOWER[string.lower(rarityName)] = idx
-		table.insert(Data.KEEP_RARITY_OPTIONS, rarityName)
-		table.insert(Data.RESERVE_BALUT_OPTIONS, rarityName)
-	end
-
-	Data.SUFFIX_LIST = {
+local Data = {
+	PERFECT_SECTION = 7,
+	UPGRADE_BUY_RANGE = 6,
+	BENCH_UPGRADE_OFFSET = Vector3.new(0, -5.208, 11),
+	BENCH_RING_Y_OFFSET = -5.17,
+	X2_MULTIPLIER = 2,
+	X2_DURATION = 5,
+	X2_FIRST_DELAY = 6,
+	X2_REAPPEAR_DELAY = 6,
+	X2_RETRY_DELAY = 1,
+	X2_COOLDOWN_TOLERANCE = 0.25,
+	ROLL_STATION_RANGE = 10,
+	FUSE_REQUIRED_COUNT = 3,
+	FUSE_STATION_NAME = "Fuse",
+	FUSE_STATION_RANGE = 13,
+	SELL_MAX_DISTANCE = 30,
+	SELL_STATION_RANGE = 8,
+	SELL_BATCH_SIZE = 100,
+	BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
+	BALUT_RARITY_RANK = {},
+	BALUT_RARITY_RANK_LOWER = {},
+	RESERVE_BALUT_OPTIONS = { "None (Throw All)" },
+	PET_RARITY_ORDER = table.clone(PET_CANONICAL_RARITIES),
+	PET_RARITY_RANK = {},
+	PET_RARITY_RANK_LOWER = {},
+	KEEP_PET_OPTIONS = { "None (Sell All Below $)" },
+	MUTATION_ORDER = {},
+	SUFFIX_LIST = {
 		{ suffix = "Dd", mult = 1e39 },
 		{ suffix = "Ud", mult = 1e36 },
 		{ suffix = "Dc", mult = 1e33 },
@@ -594,79 +409,615 @@ do
 		{ suffix = "B", mult = 1e9 },
 		{ suffix = "M", mult = 1e6 },
 		{ suffix = "K", mult = 1e3 },
-	}
+	},
+	SUFFIX_MAP = {},
+	foodScoreMap = {},
+	foodRarityMap = {},
+	foodPriceMap = {},
+	buyableBalutNames = { "Balut" },
+	vendorBalutNames = { "Admin Balut" },
+	workspaceAreas = {},
+	christmasFolderNames = { "SantaGifts", "ChristmasGifts", "PaskoGifts", "Presents", "HolidayGifts", "EventGifts" },
+	christmasPromptNames = { "SantaGiftPrompt", "PresentPrompt", "GiftPrompt", "CarolerPrompt", "PamaskoPrompt" },
+}
 
-	Data.SUFFIX_MAP = {}
-	for _, item in ipairs(Data.SUFFIX_LIST) do
-		Data.SUFFIX_MAP[string.lower(item.suffix)] = item.mult
+for _, item in ipairs(Data.SUFFIX_LIST) do
+	Data.SUFFIX_MAP[string.lower(item.suffix)] = item.mult
+end
+
+local function rebuildBalutRarityTables()
+	local canonicalIdx = {}
+	for i, r in ipairs(BALUT_CANONICAL_RARITIES) do
+		canonicalIdx[string.lower(r)] = i
 	end
 
-	Data.foodScoreMap = {}
-	Data.foodRarityMap = {}
-	Data.buyableBalutNames = {}
-	for _, food in ipairs(Mod.FoodConfig.Foods) do
-		Data.foodScoreMap[food.Name] = (food.AttractionPower or 0) * 10000000 + (food.Odds or 0)
-		Data.foodRarityMap[food.Name] = food.Rarity or "Common"
-		if not food.RobuxOnly and not food.EventOnly and not food.CreatorOnly and not food.Hidden then
-			table.insert(Data.buyableBalutNames, food.Name)
+	table.sort(Data.BALUT_RARITY_ORDER, function(a, b)
+		local ia = canonicalIdx[string.lower(a)]
+		local ib = canonicalIdx[string.lower(b)]
+		if ia and ib then
+			return ia < ib
 		end
-	end
-
-	Data.vendorBalutNames = {}
-	for _, item in ipairs(Mod.NightMarketConfig.Items or {}) do
-		if not item.RobuxOnly and not item.Hidden and (item.Price or 0) > 0 then
-			table.insert(Data.vendorBalutNames, item.Name)
+		if ia then
+			return true
 		end
+		if ib then
+			return false
+		end
+		return a < b
+	end)
+
+	table.clear(Data.BALUT_RARITY_RANK)
+	table.clear(Data.BALUT_RARITY_RANK_LOWER)
+	table.clear(Data.RESERVE_BALUT_OPTIONS)
+	table.insert(Data.RESERVE_BALUT_OPTIONS, "None (Throw All)")
+
+	for idx, rarityName in ipairs(Data.BALUT_RARITY_ORDER) do
+		Data.BALUT_RARITY_RANK[rarityName] = idx
+		Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		table.insert(Data.RESERVE_BALUT_OPTIONS, rarityName)
 	end
-	if #Data.vendorBalutNames == 0 then
-		Data.vendorBalutNames = table.clone(Data.buyableBalutNames)
+end
+
+local function rebuildPetRarityTables()
+	local canonicalIdx = {}
+	for i, r in ipairs(PET_CANONICAL_RARITIES) do
+		canonicalIdx[string.lower(r)] = i
 	end
 
-	-- Area power table from ThrowConfig (for auto power-by-area)
-	Data.AREA_POWER = {}
-	Data.AREA_ORDER = {}
-	Data.THROW_AREA_OPTIONS = { "Max Power" }
-	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
-		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
-			if typeof(areaName) == "string" and typeof(power) == "number" then
-				Data.AREA_POWER[areaName] = power
+	table.sort(Data.PET_RARITY_ORDER, function(a, b)
+		local ia = canonicalIdx[string.lower(a)]
+		local ib = canonicalIdx[string.lower(b)]
+		if ia and ib then
+			return ia < ib
+		end
+		if ia then
+			return true
+		end
+		if ib then
+			return false
+		end
+		return a < b
+	end)
+
+	table.clear(Data.PET_RARITY_RANK)
+	table.clear(Data.PET_RARITY_RANK_LOWER)
+	table.clear(Data.KEEP_PET_OPTIONS)
+	table.insert(Data.KEEP_PET_OPTIONS, "None (Sell All Below $)")
+
+	for idx, rarityName in ipairs(Data.PET_RARITY_ORDER) do
+		Data.PET_RARITY_RANK[rarityName] = idx
+		Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		table.insert(Data.KEEP_PET_OPTIONS, rarityName)
+	end
+end
+
+rebuildBalutRarityTables()
+rebuildPetRarityTables()
+
+local function registerBalutRarity(name)
+	if typeof(name) ~= "string" or name == "" then
+		return false
+	end
+	local key = string.lower(name)
+	if Data.BALUT_RARITY_RANK_LOWER[key] == nil then
+		table.insert(Data.BALUT_RARITY_ORDER, name)
+		rebuildBalutRarityTables()
+		return true
+	end
+	return false
+end
+
+local function registerPetRarity(name)
+	if typeof(name) ~= "string" or name == "" then
+		return false
+	end
+	local key = string.lower(name)
+	if Data.PET_RARITY_RANK_LOWER[key] == nil then
+		table.insert(Data.PET_RARITY_ORDER, name)
+		rebuildPetRarityTables()
+		return true
+	end
+	return false
+end
+
+local function scanWorkspaceAreas()
+	local found = {}
+	local functional = Workspace:FindFirstChild("Functional")
+	local searchRoots = { Workspace, functional }
+	for _, root in ipairs(searchRoots) do
+		if root then
+			for _, child in ipairs(root:GetChildren()) do
+				local lower = string.lower(child.Name)
+				if lower:find("area") or lower:find("zone") or lower:find("world") then
+					for _, sub in ipairs(child:GetChildren()) do
+						if sub:IsA("BasePart") or sub:IsA("Model") then
+							local pos = if sub:IsA("BasePart") then sub.Position else (sub.PrimaryPart and sub.PrimaryPart.Position)
+							if pos then
+								found[sub.Name] = pos
+							end
+						end
+					end
+				end
 			end
 		end
 	end
-	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
-		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
-			table.insert(Data.AREA_ORDER, areaName)
-			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+	Data.workspaceAreas = found
+end
+
+local function isChristmasKeyword(text)
+	if typeof(text) ~= "string" then
+		return false
+	end
+	local lower = string.lower(text)
+	return lower:find("santa") ~= nil
+		or lower:find("christmas") ~= nil
+		or lower:find("xmas") ~= nil
+		or lower:find("pasko") ~= nil
+		or lower:find("simbang") ~= nil
+		or lower:find("aguinaldo") ~= nil
+		or lower:find("carol") ~= nil
+		or lower:find("pamasko") ~= nil
+		or lower:find("advent") ~= nil
+		or lower:find("holiday") ~= nil
+		or lower:find("present") ~= nil
+		or lower:find("stocking") ~= nil
+		or lower:find("sleigh") ~= nil
+		or lower:find("reindeer") ~= nil
+		or lower:find("snowman") ~= nil
+		or lower:find("gingerbread") ~= nil
+		or lower:find("candycane") ~= nil
+		or lower:find("candy_cane") ~= nil
+end
+
+local function addUniqueString(list, val)
+	if typeof(val) ~= "string" or val == "" then
+		return
+	end
+	for _, existing in ipairs(list) do
+		if existing == val then
+			return
 		end
-	else
-		-- fallback: sort AREA_POWER keys by power
-		local tmp = {}
-		for name, power in pairs(Data.AREA_POWER) do
-			table.insert(tmp, { name = name, power = power })
-		end
-		table.sort(tmp, function(a, b)
-			return a.power < b.power
-		end)
-		for _, row in ipairs(tmp) do
-			table.insert(Data.AREA_ORDER, row.name)
-			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+	end
+	table.insert(list, val)
+end
+
+local function extractChristmasConfigStrings(tbl, depth)
+	if typeof(tbl) ~= "table" or isSignalLike(tbl) or depth > 4 then
+		return
+	end
+	for k, v in pairs(tbl) do
+		if typeof(k) == "string" and typeof(v) == "string" and v ~= "" then
+			local kl = string.lower(k)
+			if kl:find("folder") or kl:find("container") then
+				addUniqueString(Data.christmasFolderNames, v)
+			elseif kl:find("prompt") then
+				addUniqueString(Data.christmasPromptNames, v)
+			end
+		elseif typeof(v) == "table" and not isSignalLike(v) then
+			extractChristmasConfigStrings(v, depth + 1)
 		end
 	end
 end
 
--- ============================================================================
--- 8. CORE HELPERS (numbers, rarity, world/player queries)
--- ============================================================================
-local Fn: { [string]: any } = {}
+local function parseConfigTable(modName, cfg)
+	if typeof(cfg) ~= "table" or isSignalLike(cfg) then
+		return
+	end
+	local lower = string.lower(modName)
 
-function Fn.getRarityRank(rarityName: string?): number
+	if lower:find("food") and not lower:find("roll") then
+		local order = safeGet(cfg, "RarityOrder") or safeGet(cfg, "Rarities") or safeGet(cfg, "RarityList")
+		if typeof(order) == "table" then
+			for _, r in pairs(order) do
+				registerBalutRarity(r)
+			end
+		end
+
+		local foods = safeGet(cfg, "Foods") or safeGet(cfg, "FoodList") or safeGet(cfg, "Items") or cfg
+		if typeof(foods) == "table" and not isSignalLike(foods) then
+			local newBuyable = {}
+			local seenBuyable = {}
+			for key, food in pairs(foods) do
+				if typeof(food) == "table" and not isSignalLike(food) then
+					local fname = safeGet(food, "Name") or (typeof(key) == "string" and key or nil)
+					local frarity = safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity")
+					local fpower = safeGet(food, "AttractionPower") or safeGet(food, "Power")
+					local fodds = safeGet(food, "Odds") or safeGet(food, "Chance")
+					local fprice = safeGet(food, "Price") or safeGet(food, "Cost")
+					if typeof(fname) == "string" and fname ~= "" and (frarity ~= nil or fprice ~= nil or fpower ~= nil) then
+						local rStr = if typeof(frarity) == "string" and frarity ~= "" then frarity else "Common"
+						registerBalutRarity(rStr)
+						local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
+						Data.foodScoreMap[fname] = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
+						Data.foodRarityMap[fname] = rStr
+						if typeof(fprice) == "number" then
+							Data.foodPriceMap[fname] = fprice
+						end
+						if not safeGet(food, "RobuxOnly") and not safeGet(food, "EventOnly") and not safeGet(food, "CreatorOnly") and not safeGet(food, "Hidden") then
+							if not seenBuyable[fname] then
+								seenBuyable[fname] = true
+								table.insert(newBuyable, fname)
+							end
+						end
+					end
+				end
+			end
+			if #newBuyable > 0 then
+				table.sort(newBuyable)
+				Data.buyableBalutNames = newBuyable
+			end
+		end
+	end
+
+	if lower:find("animal") then
+		local order = safeGet(cfg, "RarityOrder") or safeGet(cfg, "Rarities") or safeGet(cfg, "RarityList")
+		if typeof(order) == "table" then
+			for _, r in pairs(order) do
+				registerPetRarity(r)
+			end
+		end
+		local collections = { safeGet(cfg, "Pets"), safeGet(cfg, "Animals"), safeGet(cfg, "List"), cfg }
+		for _, col in ipairs(collections) do
+			if typeof(col) == "table" and not isSignalLike(col) then
+				for _, entry in pairs(col) do
+					if typeof(entry) == "table" and not isSignalLike(entry) then
+						local r = safeGet(entry, "Rarity") or safeGet(entry, "rarity") or safeGet(entry, "Tier")
+						if typeof(r) == "string" then
+							registerPetRarity(r)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if lower:find("nightmarket") then
+		local items = safeGet(cfg, "Items")
+		if typeof(items) == "table" then
+			local newVendor = {}
+			for _, item in pairs(items) do
+				if typeof(item) == "table" and not isSignalLike(item) then
+					local iname = safeGet(item, "Name")
+					local iprice = safeGet(item, "Price")
+					if typeof(iname) == "string" and iname ~= "" then
+						if not safeGet(item, "RobuxOnly") and not safeGet(item, "Hidden") and (typeof(iprice) == "number" and iprice > 0) then
+							table.insert(newVendor, iname)
+						end
+					end
+				end
+			end
+			if #newVendor > 0 then
+				Data.vendorBalutNames = newVendor
+			end
+		end
+	end
+
+	if isChristmasKeyword(modName) then
+		Mod.ChristmasConfigs[modName] = cfg
+		extractChristmasConfigStrings(cfg, 1)
+	end
+
+	if lower:find("pullupbar") then
+		local x2 = safeGet(cfg, "X2Boost")
+		if typeof(x2) == "table" then
+			Data.X2_MULTIPLIER = safeGet(x2, "MULTIPLIER") or Data.X2_MULTIPLIER
+			Data.X2_DURATION = safeGet(x2, "DURATION") or Data.X2_DURATION
+			Data.X2_FIRST_DELAY = safeGet(x2, "FIRST_APPEAR_DELAY") or Data.X2_FIRST_DELAY
+			Data.X2_REAPPEAR_DELAY = safeGet(x2, "REAPPEAR_DELAY") or Data.X2_REAPPEAR_DELAY
+			Data.X2_RETRY_DELAY = safeGet(x2, "RETRY_DELAY") or Data.X2_RETRY_DELAY
+			Data.X2_COOLDOWN_TOLERANCE = safeGet(x2, "SERVER_COOLDOWN_TOLERANCE") or Data.X2_COOLDOWN_TOLERANCE
+		end
+		local padOff = safeGet(cfg, "UPGRADE_PAD_OFFSET")
+		if typeof(padOff) == "Vector3" then
+			Data.BENCH_UPGRADE_OFFSET = padOff
+		end
+		local ringOff = safeGet(cfg, "RANGE_RING_HEIGHT_OFFSET")
+		if typeof(ringOff) == "number" then
+			Data.BENCH_RING_Y_OFFSET = ringOff
+		end
+	end
+
+	if lower:find("foodroll") then
+		local dist = safeGet(cfg, "LEVER_PROMPT_DISTANCE")
+		if typeof(dist) == "number" then
+			Data.ROLL_STATION_RANGE = math.max(10, dist - 1)
+		end
+	end
+
+	if lower:find("fuse") then
+		local req = safeGet(cfg, "PETS_REQUIRED")
+		if typeof(req) == "number" then
+			Data.FUSE_REQUIRED_COUNT = req
+		end
+		local stName = safeGet(cfg, "STATION_NAME")
+		if typeof(stName) == "string" and stName ~= "" then
+			Data.FUSE_STATION_NAME = stName
+		end
+		local slack = safeGet(cfg, "STATION_SLACK")
+		if typeof(slack) == "number" then
+			Data.FUSE_STATION_RANGE = math.max(8, slack - 2)
+		end
+	end
+
+	if lower:find("sell") then
+		local maxD = safeGet(cfg, "MAX_SELL_DISTANCE")
+		if typeof(maxD) == "number" then
+			Data.SELL_MAX_DISTANCE = maxD
+			Data.SELL_STATION_RANGE = math.min(8, math.max(6, maxD - 4))
+		end
+		local maxItems = safeGet(cfg, "MAX_ITEMS_PER_SELL")
+		if typeof(maxItems) == "number" then
+			Data.SELL_BATCH_SIZE = math.min(100, maxItems)
+		end
+	end
+
+	if lower:find("mutations") then
+		local ord = safeGet(cfg, "Order")
+		if typeof(ord) == "table" then
+			table.clear(Data.MUTATION_ORDER)
+			for _, n in ipairs(ord) do
+				if typeof(n) == "string" then
+					table.insert(Data.MUTATION_ORDER, n)
+				end
+			end
+		end
+	end
+
+	if lower:find("throwconfig") then
+		local sections = safeGet(cfg, "TIMING_SECTIONS")
+		if typeof(sections) == "table" and #sections > 0 then
+			Data.PERFECT_SECTION = #sections
+		end
+		Mod.origThrowEffects = {
+			PRESS_FOV_PUNCH = safeGet(cfg, "PRESS_FOV_PUNCH"),
+			PRESS_SHAKE = safeGet(cfg, "PRESS_SHAKE"),
+			SPEED_FOV_WIDEN = safeGet(cfg, "SPEED_FOV_WIDEN"),
+			SLOWMO_FOV_ZOOM = safeGet(cfg, "SLOWMO_FOV_ZOOM"),
+			LAND_SHAKE = safeGet(cfg, "LAND_SHAKE"),
+			FOOTSTEP_SHAKE = safeGet(cfg, "FOOTSTEP_SHAKE"),
+			REVEAL_FOV_PUNCH = safeGet(cfg, "REVEAL_FOV_PUNCH"),
+			REVEAL_SHAKE = safeGet(cfg, "REVEAL_SHAKE"),
+		}
+		local stTrans = safeGet(cfg, "STANCE_TRANSITION")
+		local atTrans = safeGet(cfg, "ATTRACT_TRANSITION")
+		local rvTrans = safeGet(cfg, "REVEAL_TRANSITION")
+		Mod.origThrowSkipTimers = {
+			STANCE_HOLD = (typeof(stTrans) == "table" and safeGet(stTrans, "Hold")) or 0.25,
+			ATTRACT_HOLD = (typeof(atTrans) == "table" and safeGet(atTrans, "Hold")) or 0.15,
+			REVEAL_HOLD = (typeof(rvTrans) == "table" and safeGet(rvTrans, "Hold")) or 0.15,
+			LANDED_PAUSE = safeGet(cfg, "LANDED_PAUSE"),
+			REVEAL_EAT_TIME = safeGet(cfg, "REVEAL_EAT_TIME"),
+			REVEAL_HOP_CROUCH_TIME = safeGet(cfg, "REVEAL_HOP_CROUCH_TIME"),
+			REVEAL_HOP_TIME = safeGet(cfg, "REVEAL_HOP_TIME"),
+			REVEAL_HOP_SETTLE_TIME = safeGet(cfg, "REVEAL_HOP_SETTLE_TIME"),
+			REVEAL_DETAIL_STAGGER = safeGet(cfg, "REVEAL_DETAIL_STAGGER"),
+			REVEAL_INCOME_COUNT_TIME = safeGet(cfg, "REVEAL_INCOME_COUNT_TIME"),
+		}
+	end
+
+	if lower:find("levelup") then
+		Mod.origLevelUp = {
+			FOV_PUNCH = safeGet(cfg, "FOV_PUNCH"),
+			SHAKE = safeGet(cfg, "SHAKE"),
+			BANNER_SPARKS = safeGet(cfg, "BANNER_SPARKS"),
+			BAR_SPARKS = safeGet(cfg, "BAR_SPARKS"),
+		}
+	end
+
+	if lower:find("areasconfig") then
+		local rarities = safeGet(cfg, "RARITIES")
+		if typeof(rarities) == "table" then
+			for _, r in ipairs(rarities) do
+				registerBalutRarity(r)
+				registerPetRarity(r)
+			end
+		end
+	end
+
+	rebuildBalutRarityTables()
+	rebuildPetRarityTables()
+end
+
+local function refreshDropdownOptions()
+	restoreExecutorIdentity()
+	local map = {
+		{ drop = UI.dropdowns.minBuyRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
+		{ drop = UI.dropdowns.targetBalutDropdown, opts = Data.buyableBalutNames },
+		{ drop = UI.dropdowns.minVendorRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
+		{ drop = UI.dropdowns.targetVendorBalutDropdown, opts = Data.vendorBalutNames },
+		{ drop = UI.dropdowns.minDayThrowRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
+		{ drop = UI.dropdowns.reserveBalutRarityDropdown, opts = Data.RESERVE_BALUT_OPTIONS },
+		{ drop = UI.dropdowns.maxFuseRarityDropdown, opts = Data.PET_RARITY_ORDER },
+		{ drop = UI.dropdowns.minPetKeepRarityDropdown, opts = Data.KEEP_PET_OPTIONS },
+	}
+	for _, entry in ipairs(map) do
+		if entry.drop and typeof(entry.drop.Refresh) == "function" then
+			pcall(function()
+				entry.drop:Refresh(entry.opts)
+			end)
+		end
+	end
+end
+
+local Fn = {}
+
+local function syncGameData()
+	scanWorkspaceAreas()
+	local dynRequire = require
+	local configsFolder = SharedFolder:FindFirstChild("Configs")
+	local packagesFolder = SharedFolder:FindFirstChild("Packages")
+
+	if packagesFolder then
+		local netMod = packagesFolder:FindFirstChild("Net")
+		if netMod and netMod:IsA("ModuleScript") then
+			local ok, res = pcall(dynRequire, netMod)
+			if ok and res ~= nil then
+				Mod.NetModule = res
+			end
+		end
+	end
+
+	if configsFolder then
+		local priorityTargets = {
+			{ key = "RemoteConfig", name = "RemoteConfig" },
+			{ key = "FoodConfig", name = "FoodConfig" },
+			{ key = "AnimalsConfig", name = "AnimalsConfig" },
+			{ key = "FoodRollConfig", name = "FoodRollConfig" },
+			{ key = "NightMarketConfig", name = "NightMarketConfig" },
+			{ key = "AreasConfig", name = "AreasConfig" },
+		}
+
+		for _, item in ipairs(priorityTargets) do
+			local inst = configsFolder:FindFirstChild(item.name)
+			if inst and inst:IsA("ModuleScript") then
+				local ok, res = pcall(dynRequire, inst)
+				if ok and typeof(res) == "table" then
+					Mod[item.key] = res
+					pcall(parseConfigTable, item.name, res)
+				end
+			end
+		end
+
+		local asyncTargets = {
+			{ key = "PullUpBarConfig", name = "PullUpBarConfig" },
+			{ key = "RebirthConfig", name = "RebirthConfig" },
+			{ key = "InventoryConfig", name = "InventoryConfig" },
+			{ key = "ThrowConfig", name = "ThrowConfig" },
+			{ key = "LevelUpConfig", name = "LevelUpConfig" },
+			{ key = "AFKConfig", name = "AFKConfig" },
+			{ key = "PlaytimeRewardsConfig", name = "PlaytimeRewardsConfig" },
+			{ key = "FuseConfig", name = "FuseConfig" },
+			{ key = "SellConfig", name = "SellConfig" },
+			{ key = "Tags", name = "Tags" },
+			{ key = "MutationsConfig", name = "MutationsConfig" },
+		}
+
+		for _, item in ipairs(asyncTargets) do
+			local inst = configsFolder:FindFirstChild(item.name)
+			if inst and inst:IsA("ModuleScript") then
+				task.spawn(function()
+					local ok, res = pcall(dynRequire, inst)
+					if ok and typeof(res) == "table" then
+						Mod[item.key] = res
+						pcall(parseConfigTable, item.name, res)
+						refreshDropdownOptions()
+						if Fn.syncNoShakeEffects then
+							Fn.syncNoShakeEffects()
+						end
+						if Fn.syncSkipSetting then
+							Fn.syncSkipSetting()
+						end
+					end
+				end)
+			end
+		end
+
+		for _, child in ipairs(configsFolder:GetDescendants()) do
+			if child:IsA("ModuleScript") and isChristmasKeyword(child.Name) then
+				task.spawn(function()
+					local ok, res = pcall(dynRequire, child)
+					if ok and typeof(res) == "table" then
+						Mod[child.Name] = res
+						pcall(parseConfigTable, child.Name, res)
+					end
+				end)
+			end
+		end
+	end
+
+	refreshDropdownOptions()
+
+	task.spawn(function()
+		local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts") or LocalPlayer:WaitForChild("PlayerScripts", 5)
+		local clientFolder = playerScripts and (playerScripts:FindFirstChild("Client") or playerScripts:WaitForChild("Client", 5))
+		if not clientFolder then
+			return
+		end
+
+		local throwFolder = clientFolder:FindFirstChild("Throw") or clientFolder:WaitForChild("Throw", 5)
+		if throwFolder then
+			local throwModules = {
+				{ key = "ThrowInput", name = "ThrowInput" },
+				{ key = "ThrowTimingBar", name = "ThrowTimingBar" },
+				{ key = "ThrowRevealChoices", name = "ThrowRevealChoices" },
+				{ key = "ThrowState", name = "ThrowState" },
+				{ key = "ThrowWorld", name = "ThrowWorld" },
+				{ key = "ThrowLuckCounter", name = "ThrowLuckCounter" },
+			}
+			for _, item in ipairs(throwModules) do
+				local m = throwFolder:FindFirstChild(item.name)
+				if m and m:IsA("ModuleScript") then
+					task.spawn(function()
+						local ok, res = pcall(dynRequire, m)
+						if ok and res ~= nil then
+							Mod[item.key] = res
+							if Fn.installGameHooks then
+								Fn.installGameHooks()
+							end
+						end
+					end)
+				end
+			end
+		end
+
+		local settingsFolder = clientFolder:FindFirstChild("Settings") or clientFolder:WaitForChild("Settings", 5)
+		if settingsFolder then
+			local skipMod = settingsFolder:FindFirstChild("SkipSetting")
+			if skipMod and skipMod:IsA("ModuleScript") then
+				task.spawn(function()
+					local ok, res = pcall(dynRequire, skipMod)
+					if ok and typeof(res) == "table" then
+						Mod.SkipSetting = res
+						if Fn.installGameHooks then
+							Fn.installGameHooks()
+						end
+						if Fn.syncSkipSetting then
+							Fn.syncSkipSetting()
+						end
+					end
+				end)
+			end
+		end
+	end)
+
+	State.modulesReady = true
+	if Fn.setupUlanListeners then
+		Fn.setupUlanListeners()
+	end
+	if Fn.startSantaWatcher then
+		Fn.startSantaWatcher()
+	end
+end
+
+function Fn.getBalutRarityRank(rarityName)
 	if typeof(rarityName) ~= "string" or rarityName == "" then
 		return 1
 	end
-	return Data.RARITY_RANK[rarityName] or Data.RARITY_RANK_LOWER[string.lower(rarityName)] or 1
+	local rank = Data.BALUT_RARITY_RANK[rarityName] or Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)]
+	if rank then
+		return rank
+	end
+	if registerBalutRarity(rarityName) then
+		refreshDropdownOptions()
+	end
+	return Data.BALUT_RARITY_RANK[rarityName] or Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)] or 1
 end
 
-function Fn.parseSuffixNumber(rawText: string): number?
+function Fn.getPetRarityRank(rarityName)
+	if typeof(rarityName) ~= "string" or rarityName == "" then
+		return 1
+	end
+	local rank = Data.PET_RARITY_RANK[rarityName] or Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)]
+	if rank then
+		return rank
+	end
+	if registerPetRarity(rarityName) then
+		refreshDropdownOptions()
+	end
+	return Data.PET_RARITY_RANK[rarityName] or Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)] or 1
+end
+
+function Fn.parseSuffixNumber(rawText)
 	local cleaned = rawText:gsub("[,%$%s]", "")
 	if cleaned == "" then
 		return nil
@@ -686,7 +1037,7 @@ function Fn.parseSuffixNumber(rawText: string): number?
 	return nil
 end
 
-function Fn.shortNum(value: number): string
+function Fn.shortNum(value)
 	if value < 1000 then
 		return tostring(math.floor(value))
 	end
@@ -705,7 +1056,7 @@ function Fn.shortNum(value: number): string
 	return string.format("%.2e", value)
 end
 
-function Fn.resetVendorSession(sessionKey: string?)
+function Fn.resetVendorSession(sessionKey)
 	table.clear(State.vendorPurchasedCounts)
 	table.clear(State.vendorInitialStock)
 	table.clear(State.vendorSoldOutItems)
@@ -751,19 +1102,22 @@ function Fn.syncNoShakeEffects()
 	end
 end
 
-function Fn.syncThrowSkipTimers(shouldSkip: boolean)
+function Fn.syncThrowSkipTimers(shouldSkip)
 	if typeof(Mod.ThrowConfig) ~= "table" or typeof(Mod.origThrowSkipTimers) ~= "table" then
 		return
 	end
+	local stTrans = safeGet(Mod.ThrowConfig, "STANCE_TRANSITION")
+	local atTrans = safeGet(Mod.ThrowConfig, "ATTRACT_TRANSITION")
+	local rvTrans = safeGet(Mod.ThrowConfig, "REVEAL_TRANSITION")
 	if shouldSkip then
-		if typeof(Mod.ThrowConfig.STANCE_TRANSITION) == "table" then
-			Mod.ThrowConfig.STANCE_TRANSITION.Hold = 0
+		if typeof(stTrans) == "table" then
+			stTrans.Hold = 0
 		end
-		if typeof(Mod.ThrowConfig.ATTRACT_TRANSITION) == "table" then
-			Mod.ThrowConfig.ATTRACT_TRANSITION.Hold = 0
+		if typeof(atTrans) == "table" then
+			atTrans.Hold = 0
 		end
-		if typeof(Mod.ThrowConfig.REVEAL_TRANSITION) == "table" then
-			Mod.ThrowConfig.REVEAL_TRANSITION.Hold = 0
+		if typeof(rvTrans) == "table" then
+			rvTrans.Hold = 0
 		end
 		Mod.ThrowConfig.LANDED_PAUSE = 0
 		Mod.ThrowConfig.REVEAL_EAT_TIME = 0
@@ -773,14 +1127,14 @@ function Fn.syncThrowSkipTimers(shouldSkip: boolean)
 		Mod.ThrowConfig.REVEAL_DETAIL_STAGGER = 0
 		Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME = 0
 	else
-		if typeof(Mod.ThrowConfig.STANCE_TRANSITION) == "table" then
-			Mod.ThrowConfig.STANCE_TRANSITION.Hold = Mod.origThrowSkipTimers.STANCE_HOLD
+		if typeof(stTrans) == "table" then
+			stTrans.Hold = Mod.origThrowSkipTimers.STANCE_HOLD
 		end
-		if typeof(Mod.ThrowConfig.ATTRACT_TRANSITION) == "table" then
-			Mod.ThrowConfig.ATTRACT_TRANSITION.Hold = Mod.origThrowSkipTimers.ATTRACT_HOLD
+		if typeof(atTrans) == "table" then
+			atTrans.Hold = Mod.origThrowSkipTimers.ATTRACT_HOLD
 		end
-		if typeof(Mod.ThrowConfig.REVEAL_TRANSITION) == "table" then
-			Mod.ThrowConfig.REVEAL_TRANSITION.Hold = Mod.origThrowSkipTimers.REVEAL_HOLD
+		if typeof(rvTrans) == "table" then
+			rvTrans.Hold = Mod.origThrowSkipTimers.REVEAL_HOLD
 		end
 		Mod.ThrowConfig.LANDED_PAUSE = Mod.origThrowSkipTimers.LANDED_PAUSE
 		Mod.ThrowConfig.REVEAL_EAT_TIME = Mod.origThrowSkipTimers.REVEAL_EAT_TIME
@@ -792,7 +1146,23 @@ function Fn.syncThrowSkipTimers(shouldSkip: boolean)
 	end
 end
 
-function Fn.enforceBenchShiftUnlock(charOverride: Model?)
+function Fn.stopThrowAnimations()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
+		local nameLower = string.lower(track.Name or "")
+		if nameLower:find("throw") or nameLower:find("windup") or nameLower:find("stance") or nameLower:find("release") then
+			pcall(function()
+				track:Stop(0)
+			end)
+		end
+	end
+end
+
+function Fn.enforceBenchShiftUnlock(charOverride)
 	if not State.unlockBenchShiftEnabled then
 		return
 	end
@@ -812,7 +1182,7 @@ function Fn.enforceBenchShiftUnlock(charOverride: Model?)
 	end
 end
 
-function Fn.bindCharacterBenchWatcher(character: Model)
+function Fn.bindCharacterBenchWatcher(character)
 	trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
 		task.defer(function()
 			if isAlive() then
@@ -827,7 +1197,7 @@ function Fn.bindCharacterBenchWatcher(character: Model)
 	end)
 end
 
-function Fn.getOwnPlot(): Instance?
+function Fn.getOwnPlot()
 	return cacheGet("ownPlot", 1.0, function()
 		local functional = Workspace:FindFirstChild("Functional")
 		local spawns = functional and functional:FindFirstChild("Spawns")
@@ -844,7 +1214,7 @@ function Fn.getOwnPlot(): Instance?
 	end)
 end
 
-function Fn.getPullUpBarMarker(): BasePart?
+function Fn.getPullUpBarMarker()
 	return cacheGet("pullUpBarMarker", 1.0, function()
 		local plot = Fn.getOwnPlot()
 		local functional = Workspace:FindFirstChild("Functional")
@@ -859,31 +1229,32 @@ function Fn.getPullUpBarMarker(): BasePart?
 	end)
 end
 
--- AnimalsConfig.Pets is a dictionary keyed by the full pet name, including
--- mutation variants ("Gold Diwata" -> { Species = "Diwata", Mutation = "Gold" }).
--- There is no AnimalsConfig.Get in this game (verified), but the guarded fallback
--- keeps this working if the config ever gains one.
-function Fn.getAnimalConfigEntry(animalName: string): any
+function Fn.getAnimalConfigEntry(animalName)
 	if typeof(Mod.AnimalsConfig) ~= "table" or typeof(animalName) ~= "string" or animalName == "" then
 		return nil
 	end
-	local pets = Mod.AnimalsConfig.Pets
-	if typeof(pets) == "table" and typeof(pets[animalName]) == "table" then
-		return pets[animalName]
+	local pets = safeGet(Mod.AnimalsConfig, "Pets")
+	if typeof(pets) == "table" then
+		local entry = safeGet(pets, animalName)
+		if typeof(entry) == "table" and not isSignalLike(entry) then
+			return entry
+		end
 	end
-	if typeof(Mod.AnimalsConfig.Get) == "function" then
-		local ok, info = pcall(Mod.AnimalsConfig.Get, animalName)
-		if ok and typeof(info) == "table" then
+	local getFn = safeGet(Mod.AnimalsConfig, "Get")
+	if typeof(getFn) == "function" then
+		local ok, info = pcall(getFn, animalName)
+		if ok and typeof(info) == "table" and not isSignalLike(info) then
 			return info
 		end
 	end
-	if typeof(Mod.AnimalsConfig[animalName]) == "table" then
-		return Mod.AnimalsConfig[animalName]
+	local direct = safeGet(Mod.AnimalsConfig, animalName)
+	if typeof(direct) == "table" and not isSignalLike(direct) then
+		return direct
 	end
 	return nil
 end
 
-function Fn.getPetRarity(tool: Tool, baseName: string): string
+function Fn.getPetRarity(tool, baseName)
 	for _, attrName in ipairs({ "Rarity", "Tier", "PetRarity", "AnimalRarity" }) do
 		local attrRarity = tool:GetAttribute(attrName)
 		if typeof(attrRarity) == "string" and attrRarity ~= "" then
@@ -891,13 +1262,16 @@ function Fn.getPetRarity(tool: Tool, baseName: string): string
 		end
 	end
 	local info = Fn.getAnimalConfigEntry(baseName)
-	if typeof(info) == "table" and typeof(info.Rarity) == "string" and info.Rarity ~= "" then
-		return info.Rarity
+	if typeof(info) == "table" then
+		local r = safeGet(info, "Rarity") or safeGet(info, "rarity") or safeGet(info, "Tier")
+		if typeof(r) == "string" and r ~= "" then
+			return r
+		end
 	end
 	return "Common"
 end
 
-function Fn.getPetMutation(tool: Tool, baseName: string?): string
+function Fn.getPetMutation(tool, baseName)
 	for _, attrName in ipairs({ "Mutation", "MutationName", "Variant", "Modifier", "Trait" }) do
 		local val = tool:GetAttribute(attrName)
 		if typeof(val) == "string" and val ~= "" then
@@ -912,17 +1286,16 @@ function Fn.getPetMutation(tool: Tool, baseName: string?): string
 			return boolAttr
 		end
 	end
-	-- The game encodes mutations in the pet name ("Gold Diwata", "Rainbow Pilandok")
-	-- rather than in tool attributes. Read the authoritative value from AnimalsConfig,
-	-- and fall back to the name prefix if the config entry only exposes Species.
 	if typeof(baseName) == "string" and baseName ~= "" then
 		local info = Fn.getAnimalConfigEntry(baseName)
 		if typeof(info) == "table" then
-			if typeof(info.Mutation) == "string" and info.Mutation ~= "" and string.lower(info.Mutation) ~= "none" then
-				return info.Mutation
+			local mut = safeGet(info, "Mutation")
+			if typeof(mut) == "string" and mut ~= "" and string.lower(mut) ~= "none" then
+				return mut
 			end
-			if typeof(info.Species) == "string" and info.Species ~= "" and info.Species ~= baseName then
-				local at = string.find(baseName, info.Species, 1, true)
+			local species = safeGet(info, "Species")
+			if typeof(species) == "string" and species ~= "" and species ~= baseName then
+				local at = string.find(baseName, species, 1, true)
 				if at and at > 1 then
 					return (string.gsub(string.sub(baseName, 1, at - 1), "%s+$", ""))
 				end
@@ -932,9 +1305,9 @@ function Fn.getPetMutation(tool: Tool, baseName: string?): string
 	return ""
 end
 
-function Fn.getEquippedPetIdSet(): { [string]: boolean }
+function Fn.getEquippedPetIdSet()
 	return cacheGet("equippedPetIds", 2.0, function()
-		local equippedSet: { [string]: boolean } = {}
+		local equippedSet = {}
 		local plot = Fn.getOwnPlot()
 		if plot then
 			for _, child in ipairs(plot:GetChildren()) do
@@ -944,9 +1317,6 @@ function Fn.getEquippedPetIdSet(): { [string]: boolean }
 					if typeof(v) == "string" and v ~= "" then
 						equippedSet[v] = true
 					end
-					-- Placed pets are direct children of BaseAnimals and carry AnimalId
-					-- on the model itself, so one level is enough. GetDescendants() here
-					-- touched every body part and was the single hottest call in the hub.
 					for _, desc in ipairs(child:GetChildren()) do
 						local dv = desc:GetAttribute("AnimalId")
 						if typeof(dv) == "string" and dv ~= "" then
@@ -960,7 +1330,7 @@ function Fn.getEquippedPetIdSet(): { [string]: boolean }
 	end)
 end
 
-function Fn.getPetSellValue(tool: Tool): number
+function Fn.getPetSellValue(tool)
 	local rawSellVal = tool:GetAttribute("SellValue")
 	if typeof(rawSellVal) == "number" then
 		return rawSellVal
@@ -973,18 +1343,17 @@ function Fn.getPetSellValue(tool: Tool): number
 	return 0
 end
 
-function Fn.collectPlayerPets(): { any }
+function Fn.collectPlayerPets()
 	local results = {}
 	local character = LocalPlayer.Character
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local equippedSet = Fn.getEquippedPetIdSet()
 
-	local catAttr = if typeof(Mod.InventoryConfig) == "table" then Mod.InventoryConfig.CATEGORY_ATTRIBUTE else nil
-	local petsCategory = if typeof(Mod.InventoryConfig) == "table" and typeof(Mod.InventoryConfig.Categories) == "table"
-		then Mod.InventoryConfig.Categories.Pets
-		else nil
+	local catAttr = typeof(Mod.InventoryConfig) == "table" and safeGet(Mod.InventoryConfig, "CATEGORY_ATTRIBUTE") or nil
+	local cats = typeof(Mod.InventoryConfig) == "table" and safeGet(Mod.InventoryConfig, "Categories") or nil
+	local petsCategory = typeof(cats) == "table" and safeGet(cats, "Pets") or nil
 
-	local function scanContainer(container: Instance?, isHeld: boolean)
+	local function scanContainer(container, isHeld)
 		if not container then
 			return
 		end
@@ -1009,8 +1378,6 @@ function Fn.collectPlayerPets(): { any }
 						or (item:GetAttribute("Equipped") == true)
 						or (item:GetAttribute("IsEquipped") == true)
 						or (item:GetAttribute("Placed") == true)
-					-- The game's own sell UI excludes Favorite pets; the hub must
-					-- never send them in a batch either.
 					local favorite = item:GetAttribute("Favorite") == true
 
 					table.insert(results, {
@@ -1019,7 +1386,7 @@ function Fn.collectPlayerPets(): { any }
 						name = rawName,
 						weightKg = w,
 						rarity = rarity,
-						rarityRank = Fn.getRarityRank(rarity),
+						rarityRank = Fn.getPetRarityRank(rarity),
 						mutation = mutation,
 						sellValue = Fn.getPetSellValue(item),
 						favorite = favorite,
@@ -1035,18 +1402,18 @@ function Fn.collectPlayerPets(): { any }
 	return results
 end
 
-function Fn.isNightActive(): boolean
-	return Workspace:GetAttribute("IsNight") == true
+function Fn.isNightActive()
+	local attr = Workspace:GetAttribute("IsNight")
+	if typeof(attr) == "boolean" then
+		return attr
+	end
+	local clock = Lighting.ClockTime
+	return clock >= 18 or clock < 6
 end
 
-function Fn.getActiveLiveEvent(): string?
-	-- Verified layout: events are not exposed as Workspace attributes (the server
-	-- only exposes IsNight / boost timers). The client keeps EventAreas.UFO parked
-	-- under Functional, and the live event folder is Functional.ActiveEvents.
-	-- This checks attributes first (cheap), then the event folders, and only falls
-	-- back to a top-level name scan.
+function Fn.getActiveLiveEvent()
 	return cacheGet("liveEvent", 0.4, function()
-		for _, container in { Workspace, ReplicatedStorage } do
+		for _, container in ipairs({ Workspace, ReplicatedStorage }) do
 			local activeEv = container:GetAttribute("ActiveEvent") or container:GetAttribute("CurrentEvent")
 			if typeof(activeEv) == "string" and activeEv ~= "" and string.lower(activeEv) ~= "none" then
 				return activeEv
@@ -1087,48 +1454,72 @@ function Fn.getActiveLiveEvent(): string?
 	end)
 end
 
-function Fn.isLiveEventOverrideActive(): boolean
+function Fn.isLiveEventOverrideActive()
 	return State.autoLiveEventsEnabled and (Fn.getActiveLiveEvent() ~= nil)
 end
 
-function Fn.isNightVendorActive(): boolean
+function Fn.isNightVendorActive()
 	return Fn.isNightActive() and State.autoBuyVendorEnabled and not State.vendorNightDone
 end
 
-function Fn.isNightOverrideActive(): boolean
+function Fn.isNightOverrideActive()
 	return Fn.isNightActive() and (State.autoThrowAtNightEnabled or Fn.isNightVendorActive())
 end
 
-function Fn.isBenchPhaseActive(): boolean
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+local ActiveUlanDrops = {}
+
+function Fn.isUlanActive()
+	if not State.autoUlanCatchEnabled then
+		return false
+	end
+
+	local activeEvents = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	if activeEvents and activeEvents:FindFirstChild("UlanNgBalut") then
+		return true
+	end
+
+	local now = Workspace:GetServerTimeNow()
+	for k, drop in pairs(ActiveUlanDrops) do
+		if typeof(drop) ~= "table" or (drop.goneAt and now >= drop.goneAt) then
+			ActiveUlanDrops[k] = nil
+		else
+			return true
+		end
+	end
+
+	return false
+end
+
+function Fn.isBenchPhaseActive()
+	if Fn.isUlanActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Bench") else State.autoBenchPressEnabled
 end
 
-function Fn.isBenchUpgradeActive(): boolean
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+function Fn.isRollPhaseActive()
+	if Fn.isUlanActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Bench" and State.autoUpgradeBenchEnabled) else State.autoUpgradeBenchEnabled
 end
 
-function Fn.isRollPhaseActive(): boolean
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+function Fn.isRollPhaseActive()
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Roll") else State.autoRollBuyEnabled
 end
 
-function Fn.isRollUpgradeActive(): boolean
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() then
+function Fn.isRollUpgradeActive()
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Roll" and State.autoUpgradeRollEnabled) else State.autoUpgradeRollEnabled
 end
-
-function Fn.isThrowPhaseActive(): boolean
-	if Fn.isLiveEventOverrideActive() then
+							
+function Fn.isThrowPhaseActive()
+	if Fn.isUlanActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
 	end
 	if Fn.isNightActive() and State.autoThrowAtNightEnabled then
@@ -1140,71 +1531,15 @@ function Fn.isThrowPhaseActive(): boolean
 	return if State.fullAfkEnabled then (State.afkPhase == "Throw") else State.autoThrowEnabled
 end
 
-function Fn.isBenchFallbackActive(): boolean
+function Fn.isBenchFallbackActive()
 	return Fn.isThrowPhaseActive() and State.fallbackBenchWhenNoBalut and (Fn.pickBestBalutTool() == nil)
 end
 
-function Fn.isAuto2xActive(): boolean
+function Fn.isAuto2xActive()
 	return State.autoBenchPressEnabled or Fn.isBenchPhaseActive() or Fn.isBenchFallbackActive()
 end
 
-function Fn.hasOfficialAutoClick(): boolean
-	return LocalPlayer:GetAttribute("AutoClickOwned") == true
-end
-
-function Fn.isOfficialAutoClickOn(): boolean
-	return LocalPlayer:GetAttribute("AutoClickOn") == true
-end
-
-function Fn.setOfficialAutoClick(enabled: boolean)
-	local name = "SetAutoClick"
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.PullUpBar and Mod.RemoteConfig.PullUpBar.SetAutoClick
-	if typeof(def) == "table" and typeof(def.Name) == "string" then
-		name = def.Name
-	end
-	pcall(function()
-		Mod.NetModule:RemoteEvent(name):FireServer(enabled == true)
-	end)
-end
-
-function Fn.ensureOfficialAutoClick(): boolean
-	if not State.useOfficialAutoClick then
-		return false
-	end
-	if not Fn.hasOfficialAutoClick() then
-		return false
-	end
-	if not Fn.isOfficialAutoClickOn() then
-		Fn.setOfficialAutoClick(true)
-	end
-	return true
-end
-
-function Fn.startOfficialAutoRoll(): boolean
-	if not State.useOfficialAutoRoll then
-		return false
-	end
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.Food and Mod.RemoteConfig.Food.AutoRollStart
-	if typeof(def) ~= "table" or typeof(def.Name) ~= "string" then
-		return false
-	end
-	local ok = pcall(function()
-		Mod.NetModule:Invoke(def.Name)
-	end)
-	return ok
-end
-
-function Fn.stopOfficialAutoRoll()
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.Food and Mod.RemoteConfig.Food.AutoRollStop
-	if typeof(def) ~= "table" or typeof(def.Name) ~= "string" then
-		return
-	end
-	pcall(function()
-		Mod.NetModule:Invoke(def.Name)
-	end)
-end
-
-function Fn.fireProximityPrompt(prompt: ProximityPrompt)
+function Fn.fireProximityPrompt(prompt)
 	if not prompt or not prompt.Parent then
 		return
 	end
@@ -1212,7 +1547,6 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	pcall(function()
 		hold = math.max(0.4, (prompt.HoldDuration or 0.4) + 0.05)
 	end)
-	-- Prefer executor helper with duration
 	if typeof(fireproximityprompt) == "function" then
 		pcall(fireproximityprompt, prompt, hold)
 		return
@@ -1226,23 +1560,52 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	end)
 end
 
--- ============================================================================
--- CONTINUOUS 20Hz LOOKAHEAD NAVIGATION CONTROLLER
--- Eliminates waypoint stop-and-go pauses and loop-to-loop MoveTo hijacking.
--- ============================================================================
+function Fn.interactWithWorldTarget(targetObj, part, prompt)
+	local acted = false
+	if prompt and prompt.Parent and prompt.Enabled then
+		Fn.fireProximityPrompt(prompt)
+		acted = true
+	end
+
+	local clickDetector = (targetObj and targetObj:FindFirstChildWhichIsA("ClickDetector", true))
+		or (part and part:FindFirstChildWhichIsA("ClickDetector", true))
+	if clickDetector and typeof(fireclickdetector) == "function" then
+		pcall(fireclickdetector, clickDetector)
+		acted = true
+	end
+
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local touchTransmitter = (targetObj and targetObj:FindFirstChildWhichIsA("TouchTransmitter", true))
+		or (part and part:FindFirstChildWhichIsA("TouchTransmitter", true))
+	if touchTransmitter and root and typeof(firetouchinterest) == "function" then
+		local touchPart = touchTransmitter.Parent
+		if touchPart and touchPart:IsA("BasePart") then
+			pcall(function()
+				firetouchinterest(root, touchPart, 0)
+				task.wait(0.05)
+				firetouchinterest(root, touchPart, 1)
+			end)
+			acted = true
+		end
+	end
+
+	return acted
+end
+
 local Nav = {
 	active = false,
 	owner = "",
 	priority = 0,
 	leaseUntil = 0,
-	goalPos = nil :: Vector3?,
+	goalPos = nil,
 	stopRange = 4,
-	waypoints = {} :: { PathWaypoint },
+	waypoints = {},
 	index = 1,
 	computing = false,
 	lastMoveIssuedAt = 0,
-	lastMoveTarget = nil :: Vector3?,
-	lastProgressPos = nil :: Vector3?,
+	lastMoveTarget = nil,
+	lastProgressPos = nil,
 	lastProgressAt = 0,
 	lastJumpAt = 0,
 	lastRecomputeAt = 0,
@@ -1266,7 +1629,7 @@ function Fn.clearNav()
 	Nav.lastRecomputeAt = 0
 end
 
-function Fn.stopWalk(owner: string?)
+function Fn.stopWalk(owner)
 	if not Nav.active then
 		return
 	end
@@ -1275,7 +1638,7 @@ function Fn.stopWalk(owner: string?)
 	end
 end
 
-local function computeAgentPath(fromPos: Vector3, toPos: Vector3): { PathWaypoint }?
+local function computeAgentPath(fromPos, toPos)
 	local ok, path = pcall(function()
 		return PathfindingService:CreatePath({
 			AgentRadius = 2.4,
@@ -1300,7 +1663,7 @@ local function computeAgentPath(fromPos: Vector3, toPos: Vector3): { PathWaypoin
 	return nil
 end
 
-local function hasClearLineOfSight(character: Model, fromPos: Vector3, toPos: Vector3): boolean
+local function hasClearLineOfSight(character, fromPos, toPos)
 	local delta = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
 	if delta.Magnitude <= 2.5 then
 		return true
@@ -1314,7 +1677,7 @@ local function hasClearLineOfSight(character: Model, fromPos: Vector3, toPos: Ve
 	return hit == nil or not hit.Instance.CanCollide
 end
 
-local function dispatchAsyncPath(gen: number, fromPos: Vector3, toPos: Vector3)
+local function dispatchAsyncPath(gen, fromPos, toPos)
 	if Nav.computing then
 		return
 	end
@@ -1328,7 +1691,6 @@ local function dispatchAsyncPath(gen: number, fromPos: Vector3, toPos: Vector3)
 		Nav.lastRecomputeAt = os.clock()
 		if wps and #wps > 0 then
 			Nav.waypoints = wps
-			-- Skip first node if it's right on top of the character so we never step backward
 			local startIdx = 1
 			if #wps > 1 then
 				local d1 = (Vector3.new(wps[1].Position.X, 0, wps[1].Position.Z) - Vector3.new(fromPos.X, 0, fromPos.Z)).Magnitude
@@ -1341,12 +1703,10 @@ local function dispatchAsyncPath(gen: number, fromPos: Vector3, toPos: Vector3)
 			table.clear(Nav.waypoints)
 			Nav.index = 1
 		end
-		Nav.lastMoveIssuedAt = 0 -- force immediate MoveTo on next stepper tick
+		Nav.lastMoveIssuedAt = 0
 	end)
 end
 
--- Dedicated 20Hz continuous stepper: chains waypoints ahead of arrival so the
--- humanoid maintains uninterrupted walking velocity without stopping at nodes.
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -1360,7 +1720,7 @@ task.spawn(function()
 
 			local character = LocalPlayer.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			local root = character and character:FindFirstChild("HumanoidRootPart")
 			if not (character and humanoid and root and humanoid.Health > 0) then
 				task.wait(0.08)
 				continue
@@ -1374,7 +1734,6 @@ task.spawn(function()
 				continue
 			end
 
-			-- Stuck detection: only triggers if actually blocked for > 0.9s
 			if Nav.lastProgressPos == nil then
 				Nav.lastProgressPos = root.Position
 				Nav.lastProgressAt = now
@@ -1396,13 +1755,11 @@ task.spawn(function()
 				end
 			end
 
-			local desiredMovePos: Vector3? = nil
+			local desiredMovePos = nil
 
-			-- Direct line-of-sight final approach when close and unobstructed
 			if distToGoal <= 9.5 and hasClearLineOfSight(character, root.Position, goal) then
 				desiredMovePos = goal
 			elseif #Nav.waypoints > 0 and Nav.index <= #Nav.waypoints then
-				-- Lookahead chaining: advance to next waypoint 4.5 studs BEFORE reaching current node
 				while Nav.index < #Nav.waypoints do
 					local wp = Nav.waypoints[Nav.index]
 					local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
@@ -1422,7 +1779,6 @@ task.spawn(function()
 					desiredMovePos = wp.Position
 				end
 			elseif not Nav.computing then
-				-- Fallback direct MoveTo while path computes or if straight line
 				desiredMovePos = goal
 				if now - Nav.lastRecomputeAt >= 1.5 and distToGoal > 9.5 then
 					dispatchAsyncPath(Nav.navGen, root.Position, goal)
@@ -1431,7 +1787,6 @@ task.spawn(function()
 
 			if desiredMovePos then
 				local targetChanged = (Nav.lastMoveTarget == nil) or ((Nav.lastMoveTarget - desiredMovePos).Magnitude > 0.75)
-				-- Re-issue MoveTo every 2.0s so Roblox's 8-second MoveTo timeout never cancels a long walk
 				if targetChanged or (now - Nav.lastMoveIssuedAt >= 2.0) then
 					Nav.lastMoveTarget = desiredMovePos
 					Nav.lastMoveIssuedAt = now
@@ -1443,11 +1798,10 @@ task.spawn(function()
 	end
 end)
 
--- Registers/refreshes a continuous walk target with ownership & priority protection.
-function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?, owner: string?, priority: number?): boolean
+function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not (humanoid and root and humanoid.Health > 0) then
 		return false
 	end
@@ -1464,7 +1818,6 @@ function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?, owner: string?, p
 		return true
 	end
 
-	-- Do not let a lower-priority loop (e.g. UlanCatch) hijack an active station walk
 	if Nav.active and now <= Nav.leaseUntil and Nav.owner ~= reqOwner and Nav.priority > reqPriority then
 		return false
 	end
@@ -1499,15 +1852,7 @@ function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?, owner: string?, p
 	return false
 end
 
--- Blocking pathfinder walk for long multi-step journeys (Sell booth, Fuse station, Santa gifts).
--- Claims top priority (100) in the continuous 20Hz Nav stepper so nothing interrupts it.
-function Fn.walkToPositionBlocking(
-	targetPos: Vector3,
-	stopRange: number,
-	maxSeconds: number,
-	cancelCheck: (() -> boolean)?,
-	onProgress: ((number) -> ())?
-): boolean
+function Fn.walkToPositionBlocking(targetPos, stopRange, maxSeconds, cancelCheck, onProgress)
 	local deadline = os.clock() + maxSeconds
 
 	while isAlive() and os.clock() < deadline do
@@ -1518,7 +1863,7 @@ function Fn.walkToPositionBlocking(
 
 		local character = LocalPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (humanoid and root and humanoid.Health > 0) then
 			task.wait(0.15)
 			continue
@@ -1539,177 +1884,695 @@ function Fn.walkToPositionBlocking(
 	end
 
 	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	Fn.stopWalk("BlockingWalk")
 	return root ~= nil and (root.Position - targetPos).Magnitude <= stopRange
 end
 
-function Fn.collectSantaGifts(): number
-	-- Workspace.SantaGifts (SantaConfig.FOLDER); open via ProximityPrompt hold (HOLD_DURATION 0.4)
-	local folderName = "SantaGifts"
-	if typeof(Mod.SantaConfig) == "table" and typeof(Mod.SantaConfig.FOLDER) == "string" then
-		folderName = Mod.SantaConfig.FOLDER
+function Fn.invokeRemoteByName(remoteName, ...)
+	local args = { ... }
+	if Mod.NetModule and typeof(Mod.NetModule.Invoke) == "function" then
+		local okMod, resMod = pcall(function()
+			return Mod.NetModule:Invoke(remoteName, table.unpack(args))
+		end)
+		if okMod then
+			return true, resMod
+		end
 	end
-	local folder = Workspace:FindFirstChild(folderName)
-	if not folder then
-		-- sometimes nested
-		folder = Workspace:FindFirstChild(folderName, true)
+	local rf = NetFolder:FindFirstChild("RF/" .. remoteName)
+	if rf and rf:IsA("RemoteFunction") then
+		return pcall(rf.InvokeServer, rf, table.unpack(args))
 	end
-	if not folder then
+	local re = NetFolder:FindFirstChild("RE/" .. remoteName)
+	if re and re:IsA("RemoteEvent") then
+		local ok = pcall(function()
+			re:FireServer(table.unpack(args))
+		end)
+		return ok, nil
+	end
+	return false, nil
+end
+
+function Fn.fireRemoteByName(remoteName, ...)
+	local args = { ... }
+	if Mod.NetModule and typeof(Mod.NetModule.RemoteEvent) == "function" then
+		local okMod = pcall(function()
+			Mod.NetModule:RemoteEvent(remoteName):FireServer(table.unpack(args))
+		end)
+		if okMod then
+			return true
+		end
+	end
+	local re = NetFolder:FindFirstChild("RE/" .. remoteName)
+	if re and re:IsA("RemoteEvent") then
+		return pcall(function()
+			re:FireServer(table.unpack(args))
+		end)
+	end
+	return false
+end
+
+function Fn.updateChristmasStatus(detail)
+	if detail then
+		State.christmasStatusLabel = detail
+	end
+	Status.christmas:Set(string.format(
+		"%s | Presents: %d | Rewards: %d",
+		State.christmasStatusLabel,
+		Counts.christmasPresents,
+		Counts.christmasRewards
+	))
+end
+
+local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
+local ChristmasAttemptCounts = setmetatable({}, { __mode = "k" })
+local HookedUlanRemotes = {}
+local HookedSantaFolders = setmetatable({}, { __mode = "k" })
+local SantaWatcherStarted = false
+local SantaWakeSignal = false
+
+function Fn.getSantaGiftsFolder()
+	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+	local folderName = (typeof(santaCfg) == "table" and safeGet(santaCfg, "FOLDER")) or "SantaGifts"
+	return Workspace:FindFirstChild(folderName)
+end
+
+function Fn.isSantaGiftOpened(part)
+	if not part or not part.Parent then
+		return true
+	end
+	if OpenedChristmasRefs[part] then
+		return true
+	end
+	local giftId = part:GetAttribute("GiftId")
+	if giftId ~= nil and LocalPlayer:GetAttribute("SantaGiftOpened_" .. tostring(giftId)) ~= nil then
+		OpenedChristmasRefs[part] = true
+		return true
+	end
+	return false
+end
+
+function Fn.getSantaGiftLandTime(part)
+	local dropAt = part:GetAttribute("DropAt")
+	local fallTime = part:GetAttribute("FallTime")
+	if typeof(dropAt) == "number" and typeof(fallTime) == "number" then
+		return dropAt + fallTime
+	end
+	return 0
+end
+
+function Fn.findChristmasWorldTargets(sessionSkipped)
+	local targets = {}
+	local santaFolder = Fn.getSantaGiftsFolder()
+	if not santaFolder then
+		return targets
+	end
+
+	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+	local lifetime = (typeof(santaCfg) == "table" and safeGet(santaCfg, "LIFETIME")) or 45
+	local now = Workspace:GetServerTimeNow()
+
+	for _, child in ipairs(santaFolder:GetChildren()) do
+		if child:IsA("BasePart") and (not sessionSkipped or not sessionSkipped[child]) and not Fn.isSantaGiftOpened(child) then
+			local landTime = Fn.getSantaGiftLandTime(child)
+			if landTime == 0 or now < landTime + lifetime + 2 then
+				local prompt = child:FindFirstChildOfClass("ProximityPrompt") or child:FindFirstChildWhichIsA("ProximityPrompt", true)
+				table.insert(targets, {
+					obj = child,
+					part = child,
+					prompt = prompt,
+					landTime = landTime,
+					kind = "present",
+				})
+			end
+		end
+	end
+
+	return targets
+end
+
+function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
+	local deadline = os.clock() + (maxTime or 25)
+	local lastCheckTime = os.clock()
+	local lastPos = nil
+	local strafeSign = 1
+
+	while os.clock() < deadline do
+		if not isAlive() or not State.autoChristmasWorldEnabled then
+			break
+		end
+		if not targetPart or not targetPart.Parent or Fn.isSantaGiftOpened(targetPart) then
+			break
+		end
+
+		local character = LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (root and humanoid and humanoid.Health > 0) then
+			break
+		end
+
+		local goal = targetPart.Position
+		local flatDelta = (goal - root.Position) * Vector3.new(1, 0, 1)
+		local dist = flatDelta.Magnitude
+
+		if dist <= stopRange then
+			humanoid:MoveTo(root.Position)
+			return true
+		end
+
+		if not lastPos then
+			lastPos = root.Position
+		end
+
+		if os.clock() - lastCheckTime >= 0.65 then
+			local moved = ((root.Position - lastPos) * Vector3.new(1, 0, 1)).Magnitude
+			lastPos = root.Position
+			lastCheckTime = os.clock()
+			if moved < 1.2 then
+				humanoid.Jump = true
+				local side = Vector3.new(-flatDelta.Z, 0, flatDelta.X)
+				if side.Magnitude > 0.01 then
+					side = side.Unit * (4 * strafeSign)
+					strafeSign = -strafeSign
+					humanoid:MoveTo(root.Position + side)
+					task.wait(0.18)
+				end
+			end
+		end
+
+		humanoid:MoveTo(goal)
+		if Fn.updateChristmasStatus then
+			Fn.updateChristmasStatus(string.format("Walking to present (%d studs)...", math.floor(dist)))
+		end
+		task.wait(0.1)
+	end
+
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if root and humanoid then
+		humanoid:MoveTo(root.Position)
+	end
+	return false
+end
+
+function Fn.triggerSantaPrompt(part, prompt, attempt)
+	if not part or not part.Parent or Fn.isSantaGiftOpened(part) then
+		return false
+	end
+	if not prompt or not prompt.Parent then
+		prompt = part:FindFirstChildOfClass("ProximityPrompt") or part:FindFirstChildWhichIsA("ProximityPrompt", true)
+	end
+	if not prompt or not prompt.Parent then
+		return false
+	end
+
+	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+	local holdDur = (typeof(santaCfg) == "table" and safeGet(santaCfg, "HOLD_DURATION")) or prompt.HoldDuration or 0.4
+
+	pcall(function()
+		prompt.Enabled = true
+		prompt.RequiresLineOfSight = false
+	end)
+
+	if attempt == 1 and typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		task.wait(0.15)
+		if Fn.isSantaGiftOpened(part) then
+			return true
+		end
+	end
+
+	pcall(function()
+		prompt:InputHoldBegin()
+	end)
+	task.wait(holdDur + 0.16)
+	pcall(function()
+		prompt:InputHoldEnd()
+	end)
+
+	return true
+end
+
+function Fn.collectChristmasWorldTargets()
+	if State.christmasBusy then
 		return 0
 	end
 	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not (root and humanoid and humanoid.Health > 0) then
 		return 0
 	end
+
+	local sessionSkipped = {}
+	if #Fn.findChristmasWorldTargets(sessionSkipped) == 0 then
+		return 0
+	end
+
+	State.christmasBusy = true
 	local collected = 0
-	local gifts = folder:GetChildren()
-	table.sort(gifts, function(a, b)
-		local pa = a:IsA("BasePart") and a or a:FindFirstChildWhichIsA("BasePart", true)
-		local pb = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
-		if not pa or not pb then
-			return false
+
+	pcall(function()
+		if OnPullUpBar and OnPullUpBar.Value and Mod.StopTraining then
+			Mod.StopTraining:FireServer()
+			task.wait(0.45)
 		end
-		return (root.Position - pa.Position).Magnitude < (root.Position - pb.Position).Magnitude
-	end)
-	for _, gift in ipairs(gifts) do
-		if not isAlive() or not State.autoSantaGiftsEnabled then
-			break
-		end
-		local giftId = gift:GetAttribute("GiftId")
-		if giftId ~= nil then
-			local openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
-			if LocalPlayer:GetAttribute(openedKey) ~= nil then
+
+		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+		local actDist = (typeof(santaCfg) == "table" and safeGet(santaCfg, "ACTIVATION_DISTANCE")) or 11
+		local stopRange = math.max(4.5, actDist - 4.5)
+
+		while isAlive() and State.autoChristmasWorldEnabled do
+			character = LocalPlayer.Character
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not root then
+				break
+			end
+
+			local targets = Fn.findChristmasWorldTargets(sessionSkipped)
+			if #targets == 0 then
+				break
+			end
+
+			local now = Workspace:GetServerTimeNow()
+			table.sort(targets, function(a, b)
+				local aReady = now >= a.landTime
+				local bReady = now >= b.landTime
+				if aReady ~= bReady then
+					return aReady
+				end
+				return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
+			end)
+
+			local target = targets[1]
+			local dist = ((root.Position - target.part.Position) * Vector3.new(1, 0, 1)).Magnitude
+
+			if dist > stopRange then
+				local walkMax = math.clamp(dist / 10 + 12, 14, 45)
+				Fn.walkToSantaTarget(target.part, stopRange, walkMax)
+			end
+
+			if not isAlive() or not State.autoChristmasWorldEnabled then
+				break
+			end
+			if not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 				continue
 			end
-		end
-		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
-		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if not prompt and part then
-			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
-		end
-		if part then
-			local dist = (root.Position - part.Position).Magnitude
-			if dist > 8.5 then
-				local walkMax = math.clamp(dist / 10 + 8, 10, 32)
-				Fn.walkToPositionBlocking(part.Position, 8, walkMax, function()
-					return not State.autoSantaGiftsEnabled
-				end)
-				root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
-				if not root then
+
+			local waitUntil = target.landTime + 0.15
+			while isAlive() and State.autoChristmasWorldEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
+				local remFall = waitUntil - Workspace:GetServerTimeNow()
+				if remFall <= 0 then
 					break
 				end
+				if Fn.updateChristmasStatus then
+					Fn.updateChristmasStatus(string.format("Waiting for present to land (%.1fs)...", remFall))
+				end
+				task.wait(math.min(0.2, remFall))
 			end
-		end
-		if prompt and prompt.Enabled then
-			Fn.fireProximityPrompt(prompt)
-			collected += 1
-			task.wait(0.35)
-		elseif part then
-			-- fallback: any prompt under gift after move
-			for _, d in ipairs(gift:GetDescendants()) do
-				if d:IsA("ProximityPrompt") then
-					Fn.fireProximityPrompt(d)
+
+			character = LocalPlayer.Character
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+				continue
+			end
+
+			if (root.Position - target.part.Position).Magnitude <= actDist + 2.0 then
+				for attempt = 1, 3 do
+					if not isAlive() or not State.autoChristmasWorldEnabled or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+						break
+					end
+					if Fn.updateChristmasStatus then
+						Fn.updateChristmasStatus("Opening present...")
+					end
+					Fn.triggerSantaPrompt(target.part, target.prompt, attempt)
+					task.wait(0.2)
+					if Fn.isSantaGiftOpened(target.part) then
+						break
+					end
+				end
+
+				if Fn.isSantaGiftOpened(target.part) then
 					collected += 1
-					task.wait(0.35)
-					break
+					Counts.christmasPresents += 1
+					if Fn.updateChristmasStatus then
+						Fn.updateChristmasStatus("Opened present!")
+					end
+				else
+					sessionSkipped[target.part] = true
 				end
+			else
+				sessionSkipped[target.part] = true
 			end
 		end
-	end
+	end)
+
+	State.christmasBusy = false
 	return collected
 end
 
-function Fn.catchUlanDrops(): number
-	-- UlanCatch is a RemoteEvent taking drop Id (number/string), not a part
-	local catchName = "UlanCatch"
-	local getName = "UlanGetDrops"
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
-	if typeof(def) == "table" then
-		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
-			catchName = def.Catch.Name
-		end
-		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
-			getName = def.GetDrops.Name
-		end
+function Fn.bindSantaFolder(folder)
+	if not folder or HookedSantaFolders[folder] then
+		return
 	end
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not root then
-		return 0
-	end
-	local caught = 0
-	local nearestPos: Vector3? = nil
-	local nearestDist = math.huge
-	local ok, drops = pcall(function()
-		return Mod.NetModule:Invoke(getName)
+	HookedSantaFolders[folder] = true
+	trackConnection(folder.ChildAdded, function()
+		SantaWakeSignal = true
 	end)
-	if ok and typeof(drops) == "table" then
-		for _, drop in pairs(drops) do
-			if not isAlive() or not State.autoUlanCatchEnabled then
-				break
-			end
-			local id = nil
-			local pos = nil
-			if typeof(drop) == "table" then
-				id = drop.Id or drop.id or drop.DropId
-				pos = drop.Position or drop.Pos or drop.Land or drop.LandPos
-			else
-				id = drop
-			end
-			if id ~= nil then
-				if typeof(pos) == "Vector3" then
-					local d = (root.Position - pos).Magnitude
-					if d > 16 then
-						if d < nearestDist then
-							nearestDist = d
-							nearestPos = pos
-						end
-						continue
+end
+
+function Fn.startSantaWatcher()
+	local folder = Fn.getSantaGiftsFolder()
+	if folder then
+		Fn.bindSantaFolder(folder)
+	end
+	if SantaWatcherStarted then
+		return
+	end
+	SantaWatcherStarted = true
+
+	trackConnection(Workspace.ChildAdded, function(child)
+		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
+		local folderName = (typeof(santaCfg) == "table" and safeGet(santaCfg, "FOLDER")) or "SantaGifts"
+		if child.Name == folderName then
+			Fn.bindSantaFolder(child)
+			SantaWakeSignal = true
+		end
+	end)
+
+	task.spawn(function()
+		while isAlive() do
+			pcall(function()
+				local f = Fn.getSantaGiftsFolder()
+				if f then
+					Fn.bindSantaFolder(f)
+				end
+				if State.autoChristmasWorldEnabled and not State.christmasBusy and isAlive() then
+					if SantaWakeSignal or #Fn.findChristmasWorldTargets() > 0 then
+						SantaWakeSignal = false
+						Fn.collectChristmasWorldTargets()
 					end
 				end
-				pcall(function()
-					Mod.NetModule:RemoteEvent(catchName):FireServer(id)
-				end)
-				caught += 1
-				task.wait(0.05)
+			end)
+			task.wait(0.35)
+		end
+		SantaWatcherStarted = false
+	end)
+
+function Fn.discoverChristmasRemotes()
+	return cacheGet("christmasRemotes", 15.0, function()
+		local info = {
+			simbangStatus = "SimbangGabiStatus",
+			simbangClaim = "SimbangGabiClaim",
+			aguinaldoClaim = {},
+			carolerRemotes = {},
+			genericClaims = {},
+		}
+
+		for _, child in ipairs(NetFolder:GetChildren()) do
+			local stripped = child.Name:gsub("^R[FE]/", "")
+			local lower = string.lower(stripped)
+			if lower:find("simbang") then
+				if lower:find("status") or lower:find("get") then
+					info.simbangStatus = stripped
+				elseif lower:find("claim") then
+					info.simbangClaim = stripped
+				end
+			elseif lower:find("aguinaldo") or lower:find("pamasko") then
+				if not lower:find("status") and not lower:find("get") then
+					addUniqueString(info.aguinaldoClaim, stripped)
+				end
+			elseif lower:find("carol") then
+				if not lower:find("status") and not lower:find("get") then
+					addUniqueString(info.carolerRemotes, stripped)
+				end
+			elseif (lower:find("christmas") or lower:find("xmas") or lower:find("santa") or lower:find("pasko") or lower:find("advent"))
+				and (lower:find("claim") or lower:find("redeem") or lower:find("open")) then
+				addUniqueString(info.genericClaims, stripped)
+			end
+		end
+
+		return info
+	end)
+end
+
+local ULAN_TIER_PRIORITY = {
+	Bahaghari = 1,
+	Regalo = 2,
+	Ginto = 3,
+	Pilak = 4,
+	Balut = 5,
+}
+
+local function getUlanConfigValues()
+	local cfg = Mod.UlanNgBalutConfig
+	if not cfg then
+		local ok, mod = pcall(function()
+			local shared = ReplicatedStorage:FindFirstChild("Shared")
+			local configs = shared and shared:FindFirstChild("Configs")
+			local events = configs and configs:FindFirstChild("Events")
+			local target = events and events:FindFirstChild("UlanNgBalutConfig")
+			return target and require(target) or nil
+		end)
+		if ok and typeof(mod) == "table" then
+			Mod.UlanNgBalutConfig = mod
+			cfg = mod
+		end
+	end
+	local pickupRadius = (typeof(cfg) == "table" and safeGet(cfg, "PICKUP_RADIUS")) or 7
+	local lifetime = (typeof(cfg) == "table" and safeGet(cfg, "LIFETIME")) or 16
+	return pickupRadius, lifetime
+end
+
+local function registerUlanDrop(id, pos, tierId, landsAt)
+	if id == nil or typeof(pos) ~= "Vector3" then
+		return
+	end
+	local _, lifetime = getUlanConfigValues()
+	local now = Workspace:GetServerTimeNow()
+	local landTs = if typeof(landsAt) == "number" then landsAt else now
+	local goneTs = landTs + lifetime
+	if now >= goneTs then
+		return
+	end
+
+	local key = tostring(id)
+	local existing = ActiveUlanDrops[key]
+	if existing then
+		existing.pos = pos
+		existing.tierId = tierId or existing.tierId
+		existing.landsAt = landTs
+		existing.goneAt = goneTs
+	else
+		ActiveUlanDrops[key] = {
+			rawId = id,
+			pos = pos,
+			tierId = tostring(tierId or "Balut"),
+			landsAt = landTs,
+			goneAt = goneTs,
+			lastAsk = 0,
+			askCount = 0,
+		}
+	end
+end
+
+local function removeUlanDropById(id)
+	if id == nil then
+		return
+	end
+	ActiveUlanDrops[tostring(id)] = nil
+end
+
+local function isUlanEventRunning()
+	local activeEvents = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	return activeEvents ~= nil and activeEvents:FindFirstChild("UlanNgBalut") ~= nil
+end
+
+local function fireOrInvokeNet(remoteName, ...)
+	if not remoteName or remoteName == "" then
+		return false, nil
+	end
+	local rf = NetFolder:FindFirstChild("RF/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
+	if rf and rf:IsA("RemoteFunction") then
+		return pcall(rf.InvokeServer, rf, ...)
+	end
+	local re = NetFolder:FindFirstChild("RE/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
+	if re and re:IsA("RemoteEvent") then
+		local ok, err = pcall(re.FireServer, re, ...)
+		return ok, err
+	end
+	return false, nil
+end
+
+local function discoverUlanRemotes()
+	return cacheGet("ulanRemotes", 15.0, function()
+		local info = {
+			catch = "UlanCatch",
+			getDrops = "UlanGetDrops",
+			drop = "UlanDrop",
+			caught = "UlanCaught",
+		}
+
+		local def = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "UlanNgBalut")
+		if typeof(def) == "table" then
+			local cDef = safeGet(def, "Catch")
+			local gDef = safeGet(def, "GetDrops")
+			local dDef = safeGet(def, "Drop")
+			local rDef = safeGet(def, "Caught")
+			if typeof(cDef) == "table" and cDef.Name then info.catch = cDef.Name end
+			if typeof(gDef) == "table" and gDef.Name then info.getDrops = gDef.Name end
+			if typeof(dDef) == "table" and dDef.Name then info.drop = dDef.Name end
+			if typeof(rDef) == "table" and rDef.Name then info.caught = rDef.Name end
+		end
+
+		return info
+	end)
+end
+
+local function setupUlanListeners()
+	local rem = discoverUlanRemotes()
+	local dropEv = NetFolder:FindFirstChild("RE/" .. rem.drop) or NetFolder:FindFirstChild(rem.drop)
+	if dropEv and dropEv:IsA("RemoteEvent") and not HookedUlanRemotes[dropEv] then
+		HookedUlanRemotes[dropEv] = true
+		trackConnection(dropEv.OnClientEvent, function(id, pos, tierId, landsAt)
+			registerUlanDrop(id, pos, tierId, landsAt)
+		end)
+	end
+
+	local caughtEv = NetFolder:FindFirstChild("RE/" .. rem.caught) or NetFolder:FindFirstChild(rem.caught)
+	if caughtEv and caughtEv:IsA("RemoteEvent") and not HookedUlanRemotes[caughtEv] then
+		HookedUlanRemotes[caughtEv] = true
+		trackConnection(caughtEv.OnClientEvent, function(id)
+			removeUlanDropById(id)
+		end)
+	end
+end
+
+Fn.setupUlanListeners = setupUlanListeners
+
+function Fn.catchUlanDrops()
+	if not State.autoUlanCatchEnabled or not isAlive() then
+		return 0
+	end
+
+	setupUlanListeners()
+
+	if not isUlanEventRunning() then
+		table.clear(ActiveUlanDrops)
+		return 0
+	end
+
+	local rem = discoverUlanRemotes()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (humanoid and root) then
+		return 0
+	end
+
+	local now = Workspace:GetServerTimeNow()
+	local hasAny = false
+	for k, drop in pairs(ActiveUlanDrops) do
+		if typeof(drop) ~= "table" or (drop.goneAt and now >= drop.goneAt) then
+			ActiveUlanDrops[k] = nil
+		else
+			hasAny = true
+		end
+	end
+
+	local pollInterval = if hasAny then 2.0 else 0.75
+	if os.clock() - (Timers.ulanPoll or 0) >= pollInterval then
+		Timers.ulanPoll = os.clock()
+		local ok, drops = fireOrInvokeNet(rem.getDrops)
+		if ok and typeof(drops) == "table" then
+			local validKeys = {}
+			for _, tuple in ipairs(drops) do
+				if typeof(tuple) == "table" and tuple[1] ~= nil and typeof(tuple[2]) == "Vector3" then
+					validKeys[tostring(tuple[1])] = true
+					registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
+				end
+			end
+			for k in pairs(ActiveUlanDrops) do
+				if not validKeys[k] then
+					ActiveUlanDrops[k] = nil
+				end
 			end
 		end
 	end
-	local primaryRoutineBusy = State.petStationBusy
-		or Fn.isThrowPhaseActive()
-		or Fn.isBenchPhaseActive()
-		or Fn.isRollPhaseActive()
-		or (Fn.isNightVendorActive() and State.vendorBusy)
-		or Fn.isLiveEventOverrideActive()
-	if caught == 0 and nearestPos and not primaryRoutineBusy then
-		if OnPullUpBar.Value then
-			Mod.StopTraining:FireServer()
-		else
-			Fn.stepWalkTo(nearestPos, 11, "UlanCatch", 20)
+
+	local pickupRadius = getUlanConfigValues()
+	local serverRadius = (typeof(Mod.UlanNgBalutConfig) == "table" and safeGet(Mod.UlanNgBalutConfig, "SERVER_RADIUS")) or 18
+	local catchRadius = math.max(pickupRadius, serverRadius - 2)
+
+	now = Workspace:GetServerTimeNow()
+	local clk = os.clock()
+	local caught = 0
+	local bestDrop = nil
+	local bestScore = math.huge
+
+	for k, drop in pairs(ActiveUlanDrops) do
+		if now >= drop.goneAt then
+			ActiveUlanDrops[k] = nil
+			continue
+		end
+
+		local flatDist = ((root.Position - drop.pos) * Vector3.new(1, 0, 1)).Magnitude
+		local yDiff = math.abs(root.Position.Y - drop.pos.Y)
+		local priority = UlanTierPriority[tostring(drop.tierId)] or 5
+		local score = flatDist + (priority * 8)
+
+		if score < bestScore then
+			bestScore = score
+			bestDrop = drop
+		end
+
+		-- Trigger catch as soon as the balut lands (with small network lead) and we are within SERVER_RADIUS
+		if now >= (drop.landsAt - 0.1) and flatDist <= catchRadius and yDiff < 16 then
+			if clk - (drop.lastAsk or 0) >= 0.25 then
+				drop.lastAsk = clk
+				drop.askCount = (drop.askCount or 0) + 1
+				fireOrInvokeNet(rem.catch, drop.rawId)
+				caught += 1
+				Counts.ulanCaught = (Counts.ulanCaught or 0) + 1
+				if drop.askCount >= 4 then
+					ActiveUlanDrops[k] = nil
+				end
+			end
 		end
 	end
+
+	-- Walk directly to the highest-priority / closest drop even while it is still falling
+	if bestDrop and typeof(bestDrop.pos) == "Vector3" then
+		local flatDist = ((root.Position - bestDrop.pos) * Vector3.new(1, 0, 1)).Magnitude
+		if flatDist > (pickupRadius * 0.65) then
+			if humanoid.Sit then
+				humanoid.Sit = false
+			end
+			humanoid:MoveTo(Vector3.new(bestDrop.pos.X, root.Position.Y, bestDrop.pos.Z))
+		end
+	end
+
 	return caught
 end
 
-function Fn.claimFreeGiftsReady(): number
+function Fn.claimFreeGiftsReady()
 	local claimed = 0
 	local statusName = "FreeGiftsGetStatus"
 	local spinName = "FreeGiftsSpin"
-	local fg = Mod.RemoteConfig and Mod.RemoteConfig.FreeGifts
+	local fg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "FreeGifts")
 	if typeof(fg) == "table" then
-		if typeof(fg.GetStatus) == "table" and typeof(fg.GetStatus.Name) == "string" then
-			statusName = fg.GetStatus.Name
+		local st = safeGet(fg, "GetStatus")
+		local sp = safeGet(fg, "Spin")
+		if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
+			statusName = safeGet(st, "Name")
 		end
-		if typeof(fg.Spin) == "table" and typeof(fg.Spin.Name) == "string" then
-			spinName = fg.Spin.Name
+		if typeof(sp) == "table" and typeof(safeGet(sp, "Name")) == "string" then
+			spinName = safeGet(sp, "Name")
 		end
 	end
-	local ok, status = pcall(function()
-		return Mod.NetModule:Invoke(statusName)
-	end)
+	local ok, status = Fn.invokeRemoteByName(statusName)
 	if not ok or typeof(status) ~= "table" then
 		return 0
 	end
@@ -1729,32 +2592,22 @@ function Fn.claimFreeGiftsReady(): number
 		end
 		local idx = if typeof(tierIdx) == "number" then tierIdx else tonumber(tierIdx)
 		if remaining <= 0 and idx then
-			local spinOk = pcall(function()
-				Mod.NetModule:Invoke(spinName, idx)
-			end)
+			local spinOk = Fn.invokeRemoteByName(spinName, idx)
 			if spinOk then
 				claimed += 1
-				task.wait(0.4)
+				task.wait(0.35)
 			end
 		end
 	end
 	return claimed
 end
 
-
-
-function Fn.claimDailyReward(): boolean
-	local ok, status = pcall(function()
-		return Mod.NetModule:Invoke("GetDailyRewardsStatus")
-	end)
+function Fn.claimDailyReward()
+	local ok, status = Fn.invokeRemoteByName("GetDailyRewardsStatus")
 	if not ok or typeof(status) ~= "table" then
 		return false
 	end
-	local can = status.CanClaim == true or status.Ready == true or status.Claimable == true
-	if status.Available == true then
-		can = true
-	end
-	-- some shapes use ClaimedToday false + streak
+	local can = status.CanClaim == true or status.Ready == true or status.Claimable == true or status.Available == true
 	if status.ClaimedToday == false and status.Claimed ~= true then
 		can = true
 	end
@@ -1762,18 +2615,14 @@ function Fn.claimDailyReward(): boolean
 		can = true
 	end
 	if can then
-		local ok2 = pcall(function()
-			Mod.NetModule:Invoke("ClaimDailyReward")
-		end)
+		local ok2 = Fn.invokeRemoteByName("ClaimDailyReward")
 		return ok2
 	end
 	return false
 end
 
-function Fn.claimOfflineEarnings(): boolean
-	local ok, status = pcall(function()
-		return Mod.NetModule:Invoke("GetOfflineEarningsStatus")
-	end)
+function Fn.claimOfflineEarnings()
+	local ok, status = Fn.invokeRemoteByName("GetOfflineEarningsStatus")
 	if not ok or typeof(status) ~= "table" then
 		return false
 	end
@@ -1784,58 +2633,17 @@ function Fn.claimOfflineEarnings(): boolean
 	if status.CanClaim == false then
 		return false
 	end
-	local ok2 = pcall(function()
-		Mod.NetModule:Invoke("ClaimOfflineEarnings")
-	end)
+	local ok2 = Fn.invokeRemoteByName("ClaimOfflineEarnings")
 	return ok2
 end
 
-function Fn.claimLeaveReward(): boolean
-	pcall(function()
-		Mod.NetModule:Invoke("RequestLeaveReward")
-	end)
-	local ok = pcall(function()
-		Mod.NetModule:Invoke("ClaimLeaveReward")
-	end)
-	return ok
-end
-
-function Fn.claimSimbangGabi(): boolean
-	local ok, status = pcall(function()
-		return Mod.NetModule:Invoke("SimbangGabiStatus")
-	end)
-	if ok and typeof(status) == "table" then
-		if status.CanClaim == false or status.Ready == false then
-			return false
-		end
-	end
-	local ok2 = pcall(function()
-		Mod.NetModule:Invoke("SimbangGabiClaim")
-	end)
-	return ok2
-end
-
-function Fn.claimPaskoAguinaldo(): boolean
-	local ok = pcall(function()
-		Mod.NetModule:Invoke("PaskoAguinaldo")
-	end)
-	return ok
-end
-
-
-
-function Fn.claimAnimalIndex(): number
+function Fn.claimAnimalIndex()
 	local claimed = 0
-	-- Prefer claim-all
-	local okAll, resAll = pcall(function()
-		return Mod.NetModule:Invoke("ClaimAllAnimalRewards")
-	end)
+	local okAll, resAll = Fn.invokeRemoteByName("ClaimAllAnimalRewards")
 	if okAll and resAll ~= false then
 		claimed += 1
 	end
-	local okSt, status = pcall(function()
-		return Mod.NetModule:Invoke("GetIndexStatus")
-	end)
+	local okSt, status = Fn.invokeRemoteByName("GetIndexStatus")
 	if okSt and typeof(status) == "table" then
 		local list = status.Claimable or status.Ready or status.Animals or status.Rewards or status
 		if typeof(list) == "table" then
@@ -1852,9 +2660,7 @@ function Fn.claimAnimalIndex(): number
 					id = entry.Id or entry.Name or entry.Animal or key
 				end
 				if can then
-					local ok = pcall(function()
-						Mod.NetModule:Invoke("ClaimAnimalReward", id)
-					end)
+					local ok = Fn.invokeRemoteByName("ClaimAnimalReward", id)
 					if ok then
 						claimed += 1
 						task.wait(0.15)
@@ -1866,132 +2672,83 @@ function Fn.claimAnimalIndex(): number
 	return claimed
 end
 
-function Fn.setLuckyThrow(enabled: boolean)
-	pcall(function()
-		Mod.NetModule:RemoteEvent("SetLuckyThrow"):FireServer(enabled == true)
-	end)
+function Fn.setLuckyThrow(enabled)
+	Fn.fireRemoteByName("SetLuckyThrow", enabled == true)
 end
 
 function Fn.ensureLuckyThrowOn()
 	if not State.autoLuckyThrowEnabled then
 		return
 	end
-	-- Only useful if player has LuckyThrows5 / LuckyThrows50 charges (game-tracked)
-	local charges = 0
-	pcall(function()
-		local pd = LocalPlayer:FindFirstChild("PlayerData")
-		-- attributes may be on player
-		local a50 = LocalPlayer:GetAttribute("LuckyThrows50")
-		local a5 = LocalPlayer:GetAttribute("LuckyThrows5")
-		if typeof(a50) == "number" then charges += a50 end
-		if typeof(a5) == "number" then charges += a5 end
-	end)
 	if LocalPlayer:GetAttribute("LuckyThrowOn") ~= true then
 		Fn.setLuckyThrow(true)
 	end
 end
 
-function Fn.claimGroupRewards(): boolean
-	local ok, status = pcall(function()
-		return Mod.NetModule:Invoke("GetStatus")
-	end)
-	-- Group rewards GetStatus name may collide; try RemoteConfig path
-	local gr = Mod.RemoteConfig and Mod.RemoteConfig.GroupRewards
-	if typeof(gr) == "table" and typeof(gr.GetStatus) == "table" then
-		ok, status = pcall(function()
-			return Mod.NetModule:Invoke(gr.GetStatus.Name)
-		end)
+function Fn.claimGroupRewards()
+	local statusName = "GetStatus"
+	local claimName = "ClaimReward"
+	local gr = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "GroupRewards")
+	if typeof(gr) == "table" then
+		local st = safeGet(gr, "GetStatus")
+		local cl = safeGet(gr, "ClaimReward")
+		if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
+			statusName = safeGet(st, "Name")
+		end
+		if typeof(cl) == "table" and typeof(safeGet(cl, "Name")) == "string" then
+			claimName = safeGet(cl, "Name")
+		end
 	end
+	local ok = Fn.invokeRemoteByName(statusName)
 	if not ok then
 		return false
 	end
-	local claimName = "ClaimReward"
-	if typeof(gr) == "table" and typeof(gr.ClaimReward) == "table" and typeof(gr.ClaimReward.Name) == "string" then
-		claimName = gr.ClaimReward.Name
-	end
-	local ok2 = pcall(function()
-		Mod.NetModule:Invoke(claimName)
-	end)
+	local ok2 = Fn.invokeRemoteByName(claimName)
 	return ok2
 end
 
-function Fn.redeemCode(code: string): boolean
+function Fn.redeemCode(code)
 	if typeof(code) ~= "string" or code == "" then
 		return false
 	end
-	local ok, res = pcall(function()
-		return Mod.NetModule:Invoke("RedeemCode", code)
-	end)
+	local ok, res = Fn.invokeRemoteByName("RedeemCode", code)
 	return ok and res ~= false
 end
 
-
-function Fn.getAreaPower(areaName: string): number?
-	if typeof(areaName) ~= "string" then
-		return nil
-	end
-	return Data.AREA_POWER[areaName]
-end
-
-function Fn.applyThrowPowerForArea()
-	if typeof(Mod.ThrowPowerChoice) ~= "table" or typeof(Mod.ThrowPowerChoice.Set) ~= "function" then
-		return
-	end
-	if not State.autoAreaPowerEnabled or State.targetThrowArea == "Max Power" or State.areaPowerMode == "Max Power" then
-		pcall(function()
-			Mod.ThrowPowerChoice.Set(nil)
-		end)
-		return
-	end
-	local need = Fn.getAreaPower(State.targetThrowArea)
-	if typeof(need) ~= "number" then
-		pcall(function()
-			Mod.ThrowPowerChoice.Set(nil)
-		end)
-		return
-	end
-	local maxPower = 0
-	pcall(function()
-		maxPower = Mod.ThrowPowerChoice.GetMax() or 0
-	end)
-	if maxPower > 0 and maxPower < need then
-		pcall(function()
-			Mod.ThrowPowerChoice.Set(nil)
-		end)
-		return
-	end
-	local target = if maxPower > 0 then math.min(need, maxPower) else need
-	pcall(function()
-		Mod.ThrowPowerChoice.Set(target)
-	end)
-end
-
-function Fn.isSkipActive(): boolean
-	-- Independent toggle: works whenever enabled (not tied only to throw phase)
+function Fn.isSkipActive()
 	return State.skipThrowEnabled == true
 end
 
 function Fn.syncSkipSetting()
 	local shouldSkip = Fn.isSkipActive()
-	if shouldSkip and not State.appliedSkipActive then
-		pcall(function()
-			State.savedSkipSetting = Mod.SkipSetting.IsEnabled()
-		end)
-	end
-	if shouldSkip ~= State.appliedSkipActive then
+	if typeof(Mod.SkipSetting) == "table" then
+		if shouldSkip and not State.appliedSkipActive then
+			pcall(function()
+				if typeof(Mod.SkipSetting.IsEnabled) == "function" then
+					State.savedSkipSetting = Mod.SkipSetting.IsEnabled()
+				end
+			end)
+		end
+		if shouldSkip ~= State.appliedSkipActive then
+			State.appliedSkipActive = shouldSkip
+			Fn.syncThrowSkipTimers(shouldSkip)
+			pcall(function()
+				if typeof(Mod.SkipSetting.SetEnabled) == "function" then
+					if shouldSkip then
+						Mod.SkipSetting.SetEnabled(true)
+					else
+						Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
+					end
+				end
+			end)
+		end
+	elseif shouldSkip ~= State.appliedSkipActive then
 		State.appliedSkipActive = shouldSkip
 		Fn.syncThrowSkipTimers(shouldSkip)
-		pcall(function()
-			if shouldSkip then
-				Mod.SkipSetting.SetEnabled(true)
-			else
-				Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
-			end
-		end)
 	end
 end
 
-function Fn.getX2Button(): GuiObject?
+function Fn.getX2Button()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	local main = playerGui and playerGui:FindFirstChild("Main")
 	local frames = main and main:FindFirstChild("Frames")
@@ -2002,7 +2759,7 @@ function Fn.getX2Button(): GuiObject?
 	return nil
 end
 
-function Fn.getCash(): number
+function Fn.getCash()
 	local mantissa = LocalPlayer:GetAttribute("CashMantissa")
 	local exponent = LocalPlayer:GetAttribute("CashExponent")
 	if typeof(mantissa) == "number" and typeof(exponent) == "number" then
@@ -2011,32 +2768,33 @@ function Fn.getCash(): number
 	return 0
 end
 
-function Fn.getPlayerLevel(): number
+function Fn.getPlayerLevel()
 	local lv = PlayerData:FindFirstChild("Level")
-	return if lv and lv:IsA("ValueBase") then (lv :: any).Value else 1
+	return if lv and lv:IsA("ValueBase") then lv.Value else 1
 end
 
-function Fn.getPlayerRebirths(): number
+function Fn.getPlayerRebirths()
 	local rb = PlayerData:FindFirstChild("Rebirths")
-	return if rb and rb:IsA("ValueBase") then (rb :: any).Value else 0
+	return if rb and rb:IsA("ValueBase") then rb.Value else 0
 end
 
-function Fn.getPullUpBarLevel(): number
+function Fn.getPullUpBarLevel()
 	local level = PlayerData:FindFirstChild("PullUpBarLevel")
-	return if level then level.Value else 0
+	return if level and level:IsA("ValueBase") then level.Value else 0
 end
 
-function Fn.getCurrentBenchXpPerSec(): number
+function Fn.getCurrentBenchXpPerSec()
 	local level = Fn.getPullUpBarLevel()
-	local levelCfg = Mod.PullUpBarConfig.Levels[level]
-	local baseXp = (levelCfg and levelCfg.XpPerSecond) or 0
+	local levels = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "Levels")
+	local levelCfg = typeof(levels) == "table" and safeGet(levels, level)
+	local baseXp = (typeof(levelCfg) == "table" and safeGet(levelCfg, "XpPerSecond")) or 0
 	if PullUpBarX2Active.Value then
 		return baseXp * Data.X2_MULTIPLIER
 	end
 	return baseXp
 end
 
-function Fn.getX2TelemetryLabel(): string
+function Fn.getX2TelemetryLabel()
 	if not OnPullUpBar.Value then
 		return if Fn.isAuto2xActive() then "2x: Armed" else "2x: Idle"
 	end
@@ -2060,43 +2818,6 @@ function Fn.getX2TelemetryLabel(): string
 	return "2x: Waiting"
 end
 
-function Fn.getThrowPrediction(): (string?, number?)
-	if typeof(Mod.ThrowConfig) ~= "table" then
-		return nil, nil
-	end
-	local power = 0
-	if typeof(Mod.ThrowPowerChoice) == "table" then
-		if typeof(Mod.ThrowPowerChoice.Get) == "function" then
-			local ok, val = pcall(Mod.ThrowPowerChoice.Get)
-			if ok and typeof(val) == "number" then
-				power = val
-			end
-		end
-		if power <= 0 and typeof(Mod.ThrowPowerChoice.GetMax) == "function" then
-			local okMax, maxVal = pcall(Mod.ThrowPowerChoice.GetMax)
-			if okMax and typeof(maxVal) == "number" then
-				power = maxVal
-			end
-		end
-	end
-	if power <= 0 then
-		for _, key in ipairs({ "ThrowPower", "Power", "Strength" }) do
-			local v = PlayerData:FindFirstChild(key)
-			if v and v:IsA("ValueBase") and typeof((v :: any).Value) == "number" then
-				power = (v :: any).Value
-				break
-			end
-		end
-	end
-	local okDist, landingStuds = pcall(Mod.ThrowConfig.GetLandingDistance, power, Data.PERFECT_SECTION)
-	local okArea, areaName = pcall(Mod.ThrowConfig.GetReachedArea, power)
-	local okLuck, luckMult = pcall(Mod.ThrowConfig.GetLuck, if okDist then landingStuds else 0)
-	if okArea and typeof(areaName) == "string" then
-		return areaName, if okLuck and typeof(luckMult) == "number" then luckMult else nil
-	end
-	return nil, nil
-end
-
 function Fn.updateOverviewStatus()
 	local worldTag = if Fn.isNightActive() then "Night" else "Day"
 	local activeEv = Fn.getActiveLiveEvent()
@@ -2105,12 +2826,14 @@ function Fn.updateOverviewStatus()
 	end
 
 	local routine = "Idle"
-	if Fn.isLiveEventOverrideActive() then
+	if State.christmasBusy then
+		routine = "Christmas Presents"
+	elseif Fn.isLiveEventOverrideActive() then
 		routine = "Live Event (" .. tostring(activeEv) .. ")"
 	elseif Fn.isNightVendorActive() and State.vendorBusy then
 		routine = "Night Vendor"
 	elseif Fn.isThrowPhaseActive() then
-		routine = if Fn.isBenchFallbackActive() then "Throw (Bench Fallback)" else "Auto Throw + Skip"
+		routine = if Fn.isBenchFallbackActive() then "Throw (Bench Fallback)" else "Auto Throw"
 	elseif Fn.isRollPhaseActive() then
 		routine = "Auto Roll & Buy"
 	elseif Fn.isBenchPhaseActive() then
@@ -2129,7 +2852,7 @@ function Fn.updateOverviewStatus()
 	))
 end
 
-function Fn.updateAfkStatus(detail: string?)
+function Fn.updateAfkStatus(detail)
 	local stateStr
 	if Fn.isLiveEventOverrideActive() then
 		stateStr = State.pendingEventLabel or ("Event: " .. tostring(Fn.getActiveLiveEvent()))
@@ -2147,7 +2870,7 @@ function Fn.updateAfkStatus(detail: string?)
 	))
 end
 
-function Fn.getBenchTargetPosition(): Vector3?
+function Fn.getBenchTargetPosition()
 	local barMarker = Fn.getPullUpBarMarker()
 	if barMarker then
 		local pos = barMarker.Position
@@ -2176,7 +2899,9 @@ end
 
 function Fn.updateBenchStatus()
 	local benchState
-	if Fn.isLiveEventOverrideActive() then
+	if State.christmasBusy then
+		benchState = "Paused (Christmas)"
+	elseif Fn.isLiveEventOverrideActive() then
 		benchState = "Paused (Live Event)"
 	elseif Fn.isNightOverrideActive() and not Fn.isBenchFallbackActive() then
 		benchState = "Paused (Night)"
@@ -2198,13 +2923,15 @@ function Fn.updateBenchStatus()
 	local upgState = "OFF"
 	if Fn.isBenchUpgradeActive() then
 		local level = Fn.getPullUpBarLevel()
-		if level >= Mod.PullUpBarConfig.MAX_LEVEL then
+		local maxLv = (typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "MAX_LEVEL")) or 19
+		if level >= maxLv then
 			upgState = "MAX"
 		elseif State.benchUpgradePhase then
 			upgState = State.benchUpgradePhase
 		else
-			local nextLevel = Mod.PullUpBarConfig.Levels[level + 1]
-			local cost = nextLevel and nextLevel.UpgradeCost or 0
+			local levels = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "Levels")
+			local nextLevel = typeof(levels) == "table" and safeGet(levels, level + 1)
+			local cost = (typeof(nextLevel) == "table" and safeGet(nextLevel, "UpgradeCost")) or 0
 			local pct = if cost > 0 then math.min(100, math.floor((Fn.getCash() / cost) * 100)) else 100
 			upgState = string.format("Lv %d->%d (%d%%)", level, level + 1, pct)
 		end
@@ -2220,7 +2947,19 @@ function Fn.updateBenchStatus()
 	))
 end
 
-function Fn.updatePetStatus(detail: string?)
+function Fn.getSellPercent()
+	local text = State.maxPetSellText
+	if typeof(text) ~= "string" then
+		return nil
+	end
+	local pct = tonumber(string.match(text, "^%s*(%d+%.?%d*)%s*%%%s*$"))
+	if not pct then
+		return nil
+	end
+	return math.clamp(pct, 0.01, 100)
+end
+
+function Fn.updatePetStatus(detail)
 	if detail then
 		State.petActionLabel = detail
 	end
@@ -2229,7 +2968,7 @@ function Fn.updatePetStatus(detail: string?)
 		then string.format("cheapest %s%%", Fn.shortNum(pct))
 		else "$" .. Fn.shortNum(State.maxPetSellValue) .. "/s"
 	Status.pet:Set(string.format(
-		"%s | Equip: %s (%ds) | Sell: %s: %s | Sold: %d | Fused: %d",
+		"%s | Equip: %s (%ds) | Sell: %s (%s) | Sold: %d | Fused: %d",
 		State.petActionLabel,
 		if State.autoEquipBestPetsEnabled then "ON" else "OFF",
 		State.autoEquipInterval,
@@ -2240,14 +2979,15 @@ function Fn.updatePetStatus(detail: string?)
 	))
 end
 
-function Fn.getRollStationPosition(): Vector3?
+function Fn.getRollStationPosition()
 	return cacheGet("rollStation", 1.0, function()
 		local plot = Fn.getOwnPlot()
 		local functional = Workspace:FindFirstChild("Functional")
 		local markers = functional and functional:FindFirstChild("BaseItemsSpawnCFrames")
 		local digits = plot and plot.Name:match("%d+")
 		local marker = digits and markers and markers:FindFirstChild(digits)
-		local rollMarker = marker and marker:FindFirstChild(Mod.FoodRollConfig.MARKER_NAME or "FoodRollCFrame")
+		local markerName = (typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MARKER_NAME")) or "FoodRollCFrame"
+		local rollMarker = marker and marker:FindFirstChild(markerName)
 		if rollMarker and rollMarker:IsA("BasePart") then
 			return rollMarker.Position
 		end
@@ -2255,72 +2995,121 @@ function Fn.getRollStationPosition(): Vector3?
 	end)
 end
 
-function Fn.getDiscountedBalutPrice(basePrice: number): number
+function Fn.getDiscountedBalutPrice(basePrice)
 	local discountVal = PlayerData:FindFirstChild("FoodRollDiscount")
-	local level = if discountVal and discountVal:IsA("ValueBase") then (discountVal :: any).Value else 1
-	return Mod.FoodRollConfig.GetPrice(basePrice, level)
+	local level = if discountVal and discountVal:IsA("ValueBase") then discountVal.Value else 1
+	if typeof(Mod.FoodRollConfig) == "table" and typeof(Mod.FoodRollConfig.GetPrice) == "function" then
+		local ok, res = pcall(Mod.FoodRollConfig.GetPrice, basePrice, level)
+		if ok and typeof(res) == "number" then
+			return res
+		end
+	end
+	return basePrice
 end
 
-function Fn.shouldBuyFood(food: any): boolean
-	if not food then
+function Fn.lookupFoodInfo(foodName)
+	if typeof(foodName) ~= "string" or foodName == "" then
+		return nil
+	end
+	if typeof(Mod.FoodConfig) == "table" then
+		local getFn = safeGet(Mod.FoodConfig, "Get")
+		if typeof(getFn) == "function" then
+			local ok, food = pcall(getFn, foodName)
+			if ok and typeof(food) == "table" and not isSignalLike(food) then
+				local r = safeGet(food, "Rarity") or safeGet(food, "Tier")
+				if typeof(r) == "string" and r ~= "" then
+					Data.foodRarityMap[foodName] = r
+					registerBalutRarity(r)
+				end
+				return food
+			end
+		end
+		local foods = safeGet(Mod.FoodConfig, "Foods")
+		if typeof(foods) == "table" then
+			local direct = safeGet(foods, foodName)
+			if typeof(direct) == "table" and not isSignalLike(direct) then
+				local r = safeGet(direct, "Rarity") or safeGet(direct, "Tier")
+				if typeof(r) == "string" and r ~= "" then
+					Data.foodRarityMap[foodName] = r
+					registerBalutRarity(r)
+				end
+				return direct
+			end
+		end
+	end
+	if Data.foodRarityMap[foodName] then
+		return {
+			Name = foodName,
+			Rarity = Data.foodRarityMap[foodName],
+			Price = Data.foodPriceMap[foodName] or 0,
+		}
+	end
+	return nil
+end
+
+function Fn.shouldBuyFood(food)
+	if typeof(food) ~= "table" then
 		return false
 	end
-	if food.RobuxOnly or food.EventOnly or food.CreatorOnly or food.Hidden then
+	if safeGet(food, "RobuxOnly") or safeGet(food, "EventOnly") or safeGet(food, "CreatorOnly") or safeGet(food, "Hidden") then
 		return false
 	end
-	if (food.Price or 0) <= 0 then
+	local price = safeGet(food, "Price") or 0
+	if price <= 0 then
 		return false
 	end
-	local mode: string = State.rollBuyMode
-	-- Use a boolean here: testing `mode` directly makes the analyser narrow it
-	-- to a single literal and then flag the later "All Affordable" branch.
+	local mode = State.rollBuyMode
 	local isSpecific = (mode == "Specific Balut")
-	if food.Name == Mod.FoodConfig.STARTER_FOOD and not isSpecific then
+	local starterFood = typeof(Mod.FoodConfig) == "table" and safeGet(Mod.FoodConfig, "STARTER_FOOD")
+	if safeGet(food, "Name") == starterFood and not isSpecific then
 		return false
 	end
 
 	if mode == "All Affordable" then
 		return true
 	elseif mode == "Specific Balut" then
-		return food.Name == State.targetBalutName
+		return safeGet(food, "Name") == State.targetBalutName
 	else
-		local minRank = Fn.getRarityRank(State.minBuyRarity)
-		local foodRank = Fn.getRarityRank(food.Rarity)
+		local minRank = Fn.getBalutRarityRank(State.minBuyRarity)
+		local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier"))
 		return foodRank >= minRank
 	end
 end
 
-function Fn.shouldBuyVendorFood(food: any): boolean
-	if not food then
+function Fn.shouldBuyVendorFood(food)
+	if typeof(food) ~= "table" then
 		return false
 	end
-	-- Hard block Robux / Event / Creator / Hidden / free
-	if food.RobuxOnly or food.EventOnly or food.CreatorOnly or food.Hidden then
+	if safeGet(food, "RobuxOnly") or safeGet(food, "EventOnly") or safeGet(food, "CreatorOnly") or safeGet(food, "Hidden") then
 		return false
 	end
-	if (food.Price or 0) <= 0 then
+	local price = safeGet(food, "Price") or 0
+	if price <= 0 then
 		return false
 	end
-	if State.vendorSoldOutItems[food.Name] then
+	local fname = safeGet(food, "Name")
+	if fname and State.vendorSoldOutItems[fname] then
 		return false
 	end
 
-	local mode: string = State.vendorBuyMode
+	local mode = State.vendorBuyMode
 	if mode == "All Affordable" then
 		return true
 	elseif mode == "Specific Balut" then
-		return food.Name == State.targetVendorBalutName
+		return fname == State.targetVendorBalutName
 	else
-		local minRank = Fn.getRarityRank(State.minVendorRarity)
-		local foodRank = Fn.getRarityRank(food.Rarity)
+		local minRank = Fn.getBalutRarityRank(State.minVendorRarity)
+		local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier"))
 		return foodRank >= minRank
 	end
 end
 
-function Fn.updateRollStatus(overrideLabel: string?)
+function Fn.updateRollStatus(overrideLabel)
 	local label = overrideLabel or State.pendingRollLabel
 	if not label then
-		if Fn.isLiveEventOverrideActive() then
+		if State.christmasBusy then
+			label = "Paused (Christmas active)"
+		elseif Fn.isLiveEventOverrideActive() then
 			label = "Paused (Live Event active)"
 		elseif Fn.isNightOverrideActive() then
 			label = "Paused (Night active)"
@@ -2335,7 +3124,7 @@ function Fn.updateRollStatus(overrideLabel: string?)
 	Status.roll:Set(string.format("%s | Rolls: %d | Bought: %d", label, Counts.roll, Counts.bought))
 end
 
-function Fn.updateVendorStatus(overrideLabel: string?)
+function Fn.updateVendorStatus(overrideLabel)
 	local label = overrideLabel or State.pendingVendorLabel
 	if not label then
 		if not State.autoBuyVendorEnabled then
@@ -2351,7 +3140,7 @@ function Fn.updateVendorStatus(overrideLabel: string?)
 	Status.vendor:Set(string.format("%s | Bought: %d", label, Counts.vendorBought))
 end
 
-function Fn.getUpgradeTargetPosition(): Vector3?
+function Fn.getUpgradeTargetPosition()
 	local plot = Fn.getOwnPlot()
 	local setup = plot and plot:FindFirstChild("ClientPullUpBarSetup")
 	local pad = setup and setup:FindFirstChild("UpgradeBarPad")
@@ -2367,26 +3156,31 @@ function Fn.getUpgradeTargetPosition(): Vector3?
 	return nil
 end
 
-function Fn.getUpgradeCost(): number?
+function Fn.getUpgradeCost()
 	local level = Fn.getPullUpBarLevel()
-	if level <= 0 or level >= Mod.PullUpBarConfig.MAX_LEVEL then
+	local maxLv = (typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "MAX_LEVEL")) or 19
+	if level <= 0 or level >= maxLv then
 		return nil
 	end
-	local nextLevel = Mod.PullUpBarConfig.Levels[level + 1]
-	return nextLevel and nextLevel.UpgradeCost or nil
+	local levels = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "Levels")
+	local nextLevel = typeof(levels) == "table" and safeGet(levels, level + 1)
+	return typeof(nextLevel) == "table" and safeGet(nextLevel, "UpgradeCost") or nil
 end
 
-function Fn.canAffordUpgrade(): boolean
+function Fn.canAffordUpgrade()
 	local cost = Fn.getUpgradeCost()
-	return cost ~= nil and Fn.getCash() >= cost
+	return typeof(cost) == "number" and Fn.getCash() >= cost
 end
 
-function Fn.updateThrowStatus(stateLabel: string?)
+function Fn.updateThrowStatus(stateLabel)
 	Fn.syncSkipSetting()
+	local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
 	local label = stateLabel or State.pendingThrowLabel
 	if not label then
 		if not Fn.isThrowPhaseActive() then
-			if Fn.isLiveEventOverrideActive() then
+			if State.christmasBusy then
+				label = "Paused (Christmas)"
+			elseif Fn.isLiveEventOverrideActive() then
 				label = "Paused (Live Event)"
 			elseif Fn.isNightVendorActive() and State.vendorBusy then
 				label = "Paused (Night Vendor)"
@@ -2396,19 +3190,9 @@ function Fn.updateThrowStatus(stateLabel: string?)
 		else
 			local isNight = Fn.isNightActive()
 			local modePrefix = if isNight
-				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
-				else string.format("[DAY: ≤%s] ", State.minDayThrowRarity)
-			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)") .. (if State.autoAreaPowerEnabled then (" | Pwr:" .. tostring(State.targetThrowArea)) else "")
-		end
-	end
-
-	local targetArea, predictedLuck = Fn.getThrowPrediction()
-	local targetStr = ""
-	if targetArea then
-		if predictedLuck then
-			targetStr = string.format(" | Target: %s (%.1fx)", targetArea, predictedLuck)
-		else
-			targetStr = " | Target: " .. targetArea
+				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else string.format("[NIGHT: >=%s] ", State.minDayThrowRarity))
+				else string.format("[DAY: >=%s] ", State.minDayThrowRarity)
+			label = modePrefix .. tostring(throwPhase) .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)")
 		end
 	end
 
@@ -2417,450 +3201,11 @@ function Fn.updateThrowStatus(stateLabel: string?)
 		lastStr = string.format(" | Last: %.2fx%s", State.lastLandedLuck, if State.lastLandedRecord then " [NEW]" else "")
 	end
 
-	Status.throw:Set(string.format("%s | Throws: %d%s%s", label, Counts.throw, targetStr, lastStr))
+	Status.throw:Set(string.format("%s | Throws: %d%s", label, Counts.throw, lastStr))
 end
 
-function Fn.getDefaultConfigTable(): { [string]: any }
-	return {
-		autoLoadConfigEnabled = false,
-		fullAfkEnabled = false,
-		afkBenchSeconds = 60,
-		afkRollSeconds = 20,
-		afkThrowSeconds = 30,
-		autoClaimAfkRewardsEnabled = false,
-		autoLiveEventsEnabled = false,
-		autoSantaGiftsEnabled = false,
-		autoUlanCatchEnabled = false,
-		autoFreeGiftsEnabled = false,
-		autoDailyRewardsEnabled = false,
-		autoOfflineEarningsEnabled = false,
-		autoSimbangGabiEnabled = false,
-		autoIndexClaimEnabled = false,
-		autoLuckyThrowEnabled = false,
-		autoGroupRewardsEnabled = false,
-		autoRebirthEnabled = false,
-		noLevelUpShakeEnabled = true,
-		antiAfkEnabled = true,
-		allowTeleportFallback = false,
-		autoBenchPressEnabled = false,
-		autoUpgradeBenchEnabled = false,
-		useOfficialAutoClick = false,
-		useOfficialAutoRoll = false,
-		unlockBenchShiftEnabled = true,
-		rollBuyMode = "Minimum Rarity",
-		minBuyRarity = "Rare",
-		targetBalutName = Data.buyableBalutNames[1] or "Balut",
-		autoRollBuyEnabled = false,
-		autoUpgradeRollEnabled = false,
-		vendorBuyMode = "All Affordable",
-		minVendorRarity = "Rare",
-		targetVendorBalutName = Data.vendorBalutNames[1] or "Admin Balut",
-		autoBuyVendorEnabled = false,
-		autoThrowEnabled = false,
-		autoThrowAtNightEnabled = false,
-		skipThrowEnabled = false,
-		reserveBalutRarity = "None (Throw All)",
-		throwBestAtNightEnabled = true,
-		minDayThrowRarity = "Common",
-		autoAreaPowerEnabled = true,
-		targetThrowArea = "Max Power",
-		fallbackBenchWhenNoBalut = true,
-		autoEquipBestPetsEnabled = false,
-		autoEquipInterval = 25,
-		maxPetSellText = "5000",
-		protectMutatedPets = true,
-		minPetKeepRarity = "Mythic",
-		autoSellPetsEnabled = false,
-		autoFusePetsEnabled = false,
-		maxFuseRarity = "Legendary",
-	}
-end
-
-function Fn.buildConfigTable(): { [string]: any }
-	return {
-		autoLoadConfigEnabled = State.autoLoadConfigEnabled,
-		fullAfkEnabled = State.fullAfkEnabled,
-		afkBenchSeconds = State.afkBenchSeconds,
-		afkRollSeconds = State.afkRollSeconds,
-		afkThrowSeconds = State.afkThrowSeconds,
-		autoClaimAfkRewardsEnabled = State.autoClaimAfkRewardsEnabled,
-		autoLiveEventsEnabled = State.autoLiveEventsEnabled,
-		autoSantaGiftsEnabled = State.autoSantaGiftsEnabled,
-		autoUlanCatchEnabled = State.autoUlanCatchEnabled,
-		autoFreeGiftsEnabled = State.autoFreeGiftsEnabled,
-		autoDailyRewardsEnabled = State.autoDailyRewardsEnabled,
-		autoOfflineEarningsEnabled = State.autoOfflineEarningsEnabled,
-		autoSimbangGabiEnabled = State.autoSimbangGabiEnabled,
-		autoIndexClaimEnabled = State.autoIndexClaimEnabled,
-		autoLuckyThrowEnabled = State.autoLuckyThrowEnabled,
-		autoGroupRewardsEnabled = State.autoGroupRewardsEnabled,
-		autoRebirthEnabled = State.autoRebirthEnabled,
-		noLevelUpShakeEnabled = State.noLevelUpShakeEnabled,
-		antiAfkEnabled = State.antiAfkEnabled,
-		allowTeleportFallback = State.allowTeleportFallback,
-		autoBenchPressEnabled = State.autoBenchPressEnabled,
-		autoUpgradeBenchEnabled = State.autoUpgradeBenchEnabled,
-		useOfficialAutoClick = State.useOfficialAutoClick,
-		useOfficialAutoRoll = State.useOfficialAutoRoll,
-		unlockBenchShiftEnabled = State.unlockBenchShiftEnabled,
-		rollBuyMode = State.rollBuyMode,
-		minBuyRarity = State.minBuyRarity,
-		targetBalutName = State.targetBalutName,
-		autoRollBuyEnabled = State.autoRollBuyEnabled,
-		autoUpgradeRollEnabled = State.autoUpgradeRollEnabled,
-		vendorBuyMode = State.vendorBuyMode,
-		minVendorRarity = State.minVendorRarity,
-		targetVendorBalutName = State.targetVendorBalutName,
-		autoBuyVendorEnabled = State.autoBuyVendorEnabled,
-		autoThrowEnabled = State.autoThrowEnabled,
-		autoThrowAtNightEnabled = State.autoThrowAtNightEnabled,
-		skipThrowEnabled = State.skipThrowEnabled,
-		reserveBalutRarity = State.reserveBalutRarity,
-		throwBestAtNightEnabled = State.throwBestAtNightEnabled,
-		minDayThrowRarity = State.minDayThrowRarity,
-		autoAreaPowerEnabled = State.autoAreaPowerEnabled,
-		targetThrowArea = State.targetThrowArea,
-		fallbackBenchWhenNoBalut = State.fallbackBenchWhenNoBalut,
-		autoEquipBestPetsEnabled = State.autoEquipBestPetsEnabled,
-		autoEquipInterval = State.autoEquipInterval,
-		maxPetSellText = State.maxPetSellText,
-		protectMutatedPets = State.protectMutatedPets,
-		minPetKeepRarity = State.minPetKeepRarity,
-		autoSellPetsEnabled = State.autoSellPetsEnabled,
-		autoFusePetsEnabled = State.autoFusePetsEnabled,
-		maxFuseRarity = State.maxFuseRarity,
-	}
-end
-
-function Fn.applyConfigTable(cfg: { [string]: any })
-	restoreExecutorIdentity()
-	local function setCtrl(ctrl: any, val: any)
-		if ctrl and typeof(ctrl.Set) == "function" then
-			pcall(function()
-				ctrl:Set(val)
-			end)
-		end
-	end
-	local function setDrop(drop: any, val: string)
-		if drop and typeof(drop.Set) == "function" then
-			pcall(function()
-				drop:Set({ val })
-			end)
-		end
-	end
-
-	if typeof(cfg.autoLoadConfigEnabled) == "boolean" then
-		State.autoLoadConfigEnabled = cfg.autoLoadConfigEnabled
-		setCtrl(UI.controls.autoLoadConfigToggle, State.autoLoadConfigEnabled)
-	end
-	if typeof(cfg.fullAfkEnabled) == "boolean" then
-		State.fullAfkEnabled = cfg.fullAfkEnabled
-		State.afkPhase = if State.fullAfkEnabled then "Bench" else "Idle"
-		setCtrl(UI.controls.fullAfkToggle, State.fullAfkEnabled)
-	end
-	if typeof(cfg.afkBenchSeconds) == "number" then
-		State.afkBenchSeconds = cfg.afkBenchSeconds
-		setCtrl(UI.controls.benchDurationSlider, State.afkBenchSeconds)
-	end
-	if typeof(cfg.afkRollSeconds) == "number" then
-		State.afkRollSeconds = cfg.afkRollSeconds
-		setCtrl(UI.controls.rollDurationSlider, State.afkRollSeconds)
-	end
-	if typeof(cfg.afkThrowSeconds) == "number" then
-		State.afkThrowSeconds = cfg.afkThrowSeconds
-		setCtrl(UI.controls.throwDurationSlider, State.afkThrowSeconds)
-	end
-	if typeof(cfg.autoClaimAfkRewardsEnabled) == "boolean" then
-		State.autoClaimAfkRewardsEnabled = cfg.autoClaimAfkRewardsEnabled
-		setCtrl(UI.controls.autoClaimAfkRewardsToggle, State.autoClaimAfkRewardsEnabled)
-	end
-	if typeof(cfg.autoLiveEventsEnabled) == "boolean" then
-		State.autoLiveEventsEnabled = cfg.autoLiveEventsEnabled
-		setCtrl(UI.controls.autoLiveEventsToggle, State.autoLiveEventsEnabled)
-	end
-	if typeof(cfg.autoSantaGiftsEnabled) == "boolean" then
-		State.autoSantaGiftsEnabled = cfg.autoSantaGiftsEnabled
-		setCtrl(UI.controls.autoSantaGiftsToggle, State.autoSantaGiftsEnabled)
-	end
-	if typeof(cfg.autoUlanCatchEnabled) == "boolean" then
-		State.autoUlanCatchEnabled = cfg.autoUlanCatchEnabled
-		setCtrl(UI.controls.autoUlanCatchToggle, State.autoUlanCatchEnabled)
-	end
-	if typeof(cfg.autoFreeGiftsEnabled) == "boolean" then
-		State.autoFreeGiftsEnabled = cfg.autoFreeGiftsEnabled
-		setCtrl(UI.controls.autoFreeGiftsToggle, State.autoFreeGiftsEnabled)
-	end
-	if typeof(cfg.autoDailyRewardsEnabled) == "boolean" then
-		State.autoDailyRewardsEnabled = cfg.autoDailyRewardsEnabled
-		setCtrl(UI.controls.autoDailyRewardsToggle, State.autoDailyRewardsEnabled)
-	end
-	if typeof(cfg.autoOfflineEarningsEnabled) == "boolean" then
-		State.autoOfflineEarningsEnabled = cfg.autoOfflineEarningsEnabled
-		setCtrl(UI.controls.autoOfflineEarningsToggle, State.autoOfflineEarningsEnabled)
-	end
-	if typeof(cfg.autoSimbangGabiEnabled) == "boolean" then
-		State.autoSimbangGabiEnabled = cfg.autoSimbangGabiEnabled
-		setCtrl(UI.controls.autoSimbangGabiToggle, State.autoSimbangGabiEnabled)
-	end
-	if typeof(cfg.autoIndexClaimEnabled) == "boolean" then
-		State.autoIndexClaimEnabled = cfg.autoIndexClaimEnabled
-		setCtrl(UI.controls.autoIndexClaimToggle, State.autoIndexClaimEnabled)
-	end
-	if typeof(cfg.autoLuckyThrowEnabled) == "boolean" then
-		State.autoLuckyThrowEnabled = cfg.autoLuckyThrowEnabled
-		setCtrl(UI.controls.autoLuckyThrowToggle, State.autoLuckyThrowEnabled)
-	end
-	if typeof(cfg.autoGroupRewardsEnabled) == "boolean" then
-		State.autoGroupRewardsEnabled = cfg.autoGroupRewardsEnabled
-		setCtrl(UI.controls.autoGroupRewardsToggle, State.autoGroupRewardsEnabled)
-	end
-	if typeof(cfg.autoRebirthEnabled) == "boolean" then
-		State.autoRebirthEnabled = cfg.autoRebirthEnabled
-		setCtrl(UI.controls.autoRebirthToggle, State.autoRebirthEnabled)
-	end
-	if typeof(cfg.noLevelUpShakeEnabled) == "boolean" then
-		State.noLevelUpShakeEnabled = cfg.noLevelUpShakeEnabled
-		setCtrl(UI.controls.noLevelUpShakeToggle, State.noLevelUpShakeEnabled)
-	end
-	if typeof(cfg.antiAfkEnabled) == "boolean" then
-		State.antiAfkEnabled = cfg.antiAfkEnabled
-		setCtrl(UI.controls.antiAfkToggle, State.antiAfkEnabled)
-	end
-	if typeof(cfg.allowTeleportFallback) == "boolean" then
-		State.allowTeleportFallback = cfg.allowTeleportFallback
-		setCtrl(UI.controls.allowTeleportFallbackToggle, State.allowTeleportFallback)
-	end
-	if typeof(cfg.autoBenchPressEnabled) == "boolean" then
-		State.autoBenchPressEnabled = cfg.autoBenchPressEnabled
-		setCtrl(UI.controls.autoBenchPressToggle, State.autoBenchPressEnabled)
-	elseif typeof(cfg.autoClickEnabled) == "boolean" then
-		State.autoBenchPressEnabled = cfg.autoClickEnabled
-		setCtrl(UI.controls.autoBenchPressToggle, State.autoBenchPressEnabled)
-	end
-	if typeof(cfg.autoUpgradeBenchEnabled) == "boolean" then
-		State.autoUpgradeBenchEnabled = cfg.autoUpgradeBenchEnabled
-		setCtrl(UI.controls.autoUpgradeBenchToggle, State.autoUpgradeBenchEnabled)
-	end
-	if typeof(cfg.useOfficialAutoClick) == "boolean" then
-		State.useOfficialAutoClick = cfg.useOfficialAutoClick
-		setCtrl(UI.controls.useOfficialAutoClickToggle, State.useOfficialAutoClick)
-	end
-	if typeof(cfg.useOfficialAutoRoll) == "boolean" then
-		State.useOfficialAutoRoll = cfg.useOfficialAutoRoll
-		setCtrl(UI.controls.useOfficialAutoRollToggle, State.useOfficialAutoRoll)
-	end
-	if typeof(cfg.unlockBenchShiftEnabled) == "boolean" then
-		State.unlockBenchShiftEnabled = cfg.unlockBenchShiftEnabled
-		setCtrl(UI.controls.unlockBenchShiftToggle, State.unlockBenchShiftEnabled)
-	end
-	if typeof(cfg.rollBuyMode) == "string" then
-		State.rollBuyMode = cfg.rollBuyMode
-		setDrop(UI.dropdowns.rollBuyModeDropdown, State.rollBuyMode)
-	end
-	if typeof(cfg.minBuyRarity) == "string" then
-		State.minBuyRarity = cfg.minBuyRarity
-		setDrop(UI.dropdowns.minBuyRarityDropdown, State.minBuyRarity)
-	end
-	if typeof(cfg.targetBalutName) == "string" then
-		State.targetBalutName = cfg.targetBalutName
-		setDrop(UI.dropdowns.targetBalutDropdown, State.targetBalutName)
-	end
-	if typeof(cfg.autoRollBuyEnabled) == "boolean" then
-		State.autoRollBuyEnabled = cfg.autoRollBuyEnabled
-		State.pendingRollLabel = nil
-		setCtrl(UI.controls.autoRollBuyToggle, State.autoRollBuyEnabled)
-	end
-	if typeof(cfg.autoUpgradeRollEnabled) == "boolean" then
-		State.autoUpgradeRollEnabled = cfg.autoUpgradeRollEnabled
-		setCtrl(UI.controls.autoUpgradeRollToggle, State.autoUpgradeRollEnabled)
-	end
-	if typeof(cfg.vendorBuyMode) == "string" then
-		State.vendorBuyMode = cfg.vendorBuyMode
-		setDrop(UI.dropdowns.vendorBuyModeDropdown, State.vendorBuyMode)
-	end
-	if typeof(cfg.minVendorRarity) == "string" then
-		State.minVendorRarity = cfg.minVendorRarity
-		setDrop(UI.dropdowns.minVendorRarityDropdown, State.minVendorRarity)
-	end
-	if typeof(cfg.targetVendorBalutName) == "string" then
-		State.targetVendorBalutName = cfg.targetVendorBalutName
-		setDrop(UI.dropdowns.targetVendorBalutDropdown, State.targetVendorBalutName)
-	end
-	if typeof(cfg.autoBuyVendorEnabled) == "boolean" then
-		State.autoBuyVendorEnabled = cfg.autoBuyVendorEnabled
-		if not State.autoBuyVendorEnabled then
-			State.vendorBusy = false
-		else
-			Fn.resetVendorSession("toggle_" .. tostring(math.floor(os.clock())))
-		end
-		State.pendingVendorLabel = nil
-		setCtrl(UI.controls.autoBuyVendorToggle, State.autoBuyVendorEnabled)
-	end
-	if typeof(cfg.autoThrowEnabled) == "boolean" then
-		State.autoThrowEnabled = cfg.autoThrowEnabled
-		State.pendingThrowLabel = nil
-		setCtrl(UI.controls.autoThrowToggle, State.autoThrowEnabled)
-	end
-	if typeof(cfg.autoThrowAtNightEnabled) == "boolean" then
-		State.autoThrowAtNightEnabled = cfg.autoThrowAtNightEnabled
-		State.pendingThrowLabel = nil
-		setCtrl(UI.controls.autoThrowAtNightToggle, State.autoThrowAtNightEnabled)
-	end
-	if typeof(cfg.skipThrowEnabled) == "boolean" then
-		State.skipThrowEnabled = cfg.skipThrowEnabled
-		setCtrl(UI.controls.skipThrowToggle, State.skipThrowEnabled)
-		Fn.syncSkipSetting()
-	end
-	if typeof(cfg.reserveBalutRarity) == "string" then
-		State.reserveBalutRarity = cfg.reserveBalutRarity
-		setDrop(UI.dropdowns.reserveBalutRarityDropdown, State.reserveBalutRarity)
-	end
-	if typeof(cfg.throwBestAtNightEnabled) == "boolean" then
-		State.throwBestAtNightEnabled = cfg.throwBestAtNightEnabled
-		setCtrl(UI.controls.throwBestAtNightToggle, State.throwBestAtNightEnabled)
-	end
-	if typeof(cfg.minDayThrowRarity) == "string" then
-		State.minDayThrowRarity = cfg.minDayThrowRarity
-		setDrop(UI.dropdowns.minDayThrowRarityDropdown, State.minDayThrowRarity)
-	end
-	if typeof(cfg.autoAreaPowerEnabled) == "boolean" then
-		State.autoAreaPowerEnabled = cfg.autoAreaPowerEnabled
-		setCtrl(UI.controls.autoAreaPowerToggle, State.autoAreaPowerEnabled)
-	end
-	if typeof(cfg.targetThrowArea) == "string" then
-		State.targetThrowArea = cfg.targetThrowArea
-		setDrop(UI.dropdowns.targetThrowAreaDropdown, State.targetThrowArea)
-		Fn.applyThrowPowerForArea()
-	end
-	if typeof(cfg.fallbackBenchWhenNoBalut) == "boolean" then
-		State.fallbackBenchWhenNoBalut = cfg.fallbackBenchWhenNoBalut
-		setCtrl(UI.controls.fallbackBenchToggle, State.fallbackBenchWhenNoBalut)
-	end
-	if typeof(cfg.autoEquipBestPetsEnabled) == "boolean" then
-		State.autoEquipBestPetsEnabled = cfg.autoEquipBestPetsEnabled
-		State.petsDirty = true
-		setCtrl(UI.controls.autoEquipBestPetsToggle, State.autoEquipBestPetsEnabled)
-	end
-	if typeof(cfg.autoEquipInterval) == "number" then
-		State.autoEquipInterval = cfg.autoEquipInterval
-		setCtrl(UI.controls.autoEquipIntervalSlider, State.autoEquipInterval)
-	end
-	if typeof(cfg.maxPetSellText) == "string" then
-		local parsed = Fn.parseSuffixNumber(cfg.maxPetSellText)
-		local isPercent = string.match(cfg.maxPetSellText, "^%s*%d+%.?%d*%s*%%%s*$") ~= nil
-		if parsed or isPercent then
-			State.maxPetSellText = cfg.maxPetSellText
-			if parsed then
-				State.maxPetSellValue = parsed
-			end
-			setCtrl(UI.controls.maxPetSellInput, State.maxPetSellText)
-		end
-	elseif typeof(cfg.maxPetSellValue) == "number" then
-		State.maxPetSellValue = cfg.maxPetSellValue
-		State.maxPetSellText = Fn.shortNum(State.maxPetSellValue)
-		setCtrl(UI.controls.maxPetSellInput, State.maxPetSellText)
-	end
-	if typeof(cfg.protectMutatedPets) == "boolean" then
-		State.protectMutatedPets = cfg.protectMutatedPets
-		setCtrl(UI.controls.protectMutatedToggle, State.protectMutatedPets)
-	end
-	if typeof(cfg.minPetKeepRarity) == "string" then
-		State.minPetKeepRarity = cfg.minPetKeepRarity
-		setDrop(UI.dropdowns.minPetKeepRarityDropdown, State.minPetKeepRarity)
-	end
-	if typeof(cfg.autoSellPetsEnabled) == "boolean" then
-		State.autoSellPetsEnabled = cfg.autoSellPetsEnabled
-		setCtrl(UI.controls.autoSellPetsToggle, State.autoSellPetsEnabled)
-	end
-	if typeof(cfg.autoFusePetsEnabled) == "boolean" then
-		State.autoFusePetsEnabled = cfg.autoFusePetsEnabled
-		setCtrl(UI.controls.autoFusePetsToggle, State.autoFusePetsEnabled)
-	end
-	if typeof(cfg.maxFuseRarity) == "string" then
-		State.maxFuseRarity = cfg.maxFuseRarity
-		setDrop(UI.dropdowns.maxFuseRarityDropdown, State.maxFuseRarity)
-	end
-
-	Fn.syncNoShakeEffects()
-	Fn.enforceBenchShiftUnlock()
-	Fn.syncSkipSetting()
-	Fn.updateOverviewStatus()
-	Fn.updateAfkStatus()
-	Fn.updateBenchStatus()
-	Fn.updateRollStatus()
-	Fn.updateVendorStatus()
-	Fn.updateThrowStatus()
-	Fn.updatePetStatus()
-end
-
-function Fn.saveConfig(): boolean
-	restoreExecutorIdentity()
-	if typeof(writefile) ~= "function" then
-		Status.config:Set("writefile not supported")
-		return false
-	end
-	local ok, encoded = pcall(function()
-		return HttpService:JSONEncode(Fn.buildConfigTable())
-	end)
-	if not ok or not encoded then
-		Status.config:Set("Encode failed")
-		return false
-	end
-	local wrote = pcall(writefile, CONFIG_FILE, encoded)
-	if wrote then
-		Status.config:Set("Saved to " .. CONFIG_FILE)
-		notify("Config Saved", "Saved settings to " .. CONFIG_FILE, 2.5)
-		return true
-	end
-	Status.config:Set("Save failed")
-	return false
-end
-
-function Fn.loadConfig(silent: boolean?): boolean
-	restoreExecutorIdentity()
-	if typeof(readfile) ~= "function" then
-		if not silent then
-			Status.config:Set("readfile not supported")
-		end
-		return false
-	end
-	local exists = true
-	if typeof(isfile) == "function" then
-		local okExists, resExists = pcall(isfile, CONFIG_FILE)
-		exists = okExists and resExists == true
-	end
-	if not exists then
-		if not silent then
-			Status.config:Set("No saved config found")
-		end
-		return false
-	end
-	local okRead, raw = pcall(readfile, CONFIG_FILE)
-	if not okRead or typeof(raw) ~= "string" or raw == "" then
-		if not silent then
-			Status.config:Set("Read failed")
-		end
-		return false
-	end
-	local okDecode, decoded = pcall(function()
-		return HttpService:JSONDecode(raw)
-	end)
-	if not okDecode or typeof(decoded) ~= "table" then
-		if not silent then
-			Status.config:Set("Invalid config JSON")
-		end
-		return false
-	end
-	Fn.applyConfigTable(decoded)
-	Status.config:Set(if silent then "Auto-loaded " .. CONFIG_FILE else "Loaded " .. CONFIG_FILE)
-	if not silent then
-		notify("Config Loaded", "Loaded settings from " .. CONFIG_FILE, 2.5)
-	end
-	return true
-end
-
-function Fn.resolveClickBox(obj: GuiObject): GuiObject
-	local current: GuiObject = obj
+function Fn.resolveClickBox(obj)
+	local current = obj
 	local parent = current.Parent
 	while parent and parent:IsA("GuiObject") do
 		if parent:IsA("GuiButton") then
@@ -2874,7 +3219,7 @@ function Fn.resolveClickBox(obj: GuiObject): GuiObject
 	return current
 end
 
-function Fn.fireGuiButton(obj: GuiObject)
+function Fn.fireGuiButton(obj)
 	local clickObj = Fn.resolveClickBox(obj)
 
 	for _, candidate in ipairs({ clickObj, obj }) do
@@ -2911,7 +3256,7 @@ function Fn.fireGuiButton(obj: GuiObject)
 	end
 end
 
-function Fn.clickGuiTarget(target: GuiObject)
+function Fn.clickGuiTarget(target)
 	if target:IsA("GuiButton") then
 		Fn.fireGuiButton(target)
 		return
@@ -2938,51 +3283,107 @@ function Fn.pressEggHatchContinue()
 	end
 end
 
-function Fn.pickBestBalutTool(): Tool?
+function Fn.getBalutToolInfo(tool)
+	if not (tool and tool:IsA("Tool") and tool:GetAttribute("SeedTool")) then
+		return nil
+	end
+	local foodName = tool:GetAttribute("FoodName")
+	if typeof(foodName) ~= "string" or foodName == "" then
+		foodName = tool.Name
+	end
+
+	local rarity = Data.foodRarityMap[foodName]
+	if not rarity then
+		local info = Fn.lookupFoodInfo(foodName)
+		if typeof(info) == "table" then
+			rarity = safeGet(info, "Rarity") or safeGet(info, "Tier")
+		end
+	end
+	if not rarity then
+		for _, attrName in ipairs({ "Rarity", "FoodRarity", "Tier" }) do
+			local attrVal = tool:GetAttribute(attrName)
+			if typeof(attrVal) == "string" and attrVal ~= "" then
+				rarity = attrVal
+				Data.foodRarityMap[foodName] = attrVal
+				break
+			end
+		end
+	end
+	rarity = rarity or "Common"
+
+	local rank = Fn.getBalutRarityRank(rarity)
+	local score = Data.foodScoreMap[foodName] or (rank * 100000000)
+
+	return {
+		tool = tool,
+		name = foodName,
+		rarity = rarity,
+		rank = rank,
+		score = score,
+	}
+end
+
+function Fn.isBalutToolAllowed(tool)
+	local info = Fn.getBalutToolInfo(tool)
+	if not info then
+		return false
+	end
+	local isNight = Fn.isNightActive()
+	local enforceMin = (not isNight) or (not State.throwBestAtNightEnabled)
+	if enforceMin then
+		local minRank = Fn.getBalutRarityRank(State.minDayThrowRarity)
+		if info.rank < minRank then
+			return false
+		end
+	end
+	if State.reserveBalutRarity ~= "None (Throw All)" then
+		local reserveRank = Fn.getBalutRarityRank(State.reserveBalutRarity)
+		if info.rank >= reserveRank then
+			return false
+		end
+	end
+	return true
+end
+
+function Fn.pickBestBalutTool()
 	local character = LocalPlayer.Character
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-	local bestTool: Tool? = nil
-	local bestScore = -math.huge
-	local bestRank = -1
+	local bestInfo = nil
 
 	local isNight = Fn.isNightActive()
-	local enforceRarityCap = (not isNight) or (not State.throwBestAtNightEnabled)
-	local maxCapRank = if enforceRarityCap
-		then Fn.getRarityRank(State.minDayThrowRarity)
+	local enforceMin = (not isNight) or (not State.throwBestAtNightEnabled)
+	local minRank = if enforceMin
+		then Fn.getBalutRarityRank(State.minDayThrowRarity)
 		else nil
 	local reserveRank = if State.reserveBalutRarity == "None (Throw All)"
 		then nil
-		else Fn.getRarityRank(State.reserveBalutRarity)
+		else Fn.getBalutRarityRank(State.reserveBalutRarity)
 
-	for _, container in { character, backpack } do
+	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
-				if child:IsA("Tool") and child:GetAttribute("SeedTool") then
-					local foodName = child:GetAttribute("FoodName")
-					if typeof(foodName) == "string" then
-						local rarity = Data.foodRarityMap[foodName] or "Common"
-						local rank = Fn.getRarityRank(rarity)
-						local passesCap = (not maxCapRank) or (rank <= maxCapRank)
-						local passesReserve = (not reserveRank) or (rank < reserveRank)
-						if passesCap and passesReserve then
-							local score = Data.foodScoreMap[foodName] or (rank * 10000000)
-							if score > bestScore or (score == bestScore and rank > bestRank) then
-								bestScore = score
-								bestRank = rank
-								bestTool = child
-							end
+				local info = Fn.getBalutToolInfo(child)
+				if info then
+					local passesMin = (not minRank) or (info.rank >= minRank)
+					local passesReserve = (not reserveRank) or (info.rank < reserveRank)
+					if passesMin and passesReserve then
+						if not bestInfo
+							or info.rank > bestInfo.rank
+							or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
+							bestInfo = info
 						end
 					end
 				end
 			end
 		end
 	end
-	return bestTool
+
+	return if bestInfo then bestInfo.tool else nil, bestInfo
 end
 
 function Fn.handleRevealChoicesUi()
 	local now = os.clock()
-	if now - Timers.revealClick < 0.35 then
+	if now - Timers.revealClick < 0.25 then
 		return
 	end
 
@@ -2994,13 +3395,17 @@ function Fn.handleRevealChoicesUi()
 	local throwGui = playerGui:FindFirstChild("ThrowGui")
 	local choices = throwGui and throwGui:FindFirstChild("Choices")
 	local choicesVisible = choices and choices:IsA("GuiObject") and choices.Visible
-	local phase = if typeof(Mod.ThrowState) == "table" then Mod.ThrowState.Phase else nil
-	-- Skip the whole UI walk unless a reveal is actually on screen.
+	local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or nil
+
 	if not choicesVisible and phase ~= "Reveal" and phase ~= "Landing" then
 		return
 	end
 
 	local wantThrowAgain = Fn.isThrowPhaseActive() and (Fn.pickBestBalutTool() ~= nil)
+	if not wantThrowAgain and not State.autoGoBackEnabled then
+		return
+	end
+
 	local targetAction = if wantThrowAgain then "THROW AGAIN" else "GO BACK"
 	local targetNodeName = if wantThrowAgain then "ThrowAgain" else "GoBack"
 
@@ -3061,7 +3466,9 @@ function Fn.tryClickX2()
 
 	Timers.trigger = now
 	Counts.click += 1
-	Mod.RequestX2:FireServer()
+	if Mod.RequestX2 then
+		Mod.RequestX2:FireServer()
+	end
 	Fn.updateBenchStatus()
 end
 
@@ -3078,7 +3485,7 @@ function Fn.ensureButtonHooked()
 	end
 end
 
-function Fn.getThrowPad(): BasePart?
+function Fn.getThrowPad()
 	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.GetPad) == "function" then
 		local ok, pad = pcall(Mod.ThrowWorld.GetPad)
 		if ok and pad and pad:IsA("BasePart") then
@@ -3086,14 +3493,15 @@ function Fn.getThrowPad(): BasePart?
 		end
 	end
 	local functional = Workspace:FindFirstChild("Functional")
-	local pad = functional and functional:FindFirstChild(Mod.ThrowConfig.PAD_NAME or "ThrowPad")
+	local padName = (typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "PAD_NAME")) or "ThrowPad"
+	local pad = functional and functional:FindFirstChild(padName)
 	if pad and pad:IsA("BasePart") then
 		return pad
 	end
 	return nil
 end
 
-function Fn.getThrowLineDirection(pad: BasePart): Vector3
+function Fn.getThrowLineDirection(pad)
 	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.LineDirection) == "function" then
 		local ok, dir = pcall(Mod.ThrowWorld.LineDirection, pad)
 		if ok and typeof(dir) == "Vector3" then
@@ -3103,13 +3511,13 @@ function Fn.getThrowLineDirection(pad: BasePart): Vector3
 	return pad.CFrame.LookVector
 end
 
-function Fn.getThrowPadRearmPoint(pad: BasePart): Vector3
+function Fn.getThrowPadRearmPoint(pad)
 	local dir = Fn.getThrowLineDirection(pad)
 	local backOffset = (pad.Size.Z * 0.5) + 3.5
 	return pad.Position - dir * backOffset
 end
 
-function Fn.isOnPad(pad: BasePart, pos: Vector3): boolean
+function Fn.isOnPad(pad, pos)
 	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.IsOnPad) == "function" then
 		local ok, onPad = pcall(Mod.ThrowWorld.IsOnPad, pad, pos)
 		if ok and typeof(onPad) == "boolean" then
@@ -3123,14 +3531,14 @@ function Fn.isOnPad(pad: BasePart, pos: Vector3): boolean
 		and rel.Y <= pad.Size.Y / 2 + 10
 end
 
-local _vendorCache: { part: BasePart?, prompt: ProximityPrompt?, at: number } = { part = nil, prompt = nil, at = 0 }
-function Fn.findVendorRoot(): (BasePart?, ProximityPrompt?)
+local _vendorCache = { part = nil, prompt = nil, at = 0 }
+function Fn.findVendorRoot()
 	if _vendorCache.part and _vendorCache.prompt and (os.clock() - _vendorCache.at) < 15 then
 		if _vendorCache.part.Parent and _vendorCache.prompt.Parent then
 			return _vendorCache.part, _vendorCache.prompt
 		end
 	end
-	local promptName = Mod.NightMarketConfig.PROMPT_NAME or "VendorPrompt"
+	local promptName = (typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "PROMPT_NAME")) or "VendorPrompt"
 	for _, obj in ipairs(Workspace:GetDescendants()) do
 		local ok, isPrompt = pcall(function()
 			return obj:IsA("ProximityPrompt") and obj.Name == promptName
@@ -3150,16 +3558,16 @@ function Fn.findVendorRoot(): (BasePart?, ProximityPrompt?)
 	return nil, nil
 end
 
-local function findStationTargetUncached(kind: "fuse" | "sell"): (BasePart?, ProximityPrompt?)
+local function findStationTargetUncached(kind)
 	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local rootPos = if root then root.Position else Vector3.zero
 
 	if kind == "sell" then
-		local hitboxTag = (typeof(Mod.Tags) == "table" and Mod.Tags.SellAnimalsHitbox) or "SellAnimalsHitbox"
-		local promptTag = (typeof(Mod.Tags) == "table" and Mod.Tags.SellAnimalsPrompt) or "SellAnimalsPrompt"
+		local hitboxTag = (typeof(Mod.Tags) == "table" and safeGet(Mod.Tags, "SellAnimalsHitbox")) or "SellAnimalsHitbox"
+		local promptTag = (typeof(Mod.Tags) == "table" and safeGet(Mod.Tags, "SellAnimalsPrompt")) or "SellAnimalsPrompt"
 
-		local closestHitbox: BasePart? = nil
+		local closestHitbox = nil
 		local closestDist = math.huge
 		for _, inst in ipairs(CollectionService:GetTagged(hitboxTag)) do
 			if inst:IsA("BasePart") then
@@ -3171,8 +3579,8 @@ local function findStationTargetUncached(kind: "fuse" | "sell"): (BasePart?, Pro
 			end
 		end
 
-		local closestPrompt: ProximityPrompt? = nil
-		local closestPromptPart: BasePart? = nil
+		local closestPrompt = nil
+		local closestPromptPart = nil
 		local closestPromptDist = math.huge
 		for _, inst in ipairs(CollectionService:GetTagged(promptTag)) do
 			if inst:IsA("ProximityPrompt") then
@@ -3224,11 +3632,11 @@ local function findStationTargetUncached(kind: "fuse" | "sell"): (BasePart?, Pro
 		end
 	end
 
-	local bestPart: BasePart? = nil
-	local bestPrompt: ProximityPrompt? = nil
+	local bestPart = nil
+	local bestPrompt = nil
 	local bestScore = -1
 
-	local function matchesKind(text: string): number
+	local function matchesKind(text)
 		local lower = string.lower(text)
 		if lower:find("food") or lower:find("balut") or lower:find("night") or lower:find("vendor") or lower:find("robux") then
 			return 0
@@ -3291,9 +3699,7 @@ local function findStationTargetUncached(kind: "fuse" | "sell"): (BasePart?, Pro
 	return bestPart, bestPrompt
 end
 
--- Station discovery walks the whole map for ProximityPrompts; memoise it so the
--- pet loops don't repeat that scan every couple of seconds.
-function Fn.findStationTarget(kind: "fuse" | "sell"): (BasePart?, ProximityPrompt?)
+function Fn.findStationTarget(kind)
 	local rec = cacheGet("station:" .. kind, 4.0, function()
 		local part, prompt = findStationTargetUncached(kind)
 		return { part = part, prompt = prompt }
@@ -3301,60 +3707,16 @@ function Fn.findStationTarget(kind: "fuse" | "sell"): (BasePart?, ProximityPromp
 	return rec.part, rec.prompt
 end
 
-function Fn.callRemoteDef(def: any, ...): (boolean, any)
-	if not def or typeof(def.Name) ~= "string" then
-		return false, nil
-	end
-	local rf = NetFolder:FindFirstChild("RF/" .. def.Name)
-	if rf and rf:IsA("RemoteFunction") then
-		return pcall(rf.InvokeServer, rf, ...)
-	end
-	local re = NetFolder:FindFirstChild("RE/" .. def.Name)
-	if re and re:IsA("RemoteEvent") then
-		local args = { ... }
-		local ok = pcall(function()
-			re:FireServer(table.unpack(args))
-		end)
-		return ok, nil
-	end
-	local args = { ... }
-	return pcall(function()
-		return Mod.NetModule:Invoke(def.Name, table.unpack(args))
-	end)
-end
-
-function Fn.invokeRemoteByName(remoteName: string, ...): (boolean, any)
-	local args = { ... }
-	local okMod, resMod = pcall(function()
-		return Mod.NetModule:Invoke(remoteName, table.unpack(args))
-	end)
-	if okMod then
-		return true, resMod
-	end
-	local rf = NetFolder:FindFirstChild("RF/" .. remoteName)
-	if rf and rf:IsA("RemoteFunction") then
-		return pcall(rf.InvokeServer, rf, table.unpack(args))
-	end
-	local re = NetFolder:FindFirstChild("RE/" .. remoteName)
-	if re and re:IsA("RemoteEvent") then
-		local ok = pcall(function()
-			re:FireServer(table.unpack(args))
-		end)
-		return ok, nil
-	end
-	return false, nil
-end
-
-local _remoteCache: { [string]: { names: { string }, at: number } } = {}
-function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
+local _remoteCache = {}
+function Fn.findCandidateRemotes(kind)
 	local cached = _remoteCache[kind]
 	if cached and (os.clock() - cached.at) < 45 and #cached.names > 0 then
 		return cached.names
 	end
-	local candidates: { string } = {}
-	local seen: { [string]: boolean } = {}
+	local candidates = {}
+	local seen = {}
 
-	local function addName(name: any)
+	local function addName(name)
 		if typeof(name) == "string" and name ~= "" and not seen[name] then
 			if NetFolder:FindFirstChild("RF/" .. name) or NetFolder:FindFirstChild("RE/" .. name) then
 				seen[name] = true
@@ -3363,63 +3725,30 @@ function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
 		end
 	end
 
-	if kind == "fuse" then
-		local fuseCfg = Mod.RemoteConfig.Fuse
-		if typeof(fuseCfg) == "table" and typeof(fuseCfg.FusePets) == "table" then
-			addName(fuseCfg.FusePets.Name)
-		end
-	else
-		local invCfg = Mod.RemoteConfig.Inventory
-		if typeof(invCfg) == "table" and typeof(invCfg.SellSelected) == "table" then
-			addName(invCfg.SellSelected.Name)
-		end
-		local animCfg = Mod.RemoteConfig.Animals
-		if typeof(animCfg) == "table" then
-			for _, key in ipairs({ "SellSelected", "SellAnimals", "SellAnimal", "SellPets", "SellPet", "Sell" }) do
-				if typeof(animCfg[key]) == "table" then
-					addName(animCfg[key].Name)
-				end
+	if typeof(Mod.RemoteConfig) == "table" then
+		if kind == "fuse" then
+			local fuseCfg = safeGet(Mod.RemoteConfig, "Fuse")
+			local fp = typeof(fuseCfg) == "table" and safeGet(fuseCfg, "FusePets")
+			if typeof(fp) == "table" then
+				addName(safeGet(fp, "Name"))
 			end
-		end
-	end
-
-	local function walkRemoteConfig(tbl: any, depth: number)
-		if typeof(tbl) ~= "table" or depth > 5 then
-			return
-		end
-		for k, v in pairs(tbl) do
-			local lk = string.lower(tostring(k))
-			if typeof(v) == "table" then
-				if typeof(v.Name) == "string" then
-					local ln = string.lower(v.Name)
-					if kind == "fuse" then
-						if lk:find("fuse") or lk:find("combine") or lk:find("merge") or lk:find("craft") or lk:find("evolv")
-							or ln:find("fuse") or ln:find("combine") or ln:find("merge") or ln:find("craft") or ln:find("evolv") then
-							addName(v.Name)
-						end
-					else
-						if (lk:find("sell") or ln:find("sell")) and not lk:find("food") and not lk:find("balut") and not ln:find("food") and not ln:find("balut") then
-							addName(v.Name)
-						end
-					end
-				end
-				walkRemoteConfig(v, depth + 1)
-			elseif typeof(v) == "string" then
-				local lv = string.lower(v)
-				if kind == "fuse" then
-					if lk:find("fuse") or lv:find("fuse") or lk:find("combine") or lv:find("combine") then
-						addName(v)
-					end
-				else
-					if (lk:find("sell") or lv:find("sell")) and not lk:find("food") and not lv:find("food") and not lk:find("balut") and not lv:find("balut") then
-						addName(v)
+		else
+			local invCfg = safeGet(Mod.RemoteConfig, "Inventory")
+			local ss = typeof(invCfg) == "table" and safeGet(invCfg, "SellSelected")
+			if typeof(ss) == "table" then
+				addName(safeGet(ss, "Name"))
+			end
+			local animCfg = safeGet(Mod.RemoteConfig, "Animals")
+			if typeof(animCfg) == "table" then
+				for _, key in ipairs({ "SellSelected", "SellAnimals", "SellAnimal", "SellPets", "SellPet", "Sell" }) do
+					local entry = safeGet(animCfg, key)
+					if typeof(entry) == "table" then
+						addName(safeGet(entry, "Name"))
 					end
 				end
 			end
 		end
 	end
-
-	walkRemoteConfig(Mod.RemoteConfig, 1)
 
 	for _, child in ipairs(NetFolder:GetChildren()) do
 		local stripped = child.Name:gsub("^R[FE]/", "")
@@ -3439,8 +3768,8 @@ function Fn.findCandidateRemotes(kind: "fuse" | "sell"): { string }
 	return candidates
 end
 
-function Fn.countRemainingPetIds(ids: { string }): number
-	local lookup: { [string]: boolean } = {}
+function Fn.countRemainingPetIds(ids)
+	local lookup = {}
 	for _, id in ipairs(ids) do
 		lookup[id] = true
 	end
@@ -3453,8 +3782,8 @@ function Fn.countRemainingPetIds(ids: { string }): number
 	return remaining
 end
 
-function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
-	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() then
+function Fn.tryApproachPetStation(kind)
+	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
 	end
 	local stationPart = Fn.findStationTarget(kind)
@@ -3463,22 +3792,20 @@ function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
 	end
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not (humanoid and root and humanoid.Health > 0) then
 		return false
 	end
 
 	local requiredRange = if kind == "fuse" then Data.FUSE_STATION_RANGE else Data.SELL_STATION_RANGE
-	-- The server accepts a sell batch anywhere inside SellConfig.MAX_SELL_DISTANCE
-	-- (verified: works at 25 studs, refused at 35). Standing exactly at the booth is
-	-- unnecessary, but we must be inside the limit before invoking or it is refused.
 	local sendRange = if kind == "sell"
 		then math.max(requiredRange, (Data.SELL_MAX_DISTANCE or 30) - 3)
 		else requiredRange
-	local function distance(): number?
+
+	local function distance()
 		character = LocalPlayer.Character
 		humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (humanoid and root and humanoid.Health > 0) then
 			return nil
 		end
@@ -3493,12 +3820,11 @@ function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
 	State.petStationBusy = true
 	Fn.updatePetStatus(if kind == "fuse" then "Walking to Fuse station..." else "Walking to Sell booth...")
 
-	if OnPullUpBar.Value then
+	if OnPullUpBar.Value and Mod.StopTraining then
 		Mod.StopTraining:FireServer()
 		task.wait(0.45)
 	end
 
-	-- Legit PathfindingService walk across the map (no forced teleporting).
 	local startDist = d or 160
 	local walkBudget = math.clamp(startDist / 10 + 12, 16, 45)
 	local labelPrefix = if kind == "fuse" then "Walking to Fuse station" else "Walking to Sell booth"
@@ -3508,49 +3834,35 @@ function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
 		requiredRange,
 		walkBudget,
 		function()
-			return Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive()
+			return Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy
 		end,
-		function(remDist: number)
+		function(remDist)
 			Fn.updatePetStatus(string.format("%s (%d studs)...", labelPrefix, math.floor(remDist)))
 		end
 	)
 
 	d = distance()
-	if d ~= nil and d > sendRange and root and State.allowTeleportFallback then
-		Fn.updatePetStatus(if kind == "fuse" then "Teleport fallback to Fuse..." else "Teleport fallback to Sell...")
-		local spot = stationPart.Position + Vector3.new(0, 3, 4)
-		pcall(function()
-			root.CFrame = CFrame.new(spot)
-		end)
-		task.wait(0.7)
-		d = distance()
-	end
-
 	State.petStationBusy = false
 	return d ~= nil and d <= sendRange
 end
 
-function Fn.executePetBatchAction(
-	kind: "fuse" | "sell",
-	batch: { string },
-	allowSingleFallback: boolean
-): (boolean, number)
+function Fn.executePetBatchAction(kind, batch, allowSingleFallback)
 	if #batch == 0 then
 		return false, 0
 	end
 
 	local cacheKey = if kind == "fuse" then "resolvedFuseMethod" else "resolvedSellMethod"
-	local cached = (State :: any)[cacheKey]
+	local cached = State[cacheKey]
 
-	local function buildSetMap(ids: { string }): { [string]: boolean }
-		local map: { [string]: boolean } = {}
+	local function buildSetMap(ids)
+		local map = {}
 		for _, id in ipairs(ids) do
 			map[id] = true
 		end
 		return map
 	end
 
-	local function trySend(remoteName: string, mode: string, targetIds: { string }): (boolean, number)
+	local function trySend(remoteName, mode, targetIds)
 		local beforeCount = Fn.countRemainingPetIds(targetIds)
 		if beforeCount == 0 then
 			return false, 0
@@ -3595,7 +3907,7 @@ function Fn.executePetBatchAction(
 		if ok and count > 0 then
 			return true, count
 		end
-		(State :: any)[cacheKey] = nil
+		State[cacheKey] = nil
 	end
 
 	local remotes = Fn.findCandidateRemotes(kind)
@@ -3620,7 +3932,7 @@ function Fn.executePetBatchAction(
 				local probeBatch = if mode == "single" then { batch[1] } else batch
 				local ok, count = trySend(remoteName, mode, probeBatch)
 				if ok and count > 0 then
-					(State :: any)[cacheKey] = {
+					State[cacheKey] = {
 						remoteName = remoteName,
 						mode = mode,
 					}
@@ -3638,19 +3950,15 @@ function Fn.executePetBatchAction(
 	return false, 0
 end
 
-function Fn.fireEquipBestPets(force: boolean?)
+function Fn.fireEquipBestPets(force)
 	if not force and not State.petsDirty then
 		return
 	end
-	local animalsCfg = Mod.RemoteConfig.Animals
-	local equipBestDef = animalsCfg and animalsCfg.EquipBestAnimals
-	if equipBestDef and equipBestDef.Name then
-		local ok = pcall(function()
-			Mod.NetModule:RemoteEvent(equipBestDef.Name):FireServer()
-		end)
-		if ok then
-			State.petsDirty = false
-		end
+	local animalsCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "Animals")
+	local equipBestDef = typeof(animalsCfg) == "table" and safeGet(animalsCfg, "EquipBestAnimals")
+	local remoteName = (typeof(equipBestDef) == "table" and safeGet(equipBestDef, "Name")) or "EquipBestAnimals"
+	if Fn.fireRemoteByName(remoteName) then
+		State.petsDirty = false
 	end
 end
 
@@ -3661,8 +3969,8 @@ function Fn.autoFuseDuplicatePets()
 		return
 	end
 
-	local maxRank = Fn.getRarityRank(State.maxFuseRarity)
-	local groups: { [string]: { name: string, ids: { string } } } = {}
+	local maxRank = Fn.getPetRarityRank(State.maxFuseRarity)
+	local groups = {}
 	local eligibleCount = 0
 
 	for _, pet in ipairs(pets) do
@@ -3700,7 +4008,7 @@ function Fn.autoFuseDuplicatePets()
 	end
 
 	if not Fn.tryApproachPetStation("fuse") then
-		Fn.updatePetStatus("Fuse: waiting to reach the station...")
+		Fn.updatePetStatus("Fuse: walking to station...")
 		return
 	end
 
@@ -3719,8 +4027,7 @@ function Fn.autoFuseDuplicatePets()
 				Fn.updatePetStatus("Fused " .. group.name .. "!")
 				task.wait(0.25)
 			else
-				local remList = Fn.findCandidateRemotes("fuse")
-				Fn.updatePetStatus(string.format("Fuse failed (%s)", table.concat(remList, ",")))
+				Fn.updatePetStatus("Fuse failed")
 				return
 			end
 		end
@@ -3731,25 +4038,9 @@ function Fn.autoFuseDuplicatePets()
 	end
 end
 
-function Fn.getPetIncomePerSec(pet: any): number
-	local seconds = math.max(1, (typeof(Mod.SellConfig) == "table" and Mod.SellConfig.PET_SECONDS_OF_INCOME) or 60)
+function Fn.getPetIncomePerSec(pet)
+	local seconds = math.max(1, (typeof(Mod.SellConfig) == "table" and safeGet(Mod.SellConfig, "PET_SECONDS_OF_INCOME")) or 60)
 	return (pet.sellValue or 0) / seconds
-end
-
--- The money input also accepts a percentage ("5%"), which means "sell pets
--- earning less than 5% of your best pet's income". That is scale-free (a fixed
--- $/s number cannot work both at 50/s and at 5Sp/s) and stable: as weak pets are
--- sold the best pet stays, so the rule stops instead of draining the whole bag.
-function Fn.getSellPercent(): number?
-	local text = State.maxPetSellText
-	if typeof(text) ~= "string" then
-		return nil
-	end
-	local pct = tonumber(string.match(text, "^%s*(%d+%.?%d*)%s*%%%s*$"))
-	if not pct then
-		return nil
-	end
-	return math.clamp(pct, 0.01, 100)
 end
 
 function Fn.sellLowValuePets()
@@ -3761,12 +4052,12 @@ function Fn.sellLowValuePets()
 
 	local keepRank = if State.minPetKeepRarity == "None (Sell All Below $)"
 		then nil
-		else Fn.getRarityRank(State.minPetKeepRarity)
+		else Fn.getPetRarityRank(State.minPetKeepRarity)
 
-	local fuseReservedIds: { [string]: boolean } = {}
+	local fuseReservedIds = {}
 	if State.autoFusePetsEnabled then
-		local maxFuseRank = Fn.getRarityRank(State.maxFuseRarity)
-		local fuseGroups: { [string]: { string } } = {}
+		local maxFuseRank = Fn.getPetRarityRank(State.maxFuseRarity)
+		local fuseGroups = {}
 		for _, pet in ipairs(pets) do
 			if not pet.equipped and not pet.favorite and (not State.protectMutatedPets or pet.mutation == "") and pet.rarityRank <= maxFuseRank then
 				if not fuseGroups[pet.name] then
@@ -3783,33 +4074,19 @@ function Fn.sellLowValuePets()
 		end
 	end
 
-	local candidates: { any } = {}
-	local skippedEquipped, skippedFavorite, skippedFuse, skippedMutated, skippedRarity = 0, 0, 0, 0, 0
-	local cheapestIncome: number? = nil
-
+	local candidates = {}
 	for _, pet in ipairs(pets) do
-		if pet.equipped then
-			skippedEquipped += 1
-		elseif pet.favorite then
-			skippedFavorite += 1
-		elseif fuseReservedIds[pet.id] then
-			skippedFuse += 1
-		elseif State.protectMutatedPets and pet.mutation ~= "" then
-			skippedMutated += 1
-		elseif keepRank and pet.rarityRank >= keepRank then
-			skippedRarity += 1
-		else
-			local income = Fn.getPetIncomePerSec(pet)
-			if cheapestIncome == nil or income < cheapestIncome then
-				cheapestIncome = income
-			end
+		if not pet.equipped
+			and not pet.favorite
+			and not fuseReservedIds[pet.id]
+			and not (State.protectMutatedPets and pet.mutation ~= "")
+			and not (keepRank and pet.rarityRank >= keepRank) then
 			table.insert(candidates, pet)
 		end
 	end
 
-	local idsToSell: { string } = {}
+	local idsToSell = {}
 	local percent = Fn.getSellPercent()
-	local overThreshold = 0
 	if percent then
 		local bestIncome = 0
 		for _, pet in ipairs(pets) do
@@ -3822,43 +4099,31 @@ function Fn.sellLowValuePets()
 		for _, pet in ipairs(candidates) do
 			if Fn.getPetIncomePerSec(pet) <= limit then
 				table.insert(idsToSell, pet.id)
-			else
-				overThreshold += 1
 			end
 		end
 	else
 		for _, pet in ipairs(candidates) do
 			if Fn.getPetIncomePerSec(pet) <= State.maxPetSellValue then
 				table.insert(idsToSell, pet.id)
-			else
-				overThreshold += 1
 			end
 		end
 	end
 
 	if #idsToSell == 0 then
-		local rule = if percent
-			then string.format("<= %s%% of best", Fn.shortNum(percent))
-			else string.format("<= $%s/s", Fn.shortNum(State.maxPetSellValue))
-		Fn.updatePetStatus(string.format(
-			"Sell: 0/%d (%s) | skip eq %d / fav %d / fuse %d / mut %d / rarity %d / over %d | cheapest %s",
-			#pets, rule,
-			skippedEquipped, skippedFavorite, skippedFuse, skippedMutated, skippedRarity, overThreshold,
-			if cheapestIncome then "$" .. Fn.shortNum(cheapestIncome) .. "/s" else "-"
-		))
+		Fn.updatePetStatus("Sell: 0 eligible pets")
 		return
 	end
 
 	if not Fn.tryApproachPetStation("sell") then
-		Fn.updatePetStatus("Sell: waiting to reach the booth...")
+		Fn.updatePetStatus("Sell: walking to booth...")
 		return
 	end
 
-	-- Prefer the real game remote: Inventory.SellSelected with an array of AnimalIds
 	local sellRemoteName = "SellSelected"
-	local invCfg = Mod.RemoteConfig and Mod.RemoteConfig.Inventory
-	if typeof(invCfg) == "table" and typeof(invCfg.SellSelected) == "table" and typeof(invCfg.SellSelected.Name) == "string" then
-		sellRemoteName = invCfg.SellSelected.Name
+	local invCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "Inventory")
+	local ssDef = typeof(invCfg) == "table" and safeGet(invCfg, "SellSelected")
+	if typeof(ssDef) == "table" and typeof(safeGet(ssDef, "Name")) == "string" then
+		sellRemoteName = safeGet(ssDef, "Name")
 	end
 
 	for i = 1, #idsToSell, Data.SELL_BATCH_SIZE do
@@ -3868,24 +4133,22 @@ function Fn.sellLowValuePets()
 		local batch = table.move(idsToSell, i, math.min(i + Data.SELL_BATCH_SIZE - 1, #idsToSell), 1, {})
 		local before = Fn.countRemainingPetIds(batch)
 
-		-- Try primary method first (array of ids)
-		local ok, res = Fn.invokeRemoteByName(sellRemoteName, table.clone(batch))
+		local ok = Fn.invokeRemoteByName(sellRemoteName, table.clone(batch))
 		task.wait(0.25)
 		local after = Fn.countRemainingPetIds(batch)
 		local soldCount = before - after
 
 		if soldCount <= 0 then
-			-- Fallback to generic discovery
 			ok, soldCount = Fn.executePetBatchAction("sell", batch, true)
 		end
 
-		if soldCount and soldCount > 0 then
+		if ok and soldCount and soldCount > 0 then
 			Counts.soldPets += soldCount
 			State.petsDirty = true
-			Fn.updatePetStatus(string.format("Sold %d pet(s)! (threshold $%s/s)", soldCount, Fn.shortNum(State.maxPetSellValue)))
+			Fn.updatePetStatus(string.format("Sold %d pet(s)!", soldCount))
 			task.wait(0.2)
 		else
-			Fn.updatePetStatus(string.format("Sell failed — check station / threshold ($%s/s)", Fn.shortNum(State.maxPetSellValue)))
+			Fn.updatePetStatus("Sell failed")
 			break
 		end
 	end
@@ -3902,84 +4165,102 @@ function Fn.hookBackpackDirty()
 	end
 end
 
--- ============================================================================
--- 15. GAME-MODULE HOOKS (throw / skip / shake)
--- These run on the game's own threads: never touch Rayfield UI from inside them,
--- only set State/Timers and let the loops repaint.
--- ============================================================================
--- Pure hooks: never touch Rayfield UI from inside game-thread hooks
-do
-	Mod.origWaitForPress = Mod.ThrowInput.WaitForPress
-	Mod.ThrowInput.WaitForPress = function(...)
-		local skipNow = Fn.isSkipActive()
-		if isAlive() and Fn.isThrowPhaseActive() and Mod.ThrowState.Phase == "Aiming" then
-			-- Small human-like jitter while still near-instant
-			task.wait(if skipNow then (0.03 + math.random() * 0.04) else 0.12)
-			Counts.throw += 1
-			State.pendingThrowLabel = "Perfect Throw!"
-			return true
-		end
-		if isAlive() and skipNow and (Mod.ThrowState.Phase == "Reveal" or Mod.ThrowState.Phase == "Landing") then
-			task.wait(0.03 + math.random() * 0.03)
-			State.pendingThrowLabel = "Skipped reveal / anim"
-			return true
-		end
-		return Mod.origWaitForPress(...)
-	end
-
-	Mod.SkipSetting.Pressed = function()
-		if isAlive() and Fn.isSkipActive() then
-			return true
-		end
-		return Mod.origSkipPressed()
-	end
-
-	Mod.SkipSetting.Scale = function()
-		if isAlive() and Fn.isSkipActive() then
-			return 100
-		end
-		return Mod.origSkipScale()
-	end
-
-	Mod.origSectionAt = Mod.ThrowTimingBar.SectionAt
-	Mod.ThrowTimingBar.SectionAt = function(progress: number)
-		if isAlive() and Fn.isThrowPhaseActive() then
-			return Data.PERFECT_SECTION
-		end
-		return Mod.origSectionAt(progress)
-	end
-
-	Mod.origRevealWait = Mod.ThrowRevealChoices.Wait
-	Mod.ThrowRevealChoices.Wait = function(canThrowAgain: boolean)
-		if isAlive() and Fn.isThrowPhaseActive() then
-			task.wait(if Fn.isSkipActive() then 0.03 else 0.25)
-			if Fn.pickBestBalutTool() ~= nil then
-				State.pendingThrowLabel = "Throwing Again..."
-				return "again"
-			end
-			State.pendingThrowLabel = "Out of balut"
-			return "back"
-		end
-		return Mod.origRevealWait(canThrowAgain)
-	end
-
-	Mod.origNextFood = Mod.ThrowRevealChoices.NextFood
-	Mod.ThrowRevealChoices.NextFood = function(currentFoodName: string)
-		if isAlive() and Fn.isThrowPhaseActive() then
-			local bestTool = Fn.pickBestBalutTool()
-			if bestTool then
-				local foodName = bestTool:GetAttribute("FoodName")
-				if typeof(foodName) == "string" then
-					return foodName
+local installedHooks = {}
+function Fn.installGameHooks()
+	if typeof(Mod.ThrowInput) == "table" and typeof(Mod.ThrowInput.WaitForPress) == "function" and not installedHooks.ThrowInput then
+		installedHooks.ThrowInput = true
+		Mod.origWaitForPress = Mod.ThrowInput.WaitForPress
+		Mod.ThrowInput.WaitForPress = function(...)
+			local skipNow = Fn.isSkipActive()
+			local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or nil
+			if isAlive() and Fn.isThrowPhaseActive() and phase == "Aiming" then
+				if not skipNow then
+					task.wait(0.1)
 				end
+				Counts.throw += 1
+				State.pendingThrowLabel = "Perfect Throw!"
+				return true
 			end
+			if isAlive() and skipNow and (phase == "Reveal" or phase == "Landing") then
+				State.pendingThrowLabel = "Skipped reveal"
+				return true
+			end
+			return Mod.origWaitForPress(...)
 		end
-		return Mod.origNextFood(currentFoodName)
 	end
 
-	if typeof(Mod.ThrowLuckCounter) == "table" and typeof(Mod.ThrowLuckCounter.Land) == "function" then
+	if typeof(Mod.SkipSetting) == "table" and not installedHooks.SkipSetting then
+		installedHooks.SkipSetting = true
+		Mod.origSkipPressed = Mod.SkipSetting.Pressed
+		Mod.origSkipScale = Mod.SkipSetting.Scale
+		Mod.SkipSetting.Pressed = function()
+			if isAlive() and Fn.isSkipActive() then
+				return true
+			end
+			if typeof(Mod.origSkipPressed) == "function" then
+				return Mod.origSkipPressed()
+			end
+			return false
+		end
+		Mod.SkipSetting.Scale = function()
+			if isAlive() and Fn.isSkipActive() then
+				return 100
+			end
+			if typeof(Mod.origSkipScale) == "function" then
+				return Mod.origSkipScale()
+			end
+			return 1
+		end
+	end
+
+	if typeof(Mod.ThrowTimingBar) == "table" and typeof(Mod.ThrowTimingBar.SectionAt) == "function" and not installedHooks.ThrowTimingBar then
+		installedHooks.ThrowTimingBar = true
+		Mod.origSectionAt = Mod.ThrowTimingBar.SectionAt
+		Mod.ThrowTimingBar.SectionAt = function(progress)
+			if isAlive() and Fn.isThrowPhaseActive() then
+				return Data.PERFECT_SECTION
+			end
+			return Mod.origSectionAt(progress)
+		end
+	end
+
+	if typeof(Mod.ThrowRevealChoices) == "table" and typeof(Mod.ThrowRevealChoices.Wait) == "function" and not installedHooks.ThrowRevealChoices then
+		installedHooks.ThrowRevealChoices = true
+		Mod.origRevealWait = Mod.ThrowRevealChoices.Wait
+		Mod.ThrowRevealChoices.Wait = function(canThrowAgain)
+			if isAlive() and (Fn.isThrowPhaseActive() or State.autoGoBackEnabled) then
+				if not Fn.isSkipActive() then
+					task.wait(0.15)
+				end
+				local nextTool, nextInfo = Fn.pickBestBalutTool()
+				if Fn.isThrowPhaseActive() and nextTool ~= nil then
+					State.pendingThrowLabel = string.format("Again: %s [%s]", nextInfo.name, nextInfo.rarity)
+					return "again"
+				end
+				State.pendingThrowLabel = "Going Back..."
+				return "back"
+			end
+			return Mod.origRevealWait(canThrowAgain)
+		end
+
+		if typeof(Mod.ThrowRevealChoices.NextFood) == "function" then
+			Mod.origNextFood = Mod.ThrowRevealChoices.NextFood
+			Mod.ThrowRevealChoices.NextFood = function(currentFoodName)
+				if isAlive() and Fn.isThrowPhaseActive() then
+					local bestTool, bestInfo = Fn.pickBestBalutTool()
+					if bestTool and bestInfo then
+						return bestInfo.name
+					end
+				end
+				return Mod.origNextFood(currentFoodName)
+			end
+		end
+	end
+
+	if typeof(Mod.ThrowLuckCounter) == "table" and typeof(Mod.ThrowLuckCounter.Land) == "function" and not installedHooks.ThrowLuckCounter then
+		installedHooks.ThrowLuckCounter = true
 		Mod.origLuckLand = Mod.ThrowLuckCounter.Land
-		Mod.ThrowLuckCounter.Land = function(luckMult: number, isRecord: boolean?, ...)
+		Mod.ThrowLuckCounter.Land = function(luckMult, isRecord, ...)
 			if isAlive() and typeof(luckMult) == "number" then
 				State.lastLandedLuck = luckMult
 				State.lastLandedRecord = (isRecord == true)
@@ -3989,14 +4270,12 @@ do
 	end
 end
 
--- ============================================================================
--- 16. CLEANUP / UNLOAD
--- ============================================================================
 local function cleanup()
 	restoreExecutorIdentity()
 	State.running = false
 	State.vendorBusy = false
 	State.petStationBusy = false
+	State.christmasBusy = false
 	State.rearmingThrowPad = false
 	State.fullAfkEnabled = false
 	State.autoBenchPressEnabled = false
@@ -4004,20 +4283,19 @@ local function cleanup()
 	State.unlockBenchShiftEnabled = false
 	State.autoThrowEnabled = false
 	State.autoThrowAtNightEnabled = false
-	State.throwBestAtNightEnabled = true
-	State.minDayThrowRarity = "Common"
 	State.autoBuyVendorEnabled = false
 	State.autoRollBuyEnabled = false
 	State.autoUpgradeRollEnabled = false
 	State.skipThrowEnabled = false
+	State.autoGoBackEnabled = false
 	State.autoClaimAfkRewardsEnabled = false
 	State.autoLiveEventsEnabled = false
-	State.autoSantaGiftsEnabled = false
+	State.autoChristmasWorldEnabled = false
+	State.autoChristmasClaimsEnabled = false
 	State.autoUlanCatchEnabled = false
 	State.autoFreeGiftsEnabled = false
 	State.autoDailyRewardsEnabled = false
 	State.autoOfflineEarningsEnabled = false
-	State.autoSimbangGabiEnabled = false
 	State.autoIndexClaimEnabled = false
 	State.autoLuckyThrowEnabled = false
 	State.autoGroupRewardsEnabled = false
@@ -4026,32 +4304,42 @@ local function cleanup()
 	State.autoEquipBestPetsEnabled = false
 	State.autoSellPetsEnabled = false
 	State.autoFusePetsEnabled = false
-	State.benchUpgradePhase = nil
-	State.pendingRollLabel = nil
-	State.pendingVendorLabel = nil
-	State.pendingEventLabel = nil
 	State.appliedSkipActive = false
 
 	Fn.clearNav()
 	Fn.syncNoShakeEffects()
 	Fn.syncThrowSkipTimers(false)
-	if typeof(Mod.ThrowPowerChoice) == "table" and typeof(Mod.ThrowPowerChoice.Set) == "function" then
-		pcall(function()
-			Mod.ThrowPowerChoice.Set(nil)
-		end)
+
+	if typeof(Mod.ThrowInput) == "table" and Mod.origWaitForPress then
+		Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
 	end
-	Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
-	Mod.ThrowTimingBar.SectionAt = Mod.origSectionAt
-	Mod.ThrowRevealChoices.Wait = Mod.origRevealWait
-	Mod.ThrowRevealChoices.NextFood = Mod.origNextFood
-	if Mod.origLuckLand and typeof(Mod.ThrowLuckCounter) == "table" then
+	if typeof(Mod.ThrowTimingBar) == "table" and Mod.origSectionAt then
+		Mod.ThrowTimingBar.SectionAt = Mod.origSectionAt
+	end
+	if typeof(Mod.ThrowRevealChoices) == "table" then
+		if Mod.origRevealWait then
+			Mod.ThrowRevealChoices.Wait = Mod.origRevealWait
+		end
+		if Mod.origNextFood then
+			Mod.ThrowRevealChoices.NextFood = Mod.origNextFood
+		end
+	end
+	if typeof(Mod.ThrowLuckCounter) == "table" and Mod.origLuckLand then
 		Mod.ThrowLuckCounter.Land = Mod.origLuckLand
 	end
-	Mod.SkipSetting.Pressed = Mod.origSkipPressed
-	Mod.SkipSetting.Scale = Mod.origSkipScale
-	pcall(function()
-		Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
-	end)
+	if typeof(Mod.SkipSetting) == "table" then
+		if Mod.origSkipPressed then
+			Mod.SkipSetting.Pressed = Mod.origSkipPressed
+		end
+		if Mod.origSkipScale then
+			Mod.SkipSetting.Scale = Mod.origSkipScale
+		end
+		if typeof(Mod.SkipSetting.SetEnabled) == "function" then
+			pcall(function()
+				Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
+			end)
+		end
+	end
 
 	for _, conn in ipairs(connections) do
 		if conn.Connected then
@@ -4068,21 +4356,16 @@ if liveState and liveState.onCleanup then
 	liveState.onCleanup(cleanup)
 end
 
--- ============================================================================
--- 17. UI CONSTRUCTION
--- ============================================================================
--- Build clean, streamlined UI controls
 do
 	restoreExecutorIdentity()
 
-	-- TAB 1: AFK & OVERVIEW
 	Tabs.afk:CreateSection("Full AFK Cycle (Bench -> Roll -> Throw)")
 
 	UI.controls.fullAfkToggle = Tabs.afk:CreateToggle({
-		Name = "Full AFK Loop (Bench → Roll → Throw)",
+		Name = "Full AFK Loop (Bench -> Roll -> Throw)",
 		CurrentValue = false,
 		Flag = "FullAfkLoop",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.fullAfkEnabled = enabled
 			State.afkPhase = if enabled then "Bench" else "Idle"
 			Fn.updateOverviewStatus()
@@ -4090,9 +4373,6 @@ do
 			Fn.updateBenchStatus()
 			Fn.updateRollStatus()
 			Fn.updateThrowStatus()
-			if enabled then
-				notify("Full AFK", "Bench → Roll → Throw cycle started", 2)
-			end
 		end,
 	})
 
@@ -4103,7 +4383,7 @@ do
 		Suffix = "s",
 		CurrentValue = 60,
 		Flag = "AfkBenchDuration",
-		Callback = function(val: number)
+		Callback = function(val)
 			State.afkBenchSeconds = val
 		end,
 	})
@@ -4115,7 +4395,7 @@ do
 		Suffix = "s",
 		CurrentValue = 20,
 		Flag = "AfkRollDuration",
-		Callback = function(val: number)
+		Callback = function(val)
 			State.afkRollSeconds = val
 		end,
 	})
@@ -4127,217 +4407,60 @@ do
 		Suffix = "s",
 		CurrentValue = 30,
 		Flag = "AfkThrowDuration",
-		Callback = function(val: number)
+		Callback = function(val)
 			State.afkThrowSeconds = val
 		end,
 	})
 
-	Tabs.afk:CreateSection("Rewards, Live Events & Utility")
+	Tabs.afk:CreateSection("Rewards & Safety")
 
 	UI.controls.autoClaimAfkRewardsToggle = Tabs.afk:CreateToggle({
-		Name = "Auto Claim & Reset AFK Rewards",
+		Name = "Auto Claim Playtime / AFK Rewards",
 		CurrentValue = false,
 		Flag = "AutoClaimAfkRewards",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoClaimAfkRewardsEnabled = enabled
 			Fn.updateAfkStatus()
 		end,
 	})
 
-	-- (Live events / rebirth / QoL moved to Extra tab)
-
-	Tabs.extra:CreateSection("Holiday / Update Events")
-
-	UI.controls.autoSantaGiftsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Collect Santa Presents",
-		CurrentValue = false,
-		Flag = "AutoSantaGifts",
-		Callback = function(enabled: boolean)
-			State.autoSantaGiftsEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoUlanCatchToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Catch Balut Rain (Ulan)",
-		CurrentValue = false,
-		Flag = "AutoUlanCatch",
-		Callback = function(enabled: boolean)
-			State.autoUlanCatchEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoFreeGiftsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Spin Free Gifts (when ready)",
-		CurrentValue = false,
-		Flag = "AutoFreeGifts",
-		Callback = function(enabled: boolean)
-			State.autoFreeGiftsEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoDailyRewardsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Daily Rewards",
-		CurrentValue = false,
-		Flag = "AutoDailyRewards",
-		Callback = function(enabled: boolean)
-			State.autoDailyRewardsEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoOfflineEarningsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Offline Earnings",
-		CurrentValue = false,
-		Flag = "AutoOfflineEarnings",
-		Callback = function(enabled: boolean)
-			State.autoOfflineEarningsEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoSimbangGabiToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Simbang Gabi (Pasko)",
-		CurrentValue = false,
-		Flag = "AutoSimbangGabi",
-		Callback = function(enabled: boolean)
-			State.autoSimbangGabiEnabled = enabled
-		end,
-	})
-
-	Tabs.extra:CreateSection("Index · Lucky Throw · Group")
-
-	UI.controls.autoIndexClaimToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Animal Index Rewards",
-		CurrentValue = false,
-		Flag = "AutoIndexClaim",
-		Callback = function(enabled: boolean)
-			State.autoIndexClaimEnabled = enabled
-		end,
-	})
-
-	UI.controls.autoLuckyThrowToggle = Tabs.extra:CreateToggle({
-		Name = "Keep Lucky Throw ON (if you have charges)",
-		CurrentValue = false,
-		Flag = "AutoLuckyThrow",
-		Callback = function(enabled: boolean)
-			State.autoLuckyThrowEnabled = enabled
-			if enabled then
-				Fn.ensureLuckyThrowOn()
-			end
-		end,
-	})
-
-	UI.controls.autoGroupRewardsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Group Rewards",
-		CurrentValue = false,
-		Flag = "AutoGroupRewards",
-		Callback = function(enabled: boolean)
-			State.autoGroupRewardsEnabled = enabled
-		end,
-	})
-
-	Tabs.extra:CreateSection("Codes (QoL)")
-
-	UI.controls.codeInput = Tabs.extra:CreateInput({
-		Name = "Redeem Code",
-		PlaceholderText = "ENTER CODE",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(text: string)
-			local code = string.gsub(text or "", "^%s*(.-)%s*$", "%1")
-			if code == "" then
-				return
-			end
-			local ok = Fn.redeemCode(code)
-			notify("Code", if ok then ("Redeemed: " .. code) else ("Failed: " .. code), 3)
-		end,
-	})
-
-	Tabs.extra:CreateSection("Live Events & Progression")
-
-	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Farm Live Events (UFO & Disco)",
-		CurrentValue = false,
-		Flag = "AutoLiveEvents",
-		Callback = function(enabled: boolean)
-			State.autoLiveEventsEnabled = enabled
-			State.pendingEventLabel = nil
-			Fn.updateOverviewStatus()
-			Fn.updateAfkStatus()
-			Fn.updateBenchStatus()
-			Fn.updateRollStatus()
-			Fn.updateThrowStatus()
-		end,
-	})
-
-	UI.controls.autoRebirthToggle = Tabs.extra:CreateToggle({
+	UI.controls.autoRebirthToggle = Tabs.afk:CreateToggle({
 		Name = "Auto Rebirth",
 		CurrentValue = false,
 		Flag = "AutoRebirth",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoRebirthEnabled = enabled
 			Fn.updateAfkStatus()
 		end,
 	})
 
-	Tabs.extra:CreateSection("QoL & Safety")
-
-	UI.controls.noLevelUpShakeToggle = Tabs.extra:CreateToggle({
-		Name = "Disable Level-Up & Throw Shake",
-		CurrentValue = true,
-		Flag = "NoLevelUpShake",
-		Callback = function(enabled: boolean)
-			State.noLevelUpShakeEnabled = enabled
-			Fn.syncNoShakeEffects()
-		end,
-	})
-
-	UI.controls.antiAfkToggle = Tabs.extra:CreateToggle({
+	UI.controls.antiAfkToggle = Tabs.afk:CreateToggle({
 		Name = "Anti-AFK (Prevent Idle Kick)",
 		CurrentValue = true,
 		Flag = "AntiAfk",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.antiAfkEnabled = enabled
 			Fn.updateAfkStatus()
 		end,
 	})
 
-	UI.controls.allowTeleportFallbackToggle = Tabs.extra:CreateToggle({
-		Name = "Allow Teleport Fallback if Stuck (OFF = Always Walk)",
-		CurrentValue = false,
-		Flag = "AllowTeleportFallback",
-		Callback = function(enabled: boolean)
-			State.allowTeleportFallback = enabled
+	UI.controls.noLevelUpShakeToggle = Tabs.afk:CreateToggle({
+		Name = "Disable Level-Up & Throw Shake",
+		CurrentValue = true,
+		Flag = "NoLevelUpShake",
+		Callback = function(enabled)
+			State.noLevelUpShakeEnabled = enabled
+			Fn.syncNoShakeEffects()
 		end,
 	})
 
-	Tabs.extra:CreateSection("Live Game Data")
-
-	Tabs.extra:CreateParagraph({
-		Title = "Dynamic Configs",
-		Content = "Rarities & balut lists are loaded from the game at runtime (FoodConfig / AnimalsConfig / MutationsConfig). After a game update, re-execute the loadstring — no hardcoded lists.",
-	})
-
-	Tabs.extra:CreateButton({
-		Name = "Print Loaded Rarities / Balut Counts",
-		Callback = function()
-			local rarities = table.concat(Data.RARITY_ORDER, ", ")
-			notify("Live Data", string.format("%d rarities | %d baluts | %d vendor items", #Data.RARITY_ORDER, #Data.buyableBalutNames, #Data.vendorBalutNames), 4)
-			print("[BalutHub] Rarities:", rarities)
-			print("[BalutHub] Baluts:", table.concat(Data.buyableBalutNames, ", "))
-		end,
-	})
-
-	Tabs.extra:CreateButton({
-		Name = "Unload Balut Hub",
-		Callback = cleanup,
-	})
-
-	-- TAB 2: BENCH
 	Tabs.bench:CreateSection("Bench Automation & QoL")
 
 	UI.controls.autoBenchPressToggle = Tabs.bench:CreateToggle({
 		Name = "Auto Bench Press + Auto 2x",
 		CurrentValue = false,
 		Flag = "AutoBenchPress",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoBenchPressEnabled = enabled
 			Fn.updateOverviewStatus()
 			Fn.updateBenchStatus()
@@ -4352,18 +4475,17 @@ do
 		Name = "Auto Upgrade Bench",
 		CurrentValue = false,
 		Flag = "AutoUpgradeBench",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoUpgradeBenchEnabled = enabled
 			Fn.updateBenchStatus()
 		end,
 	})
 
-
 	UI.controls.unlockBenchShiftToggle = Tabs.bench:CreateToggle({
 		Name = "Unlock Shift-Lock on Bench",
 		CurrentValue = true,
 		Flag = "UnlockBenchShift",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.unlockBenchShiftEnabled = enabled
 			if enabled then
 				Fn.enforceBenchShiftUnlock()
@@ -4371,7 +4493,6 @@ do
 		end,
 	})
 
-	-- TAB 3: ROLL & NIGHT VENDOR
 	Tabs.roll:CreateSection("Balut Roll Station")
 
 	UI.dropdowns.rollBuyModeDropdown = Tabs.roll:CreateDropdown({
@@ -4380,7 +4501,7 @@ do
 		CurrentOption = { "Minimum Rarity" },
 		MultipleOptions = false,
 		Flag = "RollBuyMode",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.rollBuyMode = selected
@@ -4389,12 +4510,12 @@ do
 	})
 
 	UI.dropdowns.minBuyRarityDropdown = Tabs.roll:CreateDropdown({
-		Name = "Minimum Rarity to Buy",
-		Options = Data.RARITY_ORDER,
+		Name = "Minimum Balut Rarity to Buy",
+		Options = Data.BALUT_RARITY_ORDER,
 		CurrentOption = { "Rare" },
 		MultipleOptions = false,
 		Flag = "MinBuyRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.minBuyRarity = selected
@@ -4408,7 +4529,7 @@ do
 		CurrentOption = { Data.buyableBalutNames[1] or "Balut" },
 		MultipleOptions = false,
 		Flag = "TargetBalut",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.targetBalutName = selected
@@ -4420,27 +4541,12 @@ do
 		Name = "Auto Roll & Buy Balut",
 		CurrentValue = false,
 		Flag = "AutoRollBuy",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoRollBuyEnabled = enabled
 			State.pendingRollLabel = nil
-			if not enabled then
-				pcall(Fn.stopOfficialAutoRoll)
-			end
 			Fn.updateOverviewStatus()
 			Fn.updateRollStatus()
 			Fn.updateBenchStatus()
-		end,
-	})
-
-	UI.controls.useOfficialAutoRollToggle = Tabs.roll:CreateToggle({
-		Name = "Official AutoRoll (gamepass only — keep OFF)",
-		CurrentValue = false,
-		Flag = "UseOfficialAutoRoll",
-		Callback = function(enabled: boolean)
-			State.useOfficialAutoRoll = enabled
-			if not enabled then
-				pcall(Fn.stopOfficialAutoRoll)
-			end
 		end,
 	})
 
@@ -4448,13 +4554,13 @@ do
 		Name = "Auto Upgrade Roll Stats",
 		CurrentValue = false,
 		Flag = "AutoUpgradeRoll",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoUpgradeRollEnabled = enabled
 			Fn.updateRollStatus()
 		end,
 	})
 
-	Tabs.roll:CreateSection("Night Vendor (One-Time Cash Buy)")
+	Tabs.roll:CreateSection("Night Vendor (Once Per Stock)")
 
 	UI.dropdowns.vendorBuyModeDropdown = Tabs.roll:CreateDropdown({
 		Name = "Night Vendor Buy Mode",
@@ -4462,7 +4568,7 @@ do
 		CurrentOption = { "All Affordable" },
 		MultipleOptions = false,
 		Flag = "VendorBuyMode",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.vendorBuyMode = selected
@@ -4471,12 +4577,12 @@ do
 	})
 
 	UI.dropdowns.minVendorRarityDropdown = Tabs.roll:CreateDropdown({
-		Name = "Night Vendor Minimum Rarity",
-		Options = Data.RARITY_ORDER,
+		Name = "Night Vendor Minimum Balut Rarity",
+		Options = Data.BALUT_RARITY_ORDER,
 		CurrentOption = { "Rare" },
 		MultipleOptions = false,
 		Flag = "MinVendorRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.minVendorRarity = selected
@@ -4490,7 +4596,7 @@ do
 		CurrentOption = { Data.vendorBalutNames[1] or "Admin Balut" },
 		MultipleOptions = false,
 		Flag = "TargetVendorBalut",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.targetVendorBalutName = selected
@@ -4499,10 +4605,10 @@ do
 	})
 
 	UI.controls.autoBuyVendorToggle = Tabs.roll:CreateToggle({
-		Name = "Auto Buy Night Vendor (Once Per Stock)",
+		Name = "Auto Buy Night Vendor",
 		CurrentValue = false,
 		Flag = "AutoBuyVendor",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoBuyVendorEnabled = enabled
 			if not enabled then
 				State.vendorBusy = false
@@ -4518,14 +4624,13 @@ do
 		end,
 	})
 
-	-- TAB 4: THROW
 	Tabs.throw:CreateSection("Throw Automation")
 
 	UI.controls.autoThrowToggle = Tabs.throw:CreateToggle({
 		Name = "Auto Throw",
 		CurrentValue = false,
 		Flag = "AutoThrow",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoThrowEnabled = enabled
 			State.pendingThrowLabel = nil
 			Timers.onPadIdleSince = 0
@@ -4538,16 +4643,25 @@ do
 	})
 
 	UI.controls.skipThrowToggle = Tabs.throw:CreateToggle({
-		Name = "Skip Throw Animations / Reveal",
+		Name = "True Skip Throw Animations & Reveal",
 		CurrentValue = false,
 		Flag = "SkipThrow",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.skipThrowEnabled = enabled
 			Fn.syncSkipSetting()
-			Fn.updateThrowStatus()
 			if enabled then
-				notify("Skip Throw", "Animations & reveal skip ON", 2)
+				Fn.stopThrowAnimations()
 			end
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.controls.autoGoBackToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Go Back After Throw",
+		CurrentValue = true,
+		Flag = "AutoGoBack",
+		Callback = function(enabled)
+			State.autoGoBackEnabled = enabled
 		end,
 	})
 
@@ -4555,7 +4669,7 @@ do
 		Name = "Auto Throw at Night (After Vendor)",
 		CurrentValue = false,
 		Flag = "AutoThrowAtNight",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoThrowAtNightEnabled = enabled
 			State.pendingThrowLabel = nil
 			Timers.onPadIdleSince = 0
@@ -4567,44 +4681,42 @@ do
 		end,
 	})
 
-	Tabs.throw:CreateSection("Day / Night Balut Rules")
+	Tabs.throw:CreateSection("Balut Day / Night Rarity Filter")
 
 	UI.controls.throwBestAtNightToggle = Tabs.throw:CreateToggle({
-		Name = "Prefer Best Balut at Night (still respects Reserve)",
+		Name = "Throw Best Available Balut at Night",
 		CurrentValue = true,
 		Flag = "ThrowBestAtNight",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.throwBestAtNightEnabled = enabled
 			Fn.updateThrowStatus()
-			Fn.updateBenchStatus()
 		end,
 	})
 
 	UI.dropdowns.minDayThrowRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Max Rarity to Throw (Day) — this & below",
-		Options = Data.RARITY_ORDER,
+		Name = "Minimum Balut Rarity to Throw (Day)",
+		Options = Data.BALUT_RARITY_ORDER,
 		CurrentOption = { "Common" },
 		MultipleOptions = false,
 		Flag = "MinDayThrowRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.minDayThrowRarity = selected
 				Fn.updateThrowStatus()
-				Fn.updateBenchStatus()
 			end
 		end,
 	})
 
-	Tabs.throw:CreateSection("Throw Safeguards")
+	Tabs.throw:CreateSection("Balut Safeguards")
 
 	UI.dropdowns.reserveBalutRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Reserve Rarity & Above (Never Throw)",
+		Name = "Reserve Balut Rarity & Above (Never Throw)",
 		Options = Data.RESERVE_BALUT_OPTIONS,
 		CurrentOption = { "None (Throw All)" },
 		MultipleOptions = false,
 		Flag = "ReserveBalutRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.reserveBalutRarity = selected
@@ -4616,58 +4728,19 @@ do
 		Name = "Train on Bench When Out of Balut",
 		CurrentValue = true,
 		Flag = "FallbackBenchWhenNoBalut",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.fallbackBenchWhenNoBalut = enabled
 			Fn.updateBenchStatus()
 		end,
 	})
 
-	Tabs.throw:CreateSection("Area Power (reach pets by zone)")
-
-	UI.controls.autoAreaPowerToggle = Tabs.throw:CreateToggle({
-		Name = "Auto Set Power for Target Area",
-		CurrentValue = true,
-		Flag = "AutoAreaPower",
-		Callback = function(enabled: boolean)
-			State.autoAreaPowerEnabled = enabled
-			Fn.applyThrowPowerForArea()
-			Fn.updateThrowStatus()
-		end,
-	})
-
-	UI.dropdowns.targetThrowAreaDropdown = Tabs.throw:CreateDropdown({
-		Name = "Target Area (sets throw power)",
-		Options = Data.THROW_AREA_OPTIONS,
-		CurrentOption = { State.targetThrowArea },
-		MultipleOptions = false,
-		Flag = "TargetThrowArea",
-		Callback = function(option)
-			local value = option
-			if typeof(option) == "table" then
-				value = option[1]
-			end
-			if typeof(value) == "string" then
-				State.targetThrowArea = value
-				Fn.applyThrowPowerForArea()
-				local p = Fn.getAreaPower(value)
-				if value == "Max Power" then
-					notify("Area Power", "Using maximum throw power", 2)
-				elseif typeof(p) == "number" then
-					notify("Area Power", ("%s needs ~%s power"):format(value, Fn.shortNum(p)), 2.5)
-				end
-				Fn.updateThrowStatus()
-			end
-		end,
-	})
-
-	-- TAB 5: PETS
 	Tabs.pets:CreateSection("Smart Auto Equip")
 
 	UI.controls.autoEquipBestPetsToggle = Tabs.pets:CreateToggle({
 		Name = "Auto Equip Best Pets",
 		CurrentValue = false,
 		Flag = "AutoEquipBestPets",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoEquipBestPetsEnabled = enabled
 			State.petsDirty = true
 			Fn.updatePetStatus(if enabled then "Equipping best..." else "Idle")
@@ -4685,21 +4758,21 @@ do
 		Suffix = "s",
 		CurrentValue = 25,
 		Flag = "AutoEquipInterval",
-		Callback = function(val: number)
+		Callback = function(val)
 			State.autoEquipInterval = val
 			Fn.updatePetStatus()
 		end,
 	})
 
-	Tabs.pets:CreateSection("Auto Fuse (" .. tostring(Data.FUSE_REQUIRED_COUNT) .. " Same Pets)")
+	Tabs.pets:CreateSection("Auto Fuse (Pet Rarity)")
 
 	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
-		Name = "Max Rarity to Auto Fuse",
-		Options = Data.RARITY_ORDER,
+		Name = "Max Pet Rarity to Auto Fuse",
+		Options = Data.PET_RARITY_ORDER,
 		CurrentOption = { "Legendary" },
 		MultipleOptions = false,
 		Flag = "MaxFuseRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.maxFuseRarity = selected
@@ -4708,17 +4781,17 @@ do
 	})
 
 	UI.controls.autoFusePetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Fuse Duplicate Pets (Before Sell)",
+		Name = "Auto Fuse Duplicate Pets",
 		CurrentValue = false,
 		Flag = "AutoFusePets",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoFusePetsEnabled = enabled
 			Timers.fusePets = 0
 			Fn.updatePetStatus(if enabled then "Scanning fuse..." else "Idle")
 		end,
 	})
 
-	Tabs.pets:CreateSection("Auto Sell & Safeguards")
+	Tabs.pets:CreateSection("Auto Sell & Pet Safeguards")
 
 	UI.controls.maxPetSellInput = Tabs.pets:CreateInput({
 		Name = "Max $/s to Sell (5K / 10M / 500Sp) or % (25%)",
@@ -4726,7 +4799,7 @@ do
 		PlaceholderText = "e.g. 5K, 10M, 500Sp or 25%",
 		RemoveTextAfterFocusLost = false,
 		Flag = "MaxPetSellValue",
-		Callback = function(text: string)
+		Callback = function(text)
 			State.maxPetSellText = text
 			local parsed = Fn.parseSuffixNumber(text)
 			if parsed and parsed >= 0 then
@@ -4740,18 +4813,18 @@ do
 		Name = "Protect Mutated Pets",
 		CurrentValue = true,
 		Flag = "ProtectMutatedPets",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.protectMutatedPets = enabled
 		end,
 	})
 
 	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
-		Name = "Minimum Rarity to Keep",
-		Options = Data.KEEP_RARITY_OPTIONS,
+		Name = "Minimum Pet Rarity to Keep",
+		Options = Data.KEEP_PET_OPTIONS,
 		CurrentOption = { "Mythic" },
 		MultipleOptions = false,
 		Flag = "MinPetKeepRarity",
-		Callback = function(opt: any)
+		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" then
 				State.minPetKeepRarity = selected
@@ -4760,10 +4833,10 @@ do
 	})
 
 	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Sell Pets ≤ Max $/s",
+		Name = "Auto Sell Pets <= Max $/s",
 		CurrentValue = false,
 		Flag = "AutoSellPets",
-		Callback = function(enabled: boolean)
+		Callback = function(enabled)
 			State.autoSellPetsEnabled = enabled
 			Timers.sellPets = 0
 			Fn.updatePetStatus(if enabled then "Scanning sell..." else "Idle")
@@ -4789,71 +4862,169 @@ do
 		end,
 	})
 
-	-- TAB 6: CONFIGS
-	Tabs.config:CreateSection("Profile Management")
+	Tabs.extra:CreateSection("Christmas & Santa Event")
 
-	Tabs.config:CreateButton({
-		Name = "Save Config",
-		Callback = function()
-			Fn.saveConfig()
-		end,
-	})
-
-	Tabs.config:CreateButton({
-		Name = "Load Config",
-		Callback = function()
-			Fn.loadConfig(false)
-		end,
-	})
-
-	Tabs.config:CreateButton({
-		Name = "Delete Saved Config",
-		Callback = function()
-			restoreExecutorIdentity()
-			if typeof(delfile) == "function" and typeof(isfile) == "function" then
-				local okExists, exists = pcall(isfile, CONFIG_FILE)
-				if okExists and exists then
-					local ok = pcall(delfile, CONFIG_FILE)
-					if ok then
-						Status.config:Set("Deleted " .. CONFIG_FILE)
-						notify("Config Deleted", "Saved config removed.", 2.5)
-					else
-						Status.config:Set("Delete failed")
-					end
-				else
-					Status.config:Set("No config to delete")
-				end
+	UI.controls.autoChristmasWorldToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Collect Christmas Presents & Carolers (Walk)",
+		CurrentValue = false,
+		Flag = "AutoChristmasWorld",
+		Callback = function(enabled)
+			State.autoChristmasWorldEnabled = enabled
+			if not enabled then
+				State.christmasBusy = false
+				Fn.stopWalk("BlockingWalk")
+				Fn.updateChristmasStatus("Idle")
 			else
-				Status.config:Set("delfile not supported")
+				Fn.updateChristmasStatus("Scanning presents...")
 			end
 		end,
 	})
 
-	UI.controls.autoLoadConfigToggle = Tabs.config:CreateToggle({
-		Name = "Auto Load Config on Start",
+	UI.controls.autoChristmasClaimsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Simbang Gabi & Aguinaldo Rewards",
 		CurrentValue = false,
-		Flag = "AutoLoadConfig",
-		Callback = function(enabled: boolean)
-			State.autoLoadConfigEnabled = enabled
+		Flag = "AutoChristmasClaims",
+		Callback = function(enabled)
+			State.autoChristmasClaimsEnabled = enabled
+			if enabled then
+				task.spawn(function()
+					restoreExecutorIdentity()
+					Fn.claimAllChristmasRewards()
+				end)
+			end
 		end,
 	})
 
-	Tabs.config:CreateButton({
-		Name = "Reset All Settings to Default",
+	Tabs.extra:CreateButton({
+		Name = "Claim All Christmas Rewards Now",
 		Callback = function()
-			Fn.applyConfigTable(Fn.getDefaultConfigTable())
-			Status.config:Set("Reset to defaults")
-			notify("Config Reset", "All settings restored to default.", 2.5)
+			task.spawn(function()
+				restoreExecutorIdentity()
+				local ok = Fn.claimAllChristmasRewards()
+				notify("Christmas Event", if ok then "Claimed Simbang Gabi / Aguinaldo rewards!" else "No Christmas rewards ready right now", 2.5)
+			end)
 		end,
+	})
+
+	Tabs.extra:CreateSection("Balut Rain & Live Events")
+
+	UI.controls.autoUlanCatchToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Catch Balut Rain (Ulan)",
+		CurrentValue = false,
+		Flag = "AutoUlanCatch",
+		Callback = function(enabled)
+			State.autoUlanCatchEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Farm Live Events (UFO & Disco)",
+		CurrentValue = false,
+		Flag = "AutoLiveEvents",
+		Callback = function(enabled)
+			State.autoLiveEventsEnabled = enabled
+			State.pendingEventLabel = nil
+			Fn.updateOverviewStatus()
+			Fn.updateAfkStatus()
+			Fn.updateBenchStatus()
+			Fn.updateRollStatus()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	Tabs.extra:CreateSection("Daily · Free Gifts · Index · Group")
+
+	UI.controls.autoFreeGiftsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Spin Free Gifts",
+		CurrentValue = false,
+		Flag = "AutoFreeGifts",
+		Callback = function(enabled)
+			State.autoFreeGiftsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoDailyRewardsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Daily Rewards",
+		CurrentValue = false,
+		Flag = "AutoDailyRewards",
+		Callback = function(enabled)
+			State.autoDailyRewardsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoOfflineEarningsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Offline Earnings",
+		CurrentValue = false,
+		Flag = "AutoOfflineEarnings",
+		Callback = function(enabled)
+			State.autoOfflineEarningsEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoIndexClaimToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Animal Index Rewards",
+		CurrentValue = false,
+		Flag = "AutoIndexClaim",
+		Callback = function(enabled)
+			State.autoIndexClaimEnabled = enabled
+		end,
+	})
+
+	UI.controls.autoLuckyThrowToggle = Tabs.extra:CreateToggle({
+		Name = "Keep Lucky Throw ON",
+		CurrentValue = false,
+		Flag = "AutoLuckyThrow",
+		Callback = function(enabled)
+			State.autoLuckyThrowEnabled = enabled
+			if enabled then
+				Fn.ensureLuckyThrowOn()
+			end
+		end,
+	})
+
+	UI.controls.autoGroupRewardsToggle = Tabs.extra:CreateToggle({
+		Name = "Auto Claim Group Rewards",
+		CurrentValue = false,
+		Flag = "AutoGroupRewards",
+		Callback = function(enabled)
+			State.autoGroupRewardsEnabled = enabled
+		end,
+	})
+
+	Tabs.extra:CreateSection("Codes & System")
+
+	UI.controls.codeInput = Tabs.extra:CreateInput({
+		Name = "Redeem Code",
+		PlaceholderText = "ENTER CODE",
+		RemoveTextAfterFocusLost = false,
+		Callback = function(text)
+			local code = string.gsub(text or "", "^%s*(.-)%s*$", "%1")
+			if code == "" then
+				return
+			end
+			local ok = Fn.redeemCode(code)
+			notify("Code", if ok then ("Redeemed: " .. code) else ("Failed: " .. code), 3)
+		end,
+	})
+
+	Tabs.extra:CreateButton({
+		Name = "Refresh Live Game Data",
+		Callback = function()
+			syncGameData()
+			notify("Balut Hub", string.format("Synced %d balut rarities | %d pet rarities", #Data.BALUT_RARITY_ORDER, #Data.PET_RARITY_ORDER), 2.5)
+		end,
+	})
+
+	Tabs.extra:CreateButton({
+		Name = "Unload Balut Hub",
+		Callback = cleanup,
 	})
 end
 
--- ============================================================================
--- 18. EVENT LISTENERS & STARTUP
--- ============================================================================
--- Event Listeners & Startup
 do
 	restoreExecutorIdentity()
+	setupUlanListeners()
+	syncGameData()
 
 	trackConnection(LocalPlayer.Idled, function()
 		if isAlive() and State.antiAfkEnabled then
@@ -4909,8 +5080,8 @@ do
 		Fn.bindCharacterBenchWatcher(LocalPlayer.Character)
 	end
 
-	trackConnection(LocalPlayer.CharacterAdded, function(newChar: Model)
-		table.clear(Cache) -- plot/marker/equipped caches are stale after a respawn
+	trackConnection(LocalPlayer.CharacterAdded, function(newChar)
+		table.clear(Cache)
 		Fn.clearNav()
 		Fn.bindCharacterBenchWatcher(newChar)
 		task.wait(0.5)
@@ -4925,26 +5096,13 @@ do
 		if not isAlive() then
 			return
 		end
-		if typeof(readfile) == "function" then
-			local exists = true
-			if typeof(isfile) == "function" then
-				local okEx, resEx = pcall(isfile, CONFIG_FILE)
-				exists = okEx and resEx == true
-			end
-			if exists then
-				local okR, raw = pcall(readfile, CONFIG_FILE)
-				if okR and typeof(raw) == "string" and raw ~= "" then
-					local okD, dec = pcall(function()
-						return HttpService:JSONDecode(raw)
-					end)
-					if okD and typeof(dec) == "table" and dec.autoLoadConfigEnabled == true then
-						Fn.applyConfigTable(dec)
-						Status.config:Set("Auto-loaded " .. CONFIG_FILE)
-					end
-				end
-			end
-		end
-		notify("Balut Hub Ready", "v2.10 — smooth continuous walk + live configs", 2.5)
+		pcall(function()
+			Rayfield:LoadConfiguration()
+		end)
+		Fn.syncNoShakeEffects()
+		Fn.enforceBenchShiftUnlock()
+		Fn.syncSkipSetting()
+		notify("Balut Hub Ready", "Loaded cleanly with separate Balut/Pet rarities & Christmas event", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -4957,12 +5115,9 @@ do
 	Fn.updateVendorStatus()
 	Fn.updateThrowStatus()
 	Fn.updatePetStatus()
+	Fn.updateChristmasStatus("Idle")
 end
 
--- ============================================================================
--- 19. BACKGROUND LOOPS
--- ============================================================================
--- Live Overview & Bench Telemetry Updater (adaptive rate)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -4976,7 +5131,6 @@ task.spawn(function()
 	end
 end)
 
--- Full AFK Timed Orchestrator: Bench -> Roll -> Throw
 task.spawn(function()
 	restoreExecutorIdentity()
 	local sequence = { "Bench", "Roll", "Throw" }
@@ -5018,10 +5172,11 @@ task.spawn(function()
 			end
 
 			if isAlive() and State.fullAfkEnabled and not Fn.isNightOverrideActive() and not Fn.isLiveEventOverrideActive() then
-				if currentPhase == "Throw" and Mod.ThrowState.Phase ~= "Idle" then
+				local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
+				if currentPhase == "Throw" and throwPhase ~= "Idle" then
 					Fn.updateAfkStatus("Finishing throw...")
 					local waitUntil = os.clock() + 4
-					while isAlive() and State.fullAfkEnabled and Mod.ThrowState.Phase ~= "Idle" and os.clock() < waitUntil do
+					while isAlive() and State.fullAfkEnabled and ((typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle") ~= "Idle" and os.clock() < waitUntil do
 						task.wait(0.2)
 					end
 				end
@@ -5034,35 +5189,24 @@ task.spawn(function()
 	end
 end)
 
--- Auto Claim & Reset AFK (Playtime) Rewards + AFK Heartbeat
 task.spawn(function()
 	restoreExecutorIdentity()
-	local pingInterval = (typeof(Mod.AFKConfig) == "table" and Mod.AFKConfig.PING_INTERVAL_SECONDS) or 10
-
 	while isAlive() do
+		local pingInterval = (typeof(Mod.AFKConfig) == "table" and safeGet(Mod.AFKConfig, "PING_INTERVAL_SECONDS")) or 10
 		if State.autoClaimAfkRewardsEnabled then
 			if os.clock() - Timers.afkPing >= pingInterval then
 				Timers.afkPing = os.clock()
-				local afkActiveDef = Mod.RemoteConfig.AFK and Mod.RemoteConfig.AFK.Active
-				if afkActiveDef and afkActiveDef.Name then
-					pcall(function()
-						Mod.NetModule:RemoteEvent(afkActiveDef.Name):FireServer()
-					end)
-				end
+				local afkCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "AFK")
+				local activeDef = typeof(afkCfg) == "table" and safeGet(afkCfg, "Active")
+				local pingName = (typeof(activeDef) == "table" and safeGet(activeDef, "Name")) or "AFKActive"
+				Fn.fireRemoteByName(pingName)
 			end
 
-			-- Playtime: GetPlaytimeRewardsStatus then ClaimPlaytimeReward(tier) only when ready
 			if os.clock() - Timers.afkRewardCheck >= 6 then
 				Timers.afkRewardCheck = os.clock()
-				local statusOk, status = pcall(function()
-					return Mod.NetModule:Invoke("GetPlaytimeRewardsStatus")
-				end)
-				if not statusOk or typeof(status) ~= "table" then
-					-- try RF path
-					statusOk, status = Fn.invokeRemoteByName("GetPlaytimeRewardsStatus")
-				end
+				local statusOk, status = Fn.invokeRemoteByName("GetPlaytimeRewardsStatus")
 				if statusOk and typeof(status) == "table" and typeof(status.StartedAt) == "number" then
-					local claimedSet: { [number]: boolean } = {}
+					local claimedSet = {}
 					if typeof(status.ClaimedTiers) == "table" then
 						for _, tierIdx in ipairs(status.ClaimedTiers) do
 							if typeof(tierIdx) == "number" then
@@ -5070,31 +5214,27 @@ task.spawn(function()
 							end
 						end
 					end
-					-- The RF already returns ElapsedSeconds (verified); fall back to the
-					-- clock only if an older server omits it.
 					local elapsed = if typeof(status.ElapsedSeconds) == "number"
 						then status.ElapsedSeconds
 						else math.max(0, Workspace:GetServerTimeNow() - status.StartedAt)
-					local tiers = (typeof(Mod.PlaytimeRewardsConfig) == "table" and Mod.PlaytimeRewardsConfig.Tiers) or {}
-					for tierIdx, tierDef in ipairs(tiers) do
-						if not isAlive() or not State.autoClaimAfkRewardsEnabled then
-							break
-						end
-						if claimedSet[tierIdx] then
-							continue
-						end
-						local needSec = (typeof(tierDef) == "table" and typeof(tierDef.Minutes) == "number") and (tierDef.Minutes * 60) or math.huge
-						if elapsed >= needSec then
-							local claimOk, claimRes = pcall(function()
-								return Mod.NetModule:Invoke("ClaimPlaytimeReward", tierIdx)
-							end)
-							if not claimOk then
-								claimOk, claimRes = Fn.invokeRemoteByName("ClaimPlaytimeReward", tierIdx)
+					local tiers = (typeof(Mod.PlaytimeRewardsConfig) == "table" and safeGet(Mod.PlaytimeRewardsConfig, "Tiers")) or {}
+					if typeof(tiers) == "table" then
+						for tierIdx, tierDef in ipairs(tiers) do
+							if not isAlive() or not State.autoClaimAfkRewardsEnabled then
+								break
 							end
-							if claimOk and claimRes ~= false then
-								Counts.claimedAfk += 1
-								Fn.updateAfkStatus(string.format("Claimed playtime tier %d (%sm)", tierIdx, tostring(tierDef.Minutes)))
-								task.wait(0.35)
+							if claimedSet[tierIdx] then
+								continue
+							end
+							local mins = typeof(tierDef) == "table" and safeGet(tierDef, "Minutes")
+							local needSec = if typeof(mins) == "number" then (mins * 60) else math.huge
+							if elapsed >= needSec then
+								local claimOk, claimRes = Fn.invokeRemoteByName("ClaimPlaytimeReward", tierIdx)
+								if claimOk and claimRes ~= false then
+									Counts.claimedAfk += 1
+									Fn.updateAfkStatus(string.format("Claimed playtime tier %d", tierIdx))
+									task.wait(0.35)
+								end
 							end
 						end
 					end
@@ -5105,7 +5245,6 @@ task.spawn(function()
 	end
 end)
 
--- Live Event Auto-Handler (UFO & Disco Party)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -5118,17 +5257,17 @@ task.spawn(function()
 				Fn.updateRollStatus()
 				Fn.updateThrowStatus()
 
-				if OnPullUpBar.Value then
+				if OnPullUpBar.Value and Mod.StopTraining then
 					Mod.StopTraining:FireServer()
 					task.wait(0.45)
 				end
 
 				local character = LocalPlayer.Character
 				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				local root = character and character:FindFirstChild("HumanoidRootPart")
 
 				if humanoid and root and humanoid.Health > 0 then
-					local targetPos: Vector3? = nil
+					local targetPos = nil
 					local bestDist = math.huge
 
 					for _, obj in ipairs(Workspace:GetDescendants()) do
@@ -5183,30 +5322,34 @@ task.spawn(function()
 	end
 end)
 
--- Auto Rebirth loop
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.autoRebirthEnabled and os.clock() - Timers.rebirthCheck >= 2 then
 			Timers.rebirthCheck = os.clock()
 			local rebirths = Fn.getPlayerRebirths()
-			local nextRebirth = Mod.RebirthConfig.GetNext(rebirths)
-			if nextRebirth and Fn.getPlayerLevel() >= nextRebirth.LevelRequired then
-				if OnPullUpBar.Value then
+			local nextRebirth = nil
+			if typeof(Mod.RebirthConfig) == "table" and typeof(Mod.RebirthConfig.GetNext) == "function" then
+				local ok, res = pcall(Mod.RebirthConfig.GetNext, rebirths)
+				if ok then
+					nextRebirth = res
+				end
+			end
+			local reqLv = typeof(nextRebirth) == "table" and safeGet(nextRebirth, "LevelRequired")
+			if typeof(reqLv) == "number" and Fn.getPlayerLevel() >= reqLv then
+				if OnPullUpBar.Value and Mod.StopTraining then
 					Mod.StopTraining:FireServer()
 					task.wait(0.4)
 				end
-				local reqDef = Mod.RemoteConfig.Rebirth and Mod.RemoteConfig.Rebirth.RequestRebirth
-				if reqDef and reqDef.Name then
-					local ok, success = pcall(function()
-						return Mod.NetModule:Invoke(reqDef.Name)
-					end)
-					if ok and success ~= false then
-						Counts.rebirth += 1
-						Fn.updateOverviewStatus()
-						Fn.updateAfkStatus()
-						task.wait(1.5)
-					end
+				local rebCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "Rebirth")
+				local reqDef = typeof(rebCfg) == "table" and safeGet(rebCfg, "RequestRebirth")
+				local remName = (typeof(reqDef) == "table" and safeGet(reqDef, "Name")) or "RequestRebirth"
+				local ok, success = Fn.invokeRemoteByName(remName)
+				if ok and success ~= false then
+					Counts.rebirth += 1
+					Fn.updateOverviewStatus()
+					Fn.updateAfkStatus()
+					task.wait(1.5)
 				end
 			end
 		end
@@ -5214,11 +5357,9 @@ task.spawn(function()
 	end
 end)
 
--- Auto Fuse FIRST, then Auto Sell, then Equip Best (strict order)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		-- Fuse always runs before sell so we don't sell fuse material
 		if State.autoFusePetsEnabled and os.clock() - Timers.fusePets >= 1.8 then
 			Timers.fusePets = os.clock()
 			Fn.autoFuseDuplicatePets()
@@ -5235,7 +5376,6 @@ task.spawn(function()
 	end
 end)
 
--- Auto Click 2x + official AutoClick loop
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -5249,11 +5389,10 @@ task.spawn(function()
 	end
 end)
 
--- Walk to exact PullUpBarCFrame ring & Upgrade Pad (continuous walk without stopping mid-stride)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy then
+		if State.petStationBusy or State.christmasBusy then
 			Fn.stopWalk("Bench")
 			Fn.stopWalk("BenchUpgrade")
 			task.wait(0.25)
@@ -5262,18 +5401,20 @@ task.spawn(function()
 
 		local character = LocalPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local root = character and character:FindFirstChild("HumanoidRootPart")
 		local isWalkingStep = false
+		local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
 
 		if Fn.isBenchUpgradeActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() and Fn.canAffordUpgrade() and os.clock() - Timers.benchUpgrade >= 2.5 then
 			local upgradePosition = Fn.getUpgradeTargetPosition()
 			if upgradePosition and humanoid and root and humanoid.Health > 0 then
-				-- Only run the remote-only check if we aren't already walking to the upgrade pad
 				if os.clock() > Timers.benchUpgradeWalkUntil then
 					local prevLevel = Fn.getPullUpBarLevel()
 					State.benchUpgradePhase = "Remote check"
 					Fn.updateBenchStatus()
-					Mod.RequestUpgrade:FireServer()
+					if Mod.RequestUpgrade then
+						Mod.RequestUpgrade:FireServer()
+					end
 					task.wait(0.45)
 
 					if Fn.getPullUpBarLevel() > prevLevel then
@@ -5290,11 +5431,13 @@ task.spawn(function()
 				if OnPullUpBar.Value then
 					State.benchUpgradePhase = "Leaving bench"
 					Fn.updateBenchStatus()
-					Mod.StopTraining:FireServer()
+					if Mod.StopTraining then
+						Mod.StopTraining:FireServer()
+					end
 					task.wait(0.45)
 					character = LocalPlayer.Character
 					humanoid = character and character:FindFirstChildOfClass("Humanoid")
-					root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+					root = character and character:FindFirstChild("HumanoidRootPart")
 				end
 
 				if humanoid and root and isAlive() then
@@ -5307,7 +5450,9 @@ task.spawn(function()
 						Timers.benchUpgradeWalkUntil = 0
 						State.benchUpgradePhase = "Buying upgrade"
 						Timers.benchUpgrade = os.clock()
-						Mod.RequestUpgrade:FireServer()
+						if Mod.RequestUpgrade then
+							Mod.RequestUpgrade:FireServer()
+						end
 						task.wait(0.6)
 					end
 				end
@@ -5322,7 +5467,7 @@ task.spawn(function()
 			Timers.benchUpgradeWalkUntil = 0
 			Fn.stopWalk("BenchUpgrade")
 			if Fn.isBenchPhaseActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() then
-				if humanoid and root and humanoid.Health > 0 and not OnPullUpBar.Value and Mod.ThrowState.Phase == "Idle" then
+				if humanoid and root and humanoid.Health > 0 and not OnPullUpBar.Value and throwPhase == "Idle" then
 					local target = Fn.getBenchTargetPosition()
 					if target then
 						isWalkingStep = true
@@ -5341,11 +5486,10 @@ task.spawn(function()
 	end
 end)
 
--- Auto Roll & Buy Balut loop
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy then
+		if State.petStationBusy or State.christmasBusy then
 			Fn.stopWalk("Roll")
 			task.wait(0.25)
 			continue
@@ -5355,12 +5499,14 @@ task.spawn(function()
 			if OnPullUpBar.Value then
 				State.pendingRollLabel = "Leaving bench..."
 				Fn.updateRollStatus()
-				Mod.StopTraining:FireServer()
+				if Mod.StopTraining then
+					Mod.StopTraining:FireServer()
+				end
 				task.wait(0.45)
 			else
 				local character = LocalPlayer.Character
 				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				local root = character and character:FindFirstChild("HumanoidRootPart")
 				local stationPos = Fn.getRollStationPosition()
 
 				if not (humanoid and root and humanoid.Health > 0 and stationPos) then
@@ -5377,13 +5523,14 @@ task.spawn(function()
 					State.pendingRollLabel = "Rolling..."
 					Fn.updateRollStatus()
 
-					if State.useOfficialAutoRoll then
-						pcall(Fn.startOfficialAutoRoll)
+					local ok, rollResult = false, nil
+					if Mod.RollFood then
+						ok, rollResult = pcall(function()
+							return Mod.RollFood:InvokeServer()
+						end)
+					else
+						ok, rollResult = Fn.invokeRemoteByName("RollFood")
 					end
-
-					local ok, rollResult = pcall(function()
-						return Mod.RollFood:InvokeServer()
-					end)
 
 					if ok and typeof(rollResult) == "table" and typeof(rollResult.Results) == "table" then
 						Counts.roll += 1
@@ -5394,24 +5541,31 @@ task.spawn(function()
 								break
 							end
 							if typeof(slotResult) == "table" and not slotResult.Owned and typeof(slotResult.Name) == "string" then
-								local food = Mod.FoodConfig.Get(slotResult.Name)
+								local food = Fn.lookupFoodInfo(slotResult.Name)
 								if food and Fn.shouldBuyFood(food) then
-									local price = Fn.getDiscountedBalutPrice(food.Price or 0)
+									local price = Fn.getDiscountedBalutPrice(safeGet(food, "Price") or 0)
 									if Fn.getCash() >= price then
-										State.pendingRollLabel = "Buying " .. food.Name .. "..."
+										local fname = safeGet(food, "Name") or slotResult.Name
+										State.pendingRollLabel = "Buying " .. fname .. "..."
 										Fn.updateRollStatus()
-										local buyOk, buySuccess = pcall(function()
-											return Mod.BuyRolledFood:InvokeServer(slotIndex)
-										end)
+										local buyOk, buySuccess = false, false
+										if Mod.BuyRolledFood then
+											buyOk, buySuccess = pcall(function()
+												return Mod.BuyRolledFood:InvokeServer(slotIndex)
+											end)
+										else
+											buyOk, buySuccess = Fn.invokeRemoteByName("BuyRolledFood", slotIndex)
+										end
 										if buyOk and buySuccess then
 											Counts.bought += 1
 											boughtAny = true
-											State.pendingRollLabel = "Bought " .. food.Name .. "!"
+											State.pendingRollLabel = "Bought " .. fname .. "!"
 											Fn.updateRollStatus()
 										end
 										task.wait(0.1)
 									else
-										State.pendingRollLabel = "Need $" .. Fn.shortNum(price) .. " for " .. food.Name
+										local fname = safeGet(food, "Name") or slotResult.Name
+										State.pendingRollLabel = "Need $" .. Fn.shortNum(price) .. " for " .. fname
 										Fn.updateRollStatus()
 									end
 								end
@@ -5423,7 +5577,8 @@ task.spawn(function()
 							Fn.updateRollStatus()
 						end
 
-						task.wait(math.max(0.25, (Mod.FoodRollConfig.AUTO_ROLL_PAUSE or 0.8) * 0.45))
+						local rollPause = (typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "AUTO_ROLL_PAUSE")) or 0.8
+						task.wait(math.max(0.25, rollPause * 0.45))
 					else
 						State.pendingRollLabel = "Roll cooldown / busy..."
 						Fn.updateRollStatus()
@@ -5442,34 +5597,44 @@ task.spawn(function()
 	end
 end)
 
--- Auto Upgrade Roll stats loop
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if Fn.isRollUpgradeActive() and not Fn.isThrowPhaseActive() and os.clock() - Timers.rollUpgrade >= 1.5 then
 			local stationPos = Fn.getRollStationPosition()
 			local character = LocalPlayer.Character
-			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-			if stationPos and root and (root.Position - stationPos).Magnitude <= Data.ROLL_STATION_RANGE then
-				local bestUpgradeKey: string? = nil
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if stationPos and root and (root.Position - stationPos).Magnitude <= Data.ROLL_STATION_RANGE and typeof(Mod.FoodRollConfig) == "table" then
+				local bestUpgradeKey = nil
 				local bestCost = math.huge
+				local upgOrder = safeGet(Mod.FoodRollConfig, "UpgradeOrder")
+				local upgs = safeGet(Mod.FoodRollConfig, "Upgrades")
 
-				for _, upgradeKey in ipairs(Mod.FoodRollConfig.UpgradeOrder) do
-					local upgradeDef = Mod.FoodRollConfig.Upgrades[upgradeKey]
-					local dataVal = upgradeDef and PlayerData:FindFirstChild(upgradeDef.DataKey)
-					local currentLv = if dataVal and dataVal:IsA("ValueBase") then (dataVal :: any).Value else 1
-					local nextLv = upgradeDef and upgradeDef.Levels[currentLv + 1]
-					if nextLv and typeof(nextLv.Cost) == "number" and nextLv.Cost < bestCost then
-						bestCost = nextLv.Cost
-						bestUpgradeKey = upgradeKey
+				if typeof(upgOrder) == "table" and typeof(upgs) == "table" then
+					for _, upgradeKey in ipairs(upgOrder) do
+						local upgradeDef = safeGet(upgs, upgradeKey)
+						local dataKey = typeof(upgradeDef) == "table" and safeGet(upgradeDef, "DataKey")
+						local dataVal = dataKey and PlayerData:FindFirstChild(dataKey)
+						local currentLv = if dataVal and dataVal:IsA("ValueBase") then dataVal.Value else 1
+						local levels = typeof(upgradeDef) == "table" and safeGet(upgradeDef, "Levels")
+						local nextLv = typeof(levels) == "table" and safeGet(levels, currentLv + 1)
+						local cost = typeof(nextLv) == "table" and safeGet(nextLv, "Cost")
+						if typeof(cost) == "number" and cost < bestCost then
+							bestCost = cost
+							bestUpgradeKey = upgradeKey
+						end
 					end
 				end
 
 				if bestUpgradeKey and Fn.getCash() >= bestCost then
 					Timers.rollUpgrade = os.clock()
-					pcall(function()
-						Mod.UpgradeFoodRoll:InvokeServer(bestUpgradeKey)
-					end)
+					if Mod.UpgradeFoodRoll then
+						pcall(function()
+							Mod.UpgradeFoodRoll:InvokeServer(bestUpgradeKey)
+						end)
+					else
+						Fn.invokeRemoteByName("UpgradeFoodRoll", bestUpgradeKey)
+					end
 				end
 			end
 		end
@@ -5477,7 +5642,6 @@ task.spawn(function()
 	end
 end)
 
--- Auto-Buy Night Balut Seller loop (walks continuously without 1.5s pauses; strictly buys available stock ONCE per night cycle)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -5494,7 +5658,7 @@ task.spawn(function()
 			local vendorRoot = Fn.findVendorRoot()
 			local character = LocalPlayer.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			local root = character and character:FindFirstChild("HumanoidRootPart")
 
 			if vendorRoot and root and humanoid and humanoid.Health > 0 then
 				State.vendorBusy = true
@@ -5503,12 +5667,15 @@ task.spawn(function()
 				if OnPullUpBar.Value then
 					State.pendingVendorLabel = "Leaving bench for vendor..."
 					Fn.updateVendorStatus()
-					Mod.StopTraining:FireServer()
+					if Mod.StopTraining then
+						Mod.StopTraining:FireServer()
+					end
 					task.wait(0.45)
 					continue
 				end
 
-				local buyDist = (Mod.NightMarketConfig.BUY_DISTANCE or 45) - 6
+				local cfgDist = (typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")) or 45
+				local buyDist = cfgDist - 6
 				local dist = (root.Position - vendorRoot.Position).Magnitude
 				if dist > buyDist then
 					State.pendingVendorLabel = "Walking to Night Vendor..."
@@ -5522,12 +5689,7 @@ task.spawn(function()
 
 				if os.clock() - Timers.vendorCheck >= 1.5 then
 					Timers.vendorCheck = os.clock()
-					local infoOk, vendorInfo = pcall(function()
-						return Mod.NetModule:Invoke("VendorInfo")
-					end)
-
-					-- RemoteConfig has no NightMarket section (verified against the live
-					-- game); the vendor pair is the fixed RF/VendorBuy + RF/VendorInfo.
+					local infoOk, vendorInfo = Fn.invokeRemoteByName("VendorInfo")
 					local buyRemoteName = "VendorBuy"
 					local boughtAny = false
 					local unboughtMatchingRemaining = 0
@@ -5563,7 +5725,7 @@ task.spawn(function()
 
 							local rawStock = tonumber(entry.Remaining) or tonumber(entry.Stock) or 0
 							if typeof(entry.Purchased) == "number" and tonumber(entry.Stock) then
-								rawStock = math.max(0, (tonumber(entry.Stock) :: number) - entry.Purchased)
+								rawStock = math.max(0, tonumber(entry.Stock) - entry.Purchased)
 							end
 
 							if rawStock <= 0 then
@@ -5576,7 +5738,7 @@ task.spawn(function()
 							end
 
 							local alreadyBought = State.vendorPurchasedCounts[itemName] or 0
-							local effectiveRemaining: number
+							local effectiveRemaining
 							if rawStock < State.vendorInitialStock[itemName] then
 								effectiveRemaining = rawStock
 							else
@@ -5588,16 +5750,14 @@ task.spawn(function()
 								continue
 							end
 
-							local food = Mod.FoodConfig.Get(itemName)
-							local price = tonumber(entry.Price) or (food and tonumber(food.Price)) or 0
+							local food = Fn.lookupFoodInfo(itemName)
+							local price = tonumber(entry.Price) or (food and tonumber(safeGet(food, "Price"))) or 0
 							if food and Fn.shouldBuyVendorFood(food) and price > 0 then
 								while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoBuyVendorEnabled and Fn.isNightActive() do
 									State.pendingVendorLabel = string.format("Buying %s ($%s)...", itemName, Fn.shortNum(price))
 									Fn.updateVendorStatus()
 
-									local ok, res = pcall(function()
-										return Mod.NetModule:Invoke(buyRemoteName, itemName)
-									end)
+									local ok, res = Fn.invokeRemoteByName(buyRemoteName, itemName)
 
 									local failed = (not ok)
 										or (res == false)
@@ -5612,7 +5772,6 @@ task.spawn(function()
 											or res.OutOfStock == true
 										))
 
-									-- Always mark as done for this item on any failure so we never loop buy
 									if failed then
 										State.vendorSoldOutItems[itemName] = true
 										State.vendorPurchasedCounts[itemName] = (State.vendorPurchasedCounts[itemName] or 0) + 1
@@ -5686,27 +5845,26 @@ task.spawn(function()
 	end
 end)
 
--- Auto-continue egg hatch screen while Auto Throw + Skip is active
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if Fn.isSkipActive() then
 			pcall(Fn.pressEggHatchContinue)
-			task.wait(0.15)
+			Fn.stopThrowAnimations()
+			task.wait(0.12)
 		else
-			task.wait(0.5)
+			task.wait(0.45)
 		end
 	end
 end)
 
--- Equip-first Throw movement + Pad Re-Arm Unstick + Debounced Bench fallback when out of balut
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		Fn.syncSkipSetting()
 		Fn.handleRevealChoicesUi()
 
-		if State.petStationBusy then
+		if State.petStationBusy or State.christmasBusy then
 			Timers.onPadIdleSince = 0
 			Timers.noBalutSince = 0
 			Fn.stopWalk("Throw")
@@ -5718,31 +5876,31 @@ task.spawn(function()
 
 		local character = LocalPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local root = character and character:FindFirstChild("HumanoidRootPart")
 		local isWalkingStep = false
+		local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
 
 		if Fn.isThrowPhaseActive() and humanoid and root and humanoid.Health > 0 then
-			if Mod.ThrowState.Phase == "Idle" then
+			if throwPhase == "Idle" then
 				State.pendingThrowLabel = nil
-				Fn.applyThrowPowerForArea()
-				local balutTool = Fn.pickBestBalutTool()
+				local heldTool = character:FindFirstChildWhichIsA("Tool")
+				if heldTool and heldTool:GetAttribute("SeedTool") and not Fn.isBalutToolAllowed(heldTool) then
+					humanoid:UnequipTools()
+				end
+
+				local balutTool, balutInfo = Fn.pickBestBalutTool()
 				if not balutTool then
 					Timers.onPadIdleSince = 0
 					State.rearmingThrowPad = false
 					Fn.stopWalk("Throw")
 					Fn.stopWalk("ThrowRearm")
 
-					-- Debounce 0.65s so momentary tool reparenting during Equip/Throw never causes a 1-step walk toward the bench
 					if Timers.noBalutSince == 0 then
 						Timers.noBalutSince = os.clock()
 					end
-					if os.clock() - Timers.noBalutSince >= 0.65 then
-						local heldTool = character:FindFirstChildWhichIsA("Tool")
-						if heldTool and heldTool:GetAttribute("SeedTool") then
-							humanoid:UnequipTools()
-						end
+					if os.clock() - Timers.noBalutSince >= 0.45 then
 						if State.fallbackBenchWhenNoBalut then
-							Fn.updateThrowStatus("No balut -> Bench fallback")
+							Fn.updateThrowStatus("No matching balut -> Bench fallback")
 							Fn.updateBenchStatus()
 							if not OnPullUpBar.Value then
 								local benchTarget = Fn.getBenchTargetPosition()
@@ -5755,7 +5913,7 @@ task.spawn(function()
 							end
 						else
 							Fn.stopWalk("ThrowFallback")
-							Fn.updateThrowStatus("No balut found!")
+							Fn.updateThrowStatus("No matching balut!")
 						end
 					end
 				else
@@ -5767,7 +5925,9 @@ task.spawn(function()
 						Fn.stopWalk("Throw")
 						Fn.stopWalk("ThrowRearm")
 						Fn.updateThrowStatus("Leaving bench...")
-						Mod.StopTraining:FireServer()
+						if Mod.StopTraining then
+							Mod.StopTraining:FireServer()
+						end
 						task.wait(0.45)
 					else
 						local pad = Fn.getThrowPad()
@@ -5776,10 +5936,9 @@ task.spawn(function()
 							Fn.stopWalk("Throw")
 							Fn.updateThrowStatus("Waiting for throw pad...")
 						elseif balutTool.Parent ~= character then
-							-- Equip before stepping onto ThrowPad so ThrowController never triggers PushBack()
 							Timers.onPadIdleSince = 0
 							Fn.stopWalk("Throw")
-							Fn.updateThrowStatus("Equipping " .. balutTool.Name .. "...")
+							Fn.updateThrowStatus(string.format("Equipping %s [%s]...", balutInfo.name, balutInfo.rarity))
 							humanoid:EquipTool(balutTool)
 							if Fn.isOnPad(pad, root.Position) then
 								isWalkingStep = true
@@ -5790,11 +5949,10 @@ task.spawn(function()
 							State.rearmingThrowPad = false
 							Fn.stopWalk("ThrowRearm")
 							isWalkingStep = true
-							Fn.updateThrowStatus("Walking to throw pad...")
+							Fn.updateThrowStatus(string.format("Walking to pad (%s [%s])...", balutInfo.name, balutInfo.rarity))
 							Fn.stepWalkTo(pad.Position, 2.5, "Throw", 70)
 						else
 							Fn.stopWalk("Throw")
-							-- Character is standing on ThrowPad with balut equipped; unstick if v_u_39 is false
 							if Timers.onPadIdleSince == 0 then
 								Timers.onPadIdleSince = os.clock()
 							end
@@ -5805,7 +5963,7 @@ task.spawn(function()
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 							else
 								Fn.stopWalk("ThrowRearm")
-								Fn.updateThrowStatus("Entering throw stance...")
+								Fn.updateThrowStatus(string.format("Ready: %s [%s]", balutInfo.name, balutInfo.rarity))
 							end
 						end
 					end
@@ -5817,7 +5975,10 @@ task.spawn(function()
 				Fn.stopWalk("Throw")
 				Fn.stopWalk("ThrowRearm")
 				Fn.stopWalk("ThrowFallback")
-				Fn.updateThrowStatus(State.pendingThrowLabel or ("Phase: " .. tostring(Mod.ThrowState.Phase)))
+				if Fn.isSkipActive() then
+					Fn.stopThrowAnimations()
+				end
+				Fn.updateThrowStatus(State.pendingThrowLabel or ("Phase: " .. tostring(throwPhase)))
 			end
 		else
 			Timers.onPadIdleSince = 0
@@ -5831,44 +5992,47 @@ task.spawn(function()
 			end
 		end
 
-		task.wait(if isWalkingStep then 0.12 elseif Fn.isThrowPhaseActive() then 0.25 else 0.45)
+		task.wait(if isWalkingStep then 0.12 elseif Fn.isThrowPhaseActive() then 0.2 else 0.35)
 	end
 end)
 
-
--- Holiday / update events: Santa, Ulan rain, Free Gifts, Daily, Offline, Simbang
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.autoSantaGiftsEnabled then
+		if State.autoChristmasWorldEnabled and os.clock() - Timers.christmasWorld >= 1.5 then
+			Timers.christmasWorld = os.clock()
 			local n = 0
 			pcall(function()
-				n = Fn.collectSantaGifts()
+				n = Fn.collectChristmasWorldTargets()
 			end)
 			if n > 0 then
-				notify("Santa", ("Opened %d present(s)"):format(n), 2)
+				notify("Christmas Event", string.format("Opened %d present(s)!", n), 2)
+			else
+				Fn.updateChristmasStatus("Scanning presents...")
 			end
 		end
+
+		if State.autoChristmasClaimsEnabled and os.clock() - Timers.christmasClaims >= 10 then
+			Timers.christmasClaims = os.clock()
+			pcall(Fn.claimAllChristmasRewards)
+		end
+
 		if State.autoUlanCatchEnabled then
 			pcall(Fn.catchUlanDrops)
 		end
-		if State.autoFreeGiftsEnabled and os.clock() - (Timers.freeGifts or 0) >= 5 then
+		if State.autoFreeGiftsEnabled and os.clock() - Timers.freeGifts >= 5 then
 			Timers.freeGifts = os.clock()
 			pcall(Fn.claimFreeGiftsReady)
 		end
-		if State.autoDailyRewardsEnabled and os.clock() - (Timers.dailyReward or 0) >= 30 then
+		if State.autoDailyRewardsEnabled and os.clock() - Timers.dailyReward >= 30 then
 			Timers.dailyReward = os.clock()
 			pcall(Fn.claimDailyReward)
 		end
-		if State.autoOfflineEarningsEnabled and os.clock() - (Timers.offlineEarn or 0) >= 20 then
+		if State.autoOfflineEarningsEnabled and os.clock() - Timers.offlineEarn >= 20 then
 			Timers.offlineEarn = os.clock()
 			pcall(Fn.claimOfflineEarnings)
 		end
-		if State.autoSimbangGabiEnabled and os.clock() - (Timers.simbang or 0) >= 15 then
-			Timers.simbang = os.clock()
-			pcall(Fn.claimSimbangGabi)
-		end
-		if State.autoIndexClaimEnabled and os.clock() - (Timers.indexClaim or 0) >= 20 then
+		if State.autoIndexClaimEnabled and os.clock() - Timers.indexClaim >= 20 then
 			Timers.indexClaim = os.clock()
 			local n = 0
 			pcall(function()
@@ -5878,17 +6042,16 @@ task.spawn(function()
 				notify("Index", ("Claimed index reward(s) x%d"):format(n), 2)
 			end
 		end
-		if State.autoGroupRewardsEnabled and os.clock() - (Timers.groupReward or 0) >= 45 then
+		if State.autoGroupRewardsEnabled and os.clock() - Timers.groupReward >= 45 then
 			Timers.groupReward = os.clock()
 			pcall(Fn.claimGroupRewards)
 		end
 		if State.autoLuckyThrowEnabled then
 			pcall(Fn.ensureLuckyThrowOn)
 		end
-		task.wait(0.55)
+		task.wait(0.45)
 	end
 end)
-
 
 return {
 	loaded = true,
