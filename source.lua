@@ -2,6 +2,7 @@
 	Balut Hub v2.10  —  "Roll and Throw a Balut" (Duwende)
 	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
 	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
+	[Patched: Continuous 20Hz lookahead pathfinder, priority nav lock, smooth station loops]
 
 	TABLE OF CONTENTS
 	  1.  Bootstrap & executor identity
@@ -201,6 +202,7 @@ local Timers = {
 	x2ActivatedAt = 0,
 	x2EndedAt = 0,
 	benchUpgrade = 0,
+	benchUpgradeWalkUntil = 0,
 	rollUpgrade = 0,
 	vendorCheck = 0,
 	rebirthCheck = 0,
@@ -217,6 +219,7 @@ local Timers = {
 	afkPing = 0,
 	revealClick = 0,
 	onPadIdleSince = 0,
+	noBalutSince = 0,
 }
 
 local UI = {
@@ -1223,33 +1226,63 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	end)
 end
 
+-- ============================================================================
+-- CONTINUOUS 20Hz LOOKAHEAD NAVIGATION CONTROLLER
+-- Eliminates waypoint stop-and-go pauses and loop-to-loop MoveTo hijacking.
+-- ============================================================================
 local Nav = {
-	goalKey = "",
+	active = false,
+	owner = "",
+	priority = 0,
+	leaseUntil = 0,
+	goalPos = nil :: Vector3?,
+	stopRange = 4,
 	waypoints = {} :: { PathWaypoint },
 	index = 1,
-	computedAt = 0,
-	lastPos = nil :: Vector3?,
-	stuckSince = 0,
+	computing = false,
+	lastMoveIssuedAt = 0,
+	lastMoveTarget = nil :: Vector3?,
+	lastProgressPos = nil :: Vector3?,
+	lastProgressAt = 0,
 	lastJumpAt = 0,
+	lastRecomputeAt = 0,
+	navGen = 0,
 }
 
 function Fn.clearNav()
-	Nav.goalKey = ""
+	Nav.navGen += 1
+	Nav.active = false
+	Nav.owner = ""
+	Nav.priority = 0
+	Nav.leaseUntil = 0
+	Nav.goalPos = nil
 	table.clear(Nav.waypoints)
 	Nav.index = 1
-	Nav.computedAt = 0
-	Nav.lastPos = nil
-	Nav.stuckSince = 0
+	Nav.computing = false
+	Nav.lastMoveIssuedAt = 0
+	Nav.lastMoveTarget = nil
+	Nav.lastProgressPos = nil
+	Nav.lastProgressAt = 0
+	Nav.lastRecomputeAt = 0
+end
+
+function Fn.stopWalk(owner: string?)
+	if not Nav.active then
+		return
+	end
+	if owner == nil or Nav.owner == owner then
+		Fn.clearNav()
+	end
 end
 
 local function computeAgentPath(fromPos: Vector3, toPos: Vector3): { PathWaypoint }?
 	local ok, path = pcall(function()
 		return PathfindingService:CreatePath({
-			AgentRadius = 2.5,
+			AgentRadius = 2.4,
 			AgentHeight = 5.0,
 			AgentCanJump = true,
 			AgentCanClimb = true,
-			WaypointSpacing = 4.5,
+			WaypointSpacing = 7.0,
 		})
 	end)
 	if not ok or not path then
@@ -1267,10 +1300,151 @@ local function computeAgentPath(fromPos: Vector3, toPos: Vector3): { PathWaypoin
 	return nil
 end
 
--- Non-blocking pathfinder step for periodic background loops (Bench, Roll, Vendor, Throw, Events).
--- Uses direct MoveTo for short unobstructed moves (<= 14 studs) and cached PathfindingService
--- waypoints with automatic jump/recompute unsticking for longer walks.
-function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?): boolean
+local function hasClearLineOfSight(character: Model, fromPos: Vector3, toPos: Vector3): boolean
+	local delta = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+	if delta.Magnitude <= 2.5 then
+		return true
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character }
+	params.IgnoreWater = true
+	local origin = fromPos + Vector3.new(0, 1.5, 0)
+	local hit = Workspace:Raycast(origin, delta, params)
+	return hit == nil or not hit.Instance.CanCollide
+end
+
+local function dispatchAsyncPath(gen: number, fromPos: Vector3, toPos: Vector3)
+	if Nav.computing then
+		return
+	end
+	Nav.computing = true
+	task.spawn(function()
+		local wps = computeAgentPath(fromPos, toPos)
+		if Nav.navGen ~= gen or not Nav.active then
+			return
+		end
+		Nav.computing = false
+		Nav.lastRecomputeAt = os.clock()
+		if wps and #wps > 0 then
+			Nav.waypoints = wps
+			-- Skip first node if it's right on top of the character so we never step backward
+			local startIdx = 1
+			if #wps > 1 then
+				local d1 = (Vector3.new(wps[1].Position.X, 0, wps[1].Position.Z) - Vector3.new(fromPos.X, 0, fromPos.Z)).Magnitude
+				if d1 <= 4.0 then
+					startIdx = 2
+				end
+			end
+			Nav.index = startIdx
+		else
+			table.clear(Nav.waypoints)
+			Nav.index = 1
+		end
+		Nav.lastMoveIssuedAt = 0 -- force immediate MoveTo on next stepper tick
+	end)
+end
+
+-- Dedicated 20Hz continuous stepper: chains waypoints ahead of arrival so the
+-- humanoid maintains uninterrupted walking velocity without stopping at nodes.
+task.spawn(function()
+	restoreExecutorIdentity()
+	while isAlive() do
+		if Nav.active and Nav.goalPos then
+			local now = os.clock()
+			if now > Nav.leaseUntil then
+				Fn.clearNav()
+				task.wait(0.05)
+				continue
+			end
+
+			local character = LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if not (character and humanoid and root and humanoid.Health > 0) then
+				task.wait(0.08)
+				continue
+			end
+
+			local goal = Nav.goalPos
+			local distToGoal = (root.Position - goal).Magnitude
+			if distToGoal <= Nav.stopRange then
+				Fn.clearNav()
+				task.wait(0.05)
+				continue
+			end
+
+			-- Stuck detection: only triggers if actually blocked for > 0.9s
+			if Nav.lastProgressPos == nil then
+				Nav.lastProgressPos = root.Position
+				Nav.lastProgressAt = now
+			else
+				local movedHoriz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(Nav.lastProgressPos.X, 0, Nav.lastProgressPos.Z)).Magnitude
+				if movedHoriz >= 1.25 then
+					Nav.lastProgressPos = root.Position
+					Nav.lastProgressAt = now
+				else
+					local stalledFor = now - Nav.lastProgressAt
+					if stalledFor >= 0.9 and now - Nav.lastJumpAt >= 0.9 then
+						Nav.lastJumpAt = now
+						humanoid.Jump = true
+					end
+					if stalledFor >= 1.45 and not Nav.computing and (now - Nav.lastRecomputeAt >= 1.2) then
+						Nav.lastProgressAt = now
+						dispatchAsyncPath(Nav.navGen, root.Position, goal)
+					end
+				end
+			end
+
+			local desiredMovePos: Vector3? = nil
+
+			-- Direct line-of-sight final approach when close and unobstructed
+			if distToGoal <= 9.5 and hasClearLineOfSight(character, root.Position, goal) then
+				desiredMovePos = goal
+			elseif #Nav.waypoints > 0 and Nav.index <= #Nav.waypoints then
+				-- Lookahead chaining: advance to next waypoint 4.5 studs BEFORE reaching current node
+				while Nav.index < #Nav.waypoints do
+					local wp = Nav.waypoints[Nav.index]
+					local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
+					if horiz <= 4.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6.5 then
+						Nav.index += 1
+					else
+						break
+					end
+				end
+
+				local wp = Nav.waypoints[Nav.index]
+				if wp then
+					if wp.Action == Enum.PathWaypointAction.Jump and now - Nav.lastJumpAt >= 0.75 then
+						Nav.lastJumpAt = now
+						humanoid.Jump = true
+					end
+					desiredMovePos = wp.Position
+				end
+			elseif not Nav.computing then
+				-- Fallback direct MoveTo while path computes or if straight line
+				desiredMovePos = goal
+				if now - Nav.lastRecomputeAt >= 1.5 and distToGoal > 9.5 then
+					dispatchAsyncPath(Nav.navGen, root.Position, goal)
+				end
+			end
+
+			if desiredMovePos then
+				local targetChanged = (Nav.lastMoveTarget == nil) or ((Nav.lastMoveTarget - desiredMovePos).Magnitude > 0.75)
+				-- Re-issue MoveTo every 2.0s so Roblox's 8-second MoveTo timeout never cancels a long walk
+				if targetChanged or (now - Nav.lastMoveIssuedAt >= 2.0) then
+					Nav.lastMoveTarget = desiredMovePos
+					Nav.lastMoveIssuedAt = now
+					humanoid:MoveTo(desiredMovePos)
+				end
+			end
+		end
+		task.wait(0.05)
+	end
+end)
+
+-- Registers/refreshes a continuous walk target with ownership & priority protection.
+function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?, owner: string?, priority: number?): boolean
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
@@ -1279,83 +1453,54 @@ function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?): boolean
 	end
 
 	local range = stopRange or 4
-	local dist = (root.Position - targetPos).Magnitude
-	if dist <= range then
-		Fn.clearNav()
+	local reqOwner = owner or "Default"
+	local reqPriority = priority or 50
+	local now = os.clock()
+
+	if (root.Position - targetPos).Magnitude <= range then
+		if Nav.owner == reqOwner then
+			Fn.clearNav()
+		end
 		return true
 	end
 
-	local now = os.clock()
-	if Nav.lastPos then
-		local moved = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(Nav.lastPos.X, 0, Nav.lastPos.Z)).Magnitude
-		if moved < 1.1 then
-			if Nav.stuckSince == 0 then
-				Nav.stuckSince = now
-			elseif now - Nav.stuckSince >= 0.75 and now - Nav.lastJumpAt >= 0.85 then
-				Nav.lastJumpAt = now
-				humanoid.Jump = true
-			end
-		else
-			Nav.stuckSince = 0
-		end
-	end
-	Nav.lastPos = root.Position
-
-	-- Short local steps (e.g. stepping onto ThrowPad or Bench ring) stay crisp with direct MoveTo
-	if dist <= 14 then
-		Fn.clearNav()
-		humanoid:MoveTo(targetPos)
+	-- Do not let a lower-priority loop (e.g. UlanCatch) hijack an active station walk
+	if Nav.active and now <= Nav.leaseUntil and Nav.owner ~= reqOwner and Nav.priority > reqPriority then
 		return false
 	end
 
-	local goalKey = string.format("%d_%d_%d", math.floor(targetPos.X / 4), math.floor(targetPos.Y / 4), math.floor(targetPos.Z / 4))
-	local needsRecompute = (Nav.goalKey ~= goalKey)
-		or (#Nav.waypoints == 0)
-		or (Nav.index > #Nav.waypoints)
-		or (now - Nav.computedAt >= 1.75)
-		or (Nav.stuckSince > 0 and now - Nav.stuckSince >= 1.6)
+	local goalShifted = (not Nav.active)
+		or (Nav.owner ~= reqOwner)
+		or (Nav.goalPos == nil)
+		or ((Nav.goalPos - targetPos).Magnitude > 4.5)
 
-	if needsRecompute then
-		local wps = computeAgentPath(root.Position, targetPos)
-		Nav.goalKey = goalKey
-		Nav.computedAt = now
-		Nav.stuckSince = 0
-		if wps then
-			Nav.waypoints = wps
-			Nav.index = if #wps >= 2 then 2 else 1
-		else
-			table.clear(Nav.waypoints)
-			Nav.index = 1
+	Nav.owner = reqOwner
+	Nav.priority = reqPriority
+	Nav.stopRange = range
+	Nav.leaseUntil = now + 1.25
+
+	if goalShifted then
+		Nav.navGen += 1
+		Nav.active = true
+		Nav.goalPos = targetPos
+		table.clear(Nav.waypoints)
+		Nav.index = 1
+		Nav.computing = false
+		Nav.lastMoveIssuedAt = 0
+		Nav.lastMoveTarget = nil
+		Nav.lastProgressPos = root.Position
+		Nav.lastProgressAt = now
+
+		if (root.Position - targetPos).Magnitude > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos) then
+			dispatchAsyncPath(Nav.navGen, root.Position, targetPos)
 		end
 	end
 
-	if #Nav.waypoints > 0 and Nav.index <= #Nav.waypoints then
-		while Nav.index < #Nav.waypoints do
-			local wp = Nav.waypoints[Nav.index]
-			local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
-			if horiz <= 3.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6 then
-				Nav.index += 1
-			else
-				break
-			end
-		end
-		local wp = Nav.waypoints[Nav.index]
-		if wp then
-			if wp.Action == Enum.PathWaypointAction.Jump and now - Nav.lastJumpAt >= 0.75 then
-				Nav.lastJumpAt = now
-				humanoid.Jump = true
-			end
-			humanoid:MoveTo(wp.Position)
-			return false
-		end
-	end
-
-	humanoid:MoveTo(targetPos)
 	return false
 end
 
 -- Blocking pathfinder walk for long multi-step journeys (Sell booth, Fuse station, Santa gifts).
--- Navigates around buildings/fences via PathfindingService instead of teleporting.
+-- Claims top priority (100) in the continuous 20Hz Nav stepper so nothing interrupts it.
 function Fn.walkToPositionBlocking(
 	targetPos: Vector3,
 	stopRange: number,
@@ -1364,16 +1509,10 @@ function Fn.walkToPositionBlocking(
 	onProgress: ((number) -> ())?
 ): boolean
 	local deadline = os.clock() + maxSeconds
-	local waypoints: { PathWaypoint }? = nil
-	local wpIndex = 1
-	local lastComputeAt = 0
-	local lastCheckPos: Vector3? = nil
-	local stuckSince = 0
-	local lastJumpAt = 0
 
 	while isAlive() and os.clock() < deadline do
 		if cancelCheck and cancelCheck() then
-			Fn.clearNav()
+			Fn.stopWalk("BlockingWalk")
 			return false
 		end
 
@@ -1381,13 +1520,13 @@ function Fn.walkToPositionBlocking(
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if not (humanoid and root and humanoid.Health > 0) then
-			task.wait(0.2)
+			task.wait(0.15)
 			continue
 		end
 
 		local dist = (root.Position - targetPos).Magnitude
 		if dist <= stopRange then
-			Fn.clearNav()
+			Fn.stopWalk("BlockingWalk")
 			return true
 		end
 
@@ -1395,63 +1534,13 @@ function Fn.walkToPositionBlocking(
 			onProgress(dist)
 		end
 
-		local now = os.clock()
-		if lastCheckPos then
-			local moved = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(lastCheckPos.X, 0, lastCheckPos.Z)).Magnitude
-			if moved < 1.1 then
-				if stuckSince == 0 then
-					stuckSince = now
-				elseif now - stuckSince >= 0.7 and now - lastJumpAt >= 0.8 then
-					lastJumpAt = now
-					humanoid.Jump = true
-				end
-			else
-				stuckSince = 0
-			end
-		end
-		lastCheckPos = root.Position
-
-		if dist <= 14 then
-			humanoid:MoveTo(targetPos)
-			task.wait(0.15)
-			continue
-		end
-
-		if not waypoints or wpIndex > #waypoints or (now - lastComputeAt >= 2.2) or (stuckSince > 0 and now - stuckSince >= 1.5) then
-			waypoints = computeAgentPath(root.Position, targetPos)
-			lastComputeAt = now
-			stuckSince = 0
-			wpIndex = if waypoints and #waypoints >= 2 then 2 else 1
-		end
-
-		if waypoints and wpIndex <= #waypoints then
-			while wpIndex < #waypoints do
-				local wp = waypoints[wpIndex]
-				local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
-				if horiz <= 3.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6 then
-					wpIndex += 1
-				else
-					break
-				end
-			end
-			local wp = waypoints[wpIndex]
-			if wp then
-				if wp.Action == Enum.PathWaypointAction.Jump and now - lastJumpAt >= 0.75 then
-					lastJumpAt = now
-					humanoid.Jump = true
-				end
-				humanoid:MoveTo(wp.Position)
-			end
-		else
-			humanoid:MoveTo(targetPos)
-		end
-
-		task.wait(0.15)
+		Fn.stepWalkTo(targetPos, stopRange, "BlockingWalk", 100)
+		task.wait(0.1)
 	end
 
 	local character = LocalPlayer.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	Fn.clearNav()
+	Fn.stopWalk("BlockingWalk")
 	return root ~= nil and (root.Position - targetPos).Magnitude <= stopRange
 end
 
@@ -1589,11 +1678,17 @@ function Fn.catchUlanDrops(): number
 			end
 		end
 	end
-	if caught == 0 and nearestPos and not State.petStationBusy and not Fn.isThrowPhaseActive() then
+	local primaryRoutineBusy = State.petStationBusy
+		or Fn.isThrowPhaseActive()
+		or Fn.isBenchPhaseActive()
+		or Fn.isRollPhaseActive()
+		or (Fn.isNightVendorActive() and State.vendorBusy)
+		or Fn.isLiveEventOverrideActive()
+	if caught == 0 and nearestPos and not primaryRoutineBusy then
 		if OnPullUpBar.Value then
 			Mod.StopTraining:FireServer()
 		else
-			Fn.stepWalkTo(nearestPos, 11)
+			Fn.stepWalkTo(nearestPos, 11, "UlanCatch", 20)
 		end
 	end
 	return caught
@@ -4434,6 +4529,7 @@ do
 			State.autoThrowEnabled = enabled
 			State.pendingThrowLabel = nil
 			Timers.onPadIdleSince = 0
+			Timers.noBalutSince = 0
 			Fn.updateOverviewStatus()
 			Fn.updateThrowStatus()
 			Fn.updateBenchStatus()
@@ -4463,6 +4559,7 @@ do
 			State.autoThrowAtNightEnabled = enabled
 			State.pendingThrowLabel = nil
 			Timers.onPadIdleSince = 0
+			Timers.noBalutSince = 0
 			Fn.updateOverviewStatus()
 			Fn.updateThrowStatus()
 			Fn.updateBenchStatus()
@@ -4770,6 +4867,7 @@ do
 	trackConnection(OnPullUpBar.Changed, function()
 		if OnPullUpBar.Value then
 			Timers.benchMountedAt = os.clock()
+			Fn.stopWalk("Bench")
 		else
 			Timers.benchMountedAt = 0
 			Timers.x2ActivatedAt = 0
@@ -4798,6 +4896,7 @@ do
 			table.clear(State.vendorPurchasedCounts)
 			table.clear(State.vendorInitialStock)
 			table.clear(State.vendorSoldOutItems)
+			Fn.stopWalk("NightVendor")
 		end
 		Fn.updateOverviewStatus()
 		Fn.updateVendorStatus()
@@ -4818,6 +4917,7 @@ do
 		Fn.hookBackpackDirty()
 		State.petsDirty = true
 		Timers.onPadIdleSince = 0
+		Timers.noBalutSince = 0
 	end)
 
 	task.defer(function()
@@ -4844,7 +4944,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "v2.10 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
+		notify("Balut Hub Ready", "v2.10 — smooth continuous walk + live configs", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -5062,11 +5162,14 @@ task.spawn(function()
 					end
 
 					if targetPos and bestDist > 4 then
-						Fn.stepWalkTo(targetPos, 4)
+						Fn.stepWalkTo(targetPos, 4, "LiveEvent", 95)
+					else
+						Fn.stopWalk("LiveEvent")
 					end
 				end
 			elseif State.pendingEventLabel then
 				State.pendingEventLabel = nil
+				Fn.stopWalk("LiveEvent")
 				Fn.updateAfkStatus()
 				Fn.updateBenchStatus()
 				Fn.updateRollStatus()
@@ -5074,8 +5177,9 @@ task.spawn(function()
 			end
 		elseif State.pendingEventLabel then
 			State.pendingEventLabel = nil
+			Fn.stopWalk("LiveEvent")
 		end
-		task.wait(if State.autoLiveEventsEnabled and Fn.getActiveLiveEvent() then 0.5 else 1.2)
+		task.wait(if State.autoLiveEventsEnabled and Fn.getActiveLiveEvent() then 0.25 else 1.0)
 	end
 end)
 
@@ -5145,11 +5249,13 @@ task.spawn(function()
 	end
 end)
 
--- Walk to exact PullUpBarCFrame ring & Upgrade Pad
+-- Walk to exact PullUpBarCFrame ring & Upgrade Pad (continuous walk without stopping mid-stride)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.petStationBusy then
+			Fn.stopWalk("Bench")
+			Fn.stopWalk("BenchUpgrade")
 			task.wait(0.25)
 			continue
 		end
@@ -5157,24 +5263,30 @@ task.spawn(function()
 		local character = LocalPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local isWalkingStep = false
 
 		if Fn.isBenchUpgradeActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() and Fn.canAffordUpgrade() and os.clock() - Timers.benchUpgrade >= 2.5 then
-			local prevLevel = Fn.getPullUpBarLevel()
-			State.benchUpgradePhase = "Remote check"
-			Fn.updateBenchStatus()
-			Mod.RequestUpgrade:FireServer()
-			task.wait(0.45)
-
-			if Fn.getPullUpBarLevel() > prevLevel then
-				Timers.benchUpgrade = os.clock()
-				State.benchUpgradePhase = nil
-				Fn.updateBenchStatus()
-				task.wait(0.25)
-				continue
-			end
-
 			local upgradePosition = Fn.getUpgradeTargetPosition()
 			if upgradePosition and humanoid and root and humanoid.Health > 0 then
+				-- Only run the remote-only check if we aren't already walking to the upgrade pad
+				if os.clock() > Timers.benchUpgradeWalkUntil then
+					local prevLevel = Fn.getPullUpBarLevel()
+					State.benchUpgradePhase = "Remote check"
+					Fn.updateBenchStatus()
+					Mod.RequestUpgrade:FireServer()
+					task.wait(0.45)
+
+					if Fn.getPullUpBarLevel() > prevLevel then
+						Timers.benchUpgrade = os.clock()
+						State.benchUpgradePhase = nil
+						Fn.stopWalk("BenchUpgrade")
+						Fn.updateBenchStatus()
+						task.wait(0.2)
+						continue
+					end
+					Timers.benchUpgradeWalkUntil = os.clock() + 12
+				end
+
 				if OnPullUpBar.Value then
 					State.benchUpgradePhase = "Leaving bench"
 					Fn.updateBenchStatus()
@@ -5188,32 +5300,44 @@ task.spawn(function()
 				if humanoid and root and isAlive() then
 					if (root.Position - upgradePosition).Magnitude > Data.UPGRADE_BUY_RANGE then
 						State.benchUpgradePhase = "Walking to pad"
-						Fn.stepWalkTo(upgradePosition, Data.UPGRADE_BUY_RANGE)
+						isWalkingStep = true
+						Fn.stepWalkTo(upgradePosition, Data.UPGRADE_BUY_RANGE, "BenchUpgrade", 60)
 					else
+						Fn.stopWalk("BenchUpgrade")
+						Timers.benchUpgradeWalkUntil = 0
 						State.benchUpgradePhase = "Buying upgrade"
 						Timers.benchUpgrade = os.clock()
 						Mod.RequestUpgrade:FireServer()
-						task.wait(1.4)
+						task.wait(0.6)
 					end
 				end
 			else
 				State.benchUpgradePhase = nil
+				Timers.benchUpgradeWalkUntil = 0
+				Fn.stopWalk("BenchUpgrade")
 			end
 			Fn.updateBenchStatus()
 		else
 			State.benchUpgradePhase = nil
+			Timers.benchUpgradeWalkUntil = 0
+			Fn.stopWalk("BenchUpgrade")
 			if Fn.isBenchPhaseActive() and not Fn.isThrowPhaseActive() and not Fn.isRollPhaseActive() then
 				if humanoid and root and humanoid.Health > 0 and not OnPullUpBar.Value and Mod.ThrowState.Phase == "Idle" then
 					local target = Fn.getBenchTargetPosition()
 					if target then
-						Fn.stepWalkTo(target, 3.5)
+						isWalkingStep = true
+						Fn.stepWalkTo(target, 3.5, "Bench", 50)
 					end
+				else
+					Fn.stopWalk("Bench")
 				end
 				Fn.updateBenchStatus()
+			else
+				Fn.stopWalk("Bench")
 			end
 		end
 
-		task.wait(0.35)
+		task.wait(if isWalkingStep then 0.15 else 0.35)
 	end
 end)
 
@@ -5222,6 +5346,7 @@ task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.petStationBusy then
+			Fn.stopWalk("Roll")
 			task.wait(0.25)
 			continue
 		end
@@ -5241,13 +5366,14 @@ task.spawn(function()
 				if not (humanoid and root and humanoid.Health > 0 and stationPos) then
 					State.pendingRollLabel = "Waiting for roll station..."
 					Fn.updateRollStatus()
-					task.wait(0.4)
+					task.wait(0.35)
 				elseif (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
 					State.pendingRollLabel = "Walking to roll station..."
 					Fn.updateRollStatus()
-					Fn.stepWalkTo(stationPos, Data.ROLL_STATION_RANGE)
-					task.wait(0.3)
+					Fn.stepWalkTo(stationPos, Data.ROLL_STATION_RANGE, "Roll", 50)
+					task.wait(0.15)
 				else
+					Fn.stopWalk("Roll")
 					State.pendingRollLabel = "Rolling..."
 					Fn.updateRollStatus()
 
@@ -5306,6 +5432,7 @@ task.spawn(function()
 				end
 			end
 		else
+			Fn.stopWalk("Roll")
 			if State.pendingRollLabel then
 				State.pendingRollLabel = nil
 				Fn.updateRollStatus()
@@ -5350,205 +5477,212 @@ task.spawn(function()
 	end
 end)
 
--- Auto-Buy Night Balut Seller loop (strictly buys available stock ONCE per night cycle and never loops on sold-out items)
+-- Auto-Buy Night Balut Seller loop (walks continuously without 1.5s pauses; strictly buys available stock ONCE per night cycle)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.autoBuyVendorEnabled and Fn.isNightActive() and not Fn.isLiveEventOverrideActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
+				Fn.stopWalk("NightVendor")
 				State.pendingVendorLabel = "Stock bought (done for tonight)"
 				Fn.updateVendorStatus()
 				task.wait(1.0)
 				continue
 			end
 
-			if os.clock() - Timers.vendorCheck >= 1.5 then
-				Timers.vendorCheck = os.clock()
-				local vendorRoot = Fn.findVendorRoot()
-				local character = LocalPlayer.Character
-				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-				local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			local vendorRoot = Fn.findVendorRoot()
+			local character = LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 
-				if vendorRoot and root and humanoid and humanoid.Health > 0 then
-					State.vendorBusy = true
-					Fn.updateThrowStatus()
+			if vendorRoot and root and humanoid and humanoid.Health > 0 then
+				State.vendorBusy = true
+				Fn.updateThrowStatus()
 
-					if OnPullUpBar.Value then
-						State.pendingVendorLabel = "Leaving bench for vendor..."
-						Fn.updateVendorStatus()
-						Mod.StopTraining:FireServer()
-						task.wait(0.45)
-					end
+				if OnPullUpBar.Value then
+					State.pendingVendorLabel = "Leaving bench for vendor..."
+					Fn.updateVendorStatus()
+					Mod.StopTraining:FireServer()
+					task.wait(0.45)
+					continue
+				end
 
-					local buyDist = (Mod.NightMarketConfig.BUY_DISTANCE or 45) - 6
-					local dist = (root.Position - vendorRoot.Position).Magnitude
-					if dist > buyDist then
-						State.pendingVendorLabel = "Walking to Night Vendor..."
-						Fn.updateVendorStatus()
-						Fn.stepWalkTo(vendorRoot.Position, buyDist)
-						task.wait(0.35)
-					else
-						local infoOk, vendorInfo = pcall(function()
-							return Mod.NetModule:Invoke("VendorInfo")
-						end)
+				local buyDist = (Mod.NightMarketConfig.BUY_DISTANCE or 45) - 6
+				local dist = (root.Position - vendorRoot.Position).Magnitude
+				if dist > buyDist then
+					State.pendingVendorLabel = "Walking to Night Vendor..."
+					Fn.updateVendorStatus()
+					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
+					task.wait(0.15)
+					continue
+				end
 
-						-- RemoteConfig has no NightMarket section (verified against the live
-						-- game); the vendor pair is the fixed RF/VendorBuy + RF/VendorInfo.
-						local buyRemoteName = "VendorBuy"
-						local boughtAny = false
-						local unboughtMatchingRemaining = 0
+				Fn.stopWalk("NightVendor")
 
-						if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
-							local cycleTag = vendorInfo.EndTime or vendorInfo.RefreshTime or vendorInfo.DespawnTime or vendorInfo.SpawnTime or vendorInfo.Seed
-							if cycleTag ~= nil then
-								local tagStr = "cycle_" .. tostring(cycleTag)
-								if State.vendorSessionKey ~= "" and State.vendorSessionKey ~= tagStr then
-									Fn.resetVendorSession(tagStr)
-								elseif State.vendorSessionKey == "" then
-									State.vendorSessionKey = tagStr
-								end
+				if os.clock() - Timers.vendorCheck >= 1.5 then
+					Timers.vendorCheck = os.clock()
+					local infoOk, vendorInfo = pcall(function()
+						return Mod.NetModule:Invoke("VendorInfo")
+					end)
+
+					-- RemoteConfig has no NightMarket section (verified against the live
+					-- game); the vendor pair is the fixed RF/VendorBuy + RF/VendorInfo.
+					local buyRemoteName = "VendorBuy"
+					local boughtAny = false
+					local unboughtMatchingRemaining = 0
+
+					if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
+						local cycleTag = vendorInfo.EndTime or vendorInfo.RefreshTime or vendorInfo.DespawnTime or vendorInfo.SpawnTime or vendorInfo.Seed
+						if cycleTag ~= nil then
+							local tagStr = "cycle_" .. tostring(cycleTag)
+							if State.vendorSessionKey ~= "" and State.vendorSessionKey ~= tagStr then
+								Fn.resetVendorSession(tagStr)
+							elseif State.vendorSessionKey == "" then
+								State.vendorSessionKey = tagStr
+							end
+						end
+
+						for _, entry in ipairs(vendorInfo.Items) do
+							if not isAlive() or not State.autoBuyVendorEnabled or not Fn.isNightActive() then
+								break
+							end
+							if typeof(entry) ~= "table" or typeof(entry.Name) ~= "string" then
+								continue
 							end
 
-							for _, entry in ipairs(vendorInfo.Items) do
-								if not isAlive() or not State.autoBuyVendorEnabled or not Fn.isNightActive() then
-									break
-								end
-								if typeof(entry) ~= "table" or typeof(entry.Name) ~= "string" then
-									continue
-								end
+							local itemName = entry.Name
+							if State.vendorSoldOutItems[itemName] then
+								continue
+							end
 
-								local itemName = entry.Name
-								if State.vendorSoldOutItems[itemName] then
-									continue
-								end
+							if entry.Purchased == true or entry.Bought == true or entry.Owned == true or entry.SoldOut == true then
+								State.vendorSoldOutItems[itemName] = true
+								continue
+							end
 
-								if entry.Purchased == true or entry.Bought == true or entry.Owned == true or entry.SoldOut == true then
-									State.vendorSoldOutItems[itemName] = true
-									continue
-								end
+							local rawStock = tonumber(entry.Remaining) or tonumber(entry.Stock) or 0
+							if typeof(entry.Purchased) == "number" and tonumber(entry.Stock) then
+								rawStock = math.max(0, (tonumber(entry.Stock) :: number) - entry.Purchased)
+							end
 
-								local rawStock = tonumber(entry.Remaining) or tonumber(entry.Stock) or 0
-								if typeof(entry.Purchased) == "number" and tonumber(entry.Stock) then
-									rawStock = math.max(0, (tonumber(entry.Stock) :: number) - entry.Purchased)
-								end
+							if rawStock <= 0 then
+								State.vendorSoldOutItems[itemName] = true
+								continue
+							end
 
-								if rawStock <= 0 then
-									State.vendorSoldOutItems[itemName] = true
-									continue
-								end
+							if State.vendorInitialStock[itemName] == nil then
+								State.vendorInitialStock[itemName] = rawStock
+							end
 
-								if State.vendorInitialStock[itemName] == nil then
-									State.vendorInitialStock[itemName] = rawStock
-								end
+							local alreadyBought = State.vendorPurchasedCounts[itemName] or 0
+							local effectiveRemaining: number
+							if rawStock < State.vendorInitialStock[itemName] then
+								effectiveRemaining = rawStock
+							else
+								effectiveRemaining = math.max(0, rawStock - alreadyBought)
+							end
 
-								local alreadyBought = State.vendorPurchasedCounts[itemName] or 0
-								local effectiveRemaining: number
-								if rawStock < State.vendorInitialStock[itemName] then
-									effectiveRemaining = rawStock
-								else
-									effectiveRemaining = math.max(0, rawStock - alreadyBought)
-								end
+							if effectiveRemaining <= 0 then
+								State.vendorSoldOutItems[itemName] = true
+								continue
+							end
 
-								if effectiveRemaining <= 0 then
-									State.vendorSoldOutItems[itemName] = true
-									continue
-								end
+							local food = Mod.FoodConfig.Get(itemName)
+							local price = tonumber(entry.Price) or (food and tonumber(food.Price)) or 0
+							if food and Fn.shouldBuyVendorFood(food) and price > 0 then
+								while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoBuyVendorEnabled and Fn.isNightActive() do
+									State.pendingVendorLabel = string.format("Buying %s ($%s)...", itemName, Fn.shortNum(price))
+									Fn.updateVendorStatus()
 
-								local food = Mod.FoodConfig.Get(itemName)
-								local price = tonumber(entry.Price) or (food and tonumber(food.Price)) or 0
-								if food and Fn.shouldBuyVendorFood(food) and price > 0 then
-									while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoBuyVendorEnabled and Fn.isNightActive() do
-										State.pendingVendorLabel = string.format("Buying %s ($%s)...", itemName, Fn.shortNum(price))
-										Fn.updateVendorStatus()
+									local ok, res = pcall(function()
+										return Mod.NetModule:Invoke(buyRemoteName, itemName)
+									end)
 
-										local ok, res = pcall(function()
-											return Mod.NetModule:Invoke(buyRemoteName, itemName)
-										end)
+									local failed = (not ok)
+										or (res == false)
+										or (res == nil)
+										or (typeof(res) == "table" and (
+											res.Success == false
+											or res.success == false
+											or res.Bought == false
+											or res.Purchased == false
+											or res.Error ~= nil
+											or res.SoldOut == true
+											or res.OutOfStock == true
+										))
 
-										local failed = (not ok)
-											or (res == false)
-											or (res == nil)
-											or (typeof(res) == "table" and (
-												res.Success == false
-												or res.success == false
-												or res.Bought == false
-												or res.Purchased == false
-												or res.Error ~= nil
-												or res.SoldOut == true
-												or res.OutOfStock == true
-											))
+									-- Always mark as done for this item on any failure so we never loop buy
+									if failed then
+										State.vendorSoldOutItems[itemName] = true
+										State.vendorPurchasedCounts[itemName] = (State.vendorPurchasedCounts[itemName] or 0) + 1
+										effectiveRemaining = 0
+										break
+									end
 
-										-- Always mark as done for this item on any failure so we never loop buy
-										if failed then
-											State.vendorSoldOutItems[itemName] = true
-											State.vendorPurchasedCounts[itemName] = (State.vendorPurchasedCounts[itemName] or 0) + 1
-											effectiveRemaining = 0
-											break
-										end
+									Counts.vendorBought += 1
+									boughtAny = true
+									alreadyBought += 1
+									State.vendorPurchasedCounts[itemName] = alreadyBought
+									effectiveRemaining -= 1
 
-										Counts.vendorBought += 1
-										boughtAny = true
-										alreadyBought += 1
-										State.vendorPurchasedCounts[itemName] = alreadyBought
-										effectiveRemaining -= 1
-
-										if typeof(res) == "table" and typeof(res.Items) == "table" then
-											for _, updated in ipairs(res.Items) do
-												if updated.Name == itemName then
-													local updatedStock = tonumber(updated.Remaining) or tonumber(updated.Stock) or 0
-													if updatedStock <= 0 or updated.Purchased == true or updated.SoldOut == true then
-														effectiveRemaining = 0
-													end
-													break
+									if typeof(res) == "table" and typeof(res.Items) == "table" then
+										for _, updated in ipairs(res.Items) do
+											if updated.Name == itemName then
+												local updatedStock = tonumber(updated.Remaining) or tonumber(updated.Stock) or 0
+												if updatedStock <= 0 or updated.Purchased == true or updated.SoldOut == true then
+													effectiveRemaining = 0
 												end
+												break
 											end
 										end
-
-										if effectiveRemaining <= 0 then
-											State.vendorSoldOutItems[itemName] = true
-										end
-
-										State.pendingVendorLabel = "Bought " .. itemName .. "!"
-										Fn.updateVendorStatus()
-										task.wait(0.15)
 									end
 
-									if not State.vendorSoldOutItems[itemName] and effectiveRemaining > 0 then
-										unboughtMatchingRemaining += 1
+									if effectiveRemaining <= 0 then
+										State.vendorSoldOutItems[itemName] = true
 									end
+
+									State.pendingVendorLabel = "Bought " .. itemName .. "!"
+									Fn.updateVendorStatus()
+									task.wait(0.15)
+								end
+
+								if not State.vendorSoldOutItems[itemName] and effectiveRemaining > 0 then
+									unboughtMatchingRemaining += 1
 								end
 							end
 						end
-
-						if unboughtMatchingRemaining == 0 then
-							State.vendorNightDone = true
-							State.pendingVendorLabel = if boughtAny then "Bought all stock (done for tonight)" else "No stock available (done for tonight)"
-						else
-							State.pendingVendorLabel = "Need more cash for remaining stock"
-						end
-
-						Fn.updateVendorStatus()
-						State.vendorBusy = false
-						Fn.updateThrowStatus()
 					end
-				else
-					State.vendorBusy = false
-					State.pendingVendorLabel = "Waiting for Night Vendor spawn..."
+
+					if unboughtMatchingRemaining == 0 then
+						State.vendorNightDone = true
+						State.pendingVendorLabel = if boughtAny then "Bought all stock (done for tonight)" else "No stock available (done for tonight)"
+					else
+						State.pendingVendorLabel = "Need more cash for remaining stock"
+					end
+
 					Fn.updateVendorStatus()
+					State.vendorBusy = false
 					Fn.updateThrowStatus()
 				end
+			else
+				State.vendorBusy = false
+				Fn.stopWalk("NightVendor")
+				State.pendingVendorLabel = "Waiting for Night Vendor spawn..."
+				Fn.updateVendorStatus()
+				Fn.updateThrowStatus()
 			end
 		else
 			if not Fn.isNightActive() or not State.autoBuyVendorEnabled then
 				State.vendorBusy = false
 			end
+			Fn.stopWalk("NightVendor")
 			if State.pendingVendorLabel then
 				State.pendingVendorLabel = nil
 				Fn.updateVendorStatus()
 			end
 		end
-		task.wait(0.4)
+		task.wait(0.35)
 	end
 end)
 
@@ -5565,7 +5699,7 @@ task.spawn(function()
 	end
 end)
 
--- Equip-first Throw movement + Pad Re-Arm Unstick + Bench fallback when out of balut
+-- Equip-first Throw movement + Pad Re-Arm Unstick + Debounced Bench fallback when out of balut
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
@@ -5574,6 +5708,10 @@ task.spawn(function()
 
 		if State.petStationBusy then
 			Timers.onPadIdleSince = 0
+			Timers.noBalutSince = 0
+			Fn.stopWalk("Throw")
+			Fn.stopWalk("ThrowRearm")
+			Fn.stopWalk("ThrowFallback")
 			task.wait(0.25)
 			continue
 		end
@@ -5581,6 +5719,7 @@ task.spawn(function()
 		local character = LocalPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local isWalkingStep = false
 
 		if Fn.isThrowPhaseActive() and humanoid and root and humanoid.Health > 0 then
 			if Mod.ThrowState.Phase == "Idle" then
@@ -5590,25 +5729,43 @@ task.spawn(function()
 				if not balutTool then
 					Timers.onPadIdleSince = 0
 					State.rearmingThrowPad = false
-					local heldTool = character:FindFirstChildWhichIsA("Tool")
-					if heldTool and heldTool:GetAttribute("SeedTool") then
-						humanoid:UnequipTools()
+					Fn.stopWalk("Throw")
+					Fn.stopWalk("ThrowRearm")
+
+					-- Debounce 0.65s so momentary tool reparenting during Equip/Throw never causes a 1-step walk toward the bench
+					if Timers.noBalutSince == 0 then
+						Timers.noBalutSince = os.clock()
 					end
-					if State.fallbackBenchWhenNoBalut then
-						Fn.updateThrowStatus("No balut -> Bench fallback")
-						Fn.updateBenchStatus()
-						if not OnPullUpBar.Value then
-							local benchTarget = Fn.getBenchTargetPosition()
-							if benchTarget then
-								Fn.stepWalkTo(benchTarget, 3.5)
-							end
+					if os.clock() - Timers.noBalutSince >= 0.65 then
+						local heldTool = character:FindFirstChildWhichIsA("Tool")
+						if heldTool and heldTool:GetAttribute("SeedTool") then
+							humanoid:UnequipTools()
 						end
-					else
-						Fn.updateThrowStatus("No balut found!")
+						if State.fallbackBenchWhenNoBalut then
+							Fn.updateThrowStatus("No balut -> Bench fallback")
+							Fn.updateBenchStatus()
+							if not OnPullUpBar.Value then
+								local benchTarget = Fn.getBenchTargetPosition()
+								if benchTarget then
+									isWalkingStep = true
+									Fn.stepWalkTo(benchTarget, 3.5, "ThrowFallback", 45)
+								end
+							else
+								Fn.stopWalk("ThrowFallback")
+							end
+						else
+							Fn.stopWalk("ThrowFallback")
+							Fn.updateThrowStatus("No balut found!")
+						end
 					end
 				else
+					Timers.noBalutSince = 0
+					Fn.stopWalk("ThrowFallback")
+
 					if OnPullUpBar.Value then
 						Timers.onPadIdleSince = 0
+						Fn.stopWalk("Throw")
+						Fn.stopWalk("ThrowRearm")
 						Fn.updateThrowStatus("Leaving bench...")
 						Mod.StopTraining:FireServer()
 						task.wait(0.45)
@@ -5616,30 +5773,38 @@ task.spawn(function()
 						local pad = Fn.getThrowPad()
 						if not pad then
 							Timers.onPadIdleSince = 0
+							Fn.stopWalk("Throw")
 							Fn.updateThrowStatus("Waiting for throw pad...")
 						elseif balutTool.Parent ~= character then
 							-- Equip before stepping onto ThrowPad so ThrowController never triggers PushBack()
 							Timers.onPadIdleSince = 0
+							Fn.stopWalk("Throw")
 							Fn.updateThrowStatus("Equipping " .. balutTool.Name .. "...")
 							humanoid:EquipTool(balutTool)
 							if Fn.isOnPad(pad, root.Position) then
-								humanoid:MoveTo(Fn.getThrowPadRearmPoint(pad))
+								isWalkingStep = true
+								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 							end
 						elseif not Fn.isOnPad(pad, root.Position) then
 							Timers.onPadIdleSince = 0
 							State.rearmingThrowPad = false
+							Fn.stopWalk("ThrowRearm")
+							isWalkingStep = true
 							Fn.updateThrowStatus("Walking to throw pad...")
-							Fn.stepWalkTo(pad.Position, 2.5)
+							Fn.stepWalkTo(pad.Position, 2.5, "Throw", 70)
 						else
+							Fn.stopWalk("Throw")
 							-- Character is standing on ThrowPad with balut equipped; unstick if v_u_39 is false
 							if Timers.onPadIdleSince == 0 then
 								Timers.onPadIdleSince = os.clock()
 							end
-							if os.clock() - Timers.onPadIdleSince >= 0.85 or State.rearmingThrowPad then
+							if os.clock() - Timers.onPadIdleSince >= 1.25 or State.rearmingThrowPad then
 								State.rearmingThrowPad = true
+								isWalkingStep = true
 								Fn.updateThrowStatus("Re-arming throw pad...")
-								humanoid:MoveTo(Fn.getThrowPadRearmPoint(pad))
+								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 							else
+								Fn.stopWalk("ThrowRearm")
 								Fn.updateThrowStatus("Entering throw stance...")
 							end
 						end
@@ -5647,18 +5812,26 @@ task.spawn(function()
 				end
 			else
 				Timers.onPadIdleSince = 0
+				Timers.noBalutSince = 0
 				State.rearmingThrowPad = false
+				Fn.stopWalk("Throw")
+				Fn.stopWalk("ThrowRearm")
+				Fn.stopWalk("ThrowFallback")
 				Fn.updateThrowStatus(State.pendingThrowLabel or ("Phase: " .. tostring(Mod.ThrowState.Phase)))
 			end
 		else
 			Timers.onPadIdleSince = 0
+			Timers.noBalutSince = 0
 			State.rearmingThrowPad = false
+			Fn.stopWalk("Throw")
+			Fn.stopWalk("ThrowRearm")
+			Fn.stopWalk("ThrowFallback")
 			if Fn.isNightActive() and State.autoThrowAtNightEnabled and Fn.isNightVendorActive() and State.vendorBusy then
 				Fn.updateThrowStatus("Paused (Night Vendor)")
 			end
 		end
 
-		task.wait(if Fn.isThrowPhaseActive() then 0.25 else 0.45)
+		task.wait(if isWalkingStep then 0.12 elseif Fn.isThrowPhaseActive() then 0.25 else 0.45)
 	end
 end)
 
