@@ -970,6 +970,7 @@ local function syncGameData()
 	end)
 
 	State.modulesReady = true
+	setupUlanListeners()
 end
 
 function Fn.getBalutRarityRank(rarityName)
@@ -1449,34 +1450,44 @@ function Fn.isNightOverrideActive()
 	return Fn.isNightActive() and (State.autoThrowAtNightEnabled or Fn.isNightVendorActive())
 end
 
+function Fn.isUlanActive()
+	if not State.autoUlanCatchEnabled then
+		return false
+	end
+	for _ in pairs(ActiveUlanDrops) do
+		return true
+	end
+	return false
+end
+
 function Fn.isBenchPhaseActive()
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy then
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Bench") else State.autoBenchPressEnabled
 end
 
 function Fn.isBenchUpgradeActive()
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy then
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Bench" and State.autoUpgradeBenchEnabled) else State.autoUpgradeBenchEnabled
 end
 
 function Fn.isRollPhaseActive()
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy then
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Roll") else State.autoRollBuyEnabled
 end
 
 function Fn.isRollUpgradeActive()
-	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy then
+	if Fn.isLiveEventOverrideActive() or Fn.isNightOverrideActive() or State.christmasBusy or Fn.isUlanActive() then
 		return false
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Roll" and State.autoUpgradeRollEnabled) else State.autoUpgradeRollEnabled
 end
-
+							
 function Fn.isThrowPhaseActive()
 	if Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
@@ -1904,6 +1915,22 @@ function Fn.updateChristmasStatus(detail)
 end
 
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
+local ChristmasAttemptCounts = setmetatable({}, { __mode = "k" })
+local ActiveUlanDrops = {}
+local HookedUlanRemotes = {}
+
+function Fn.getChristmasTargetId(obj)
+	if not obj then
+		return nil
+	end
+	for _, idAttr in ipairs({ "GiftId", "PresentId", "SantaGiftId", "CarolerId", "Id", "Index", "UID", "Key" }) do
+		local val = obj:GetAttribute(idAttr)
+		if val ~= nil then
+			return val
+		end
+	end
+	return nil
+end
 
 function Fn.isChristmasTargetOpened(obj)
 	if not obj or not obj.Parent then
@@ -1912,16 +1939,19 @@ function Fn.isChristmasTargetOpened(obj)
 	if OpenedChristmasRefs[obj] then
 		return true
 	end
-	if obj:GetAttribute("Opened") == true or obj:GetAttribute("Claimed") == true or obj:GetAttribute("Collected") == true then
+	if (ChristmasAttemptCounts[obj] or 0) >= 3 then
 		return true
 	end
-	for _, idAttr in ipairs({ "GiftId", "PresentId", "Id", "Index", "UID" }) do
-		local val = obj:GetAttribute(idAttr)
-		if val ~= nil then
-			local strVal = tostring(val)
-			if LocalPlayer:GetAttribute("SantaGiftOpened_" .. strVal) ~= nil
-				or LocalPlayer:GetAttribute("GiftOpened_" .. strVal) ~= nil
-				or LocalPlayer:GetAttribute("PresentOpened_" .. strVal) ~= nil then
+	for _, flagAttr in ipairs({ "Opened", "Claimed", "Collected", "IsOpened", "IsClaimed", "IsCollected", "Used", "Done" }) do
+		if obj:GetAttribute(flagAttr) == true then
+			return true
+		end
+	end
+	local idVal = Fn.getChristmasTargetId(obj)
+	if idVal ~= nil then
+		local strVal = tostring(idVal)
+		for _, prefix in ipairs({ "SantaGiftOpened_", "GiftOpened_", "PresentOpened_", "ChristmasGift_", "CarolerClaimed_" }) do
+			if LocalPlayer:GetAttribute(prefix .. strVal) == true then
 				return true
 			end
 		end
@@ -1929,173 +1959,15 @@ function Fn.isChristmasTargetOpened(obj)
 	return false
 end
 
-function Fn.findChristmasWorldTargets()
-	local targets = {}
-	local seen = {}
-
-	local function addTarget(obj, kind)
-		if not obj or seen[obj] or not obj.Parent then
-			return
-		end
-		if Fn.isChristmasTargetOpened(obj) then
-			return
-		end
-		local part = if obj:IsA("BasePart")
-			then obj
-			elseif obj:IsA("Model") then (obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true))
-			else nil
-		if not part then
-			return
-		end
-		local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if not prompt and part then
-			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
-		end
-		local clickDetector = obj:FindFirstChildWhichIsA("ClickDetector", true)
-		local touchTransmitter = obj:FindFirstChildWhichIsA("TouchTransmitter", true)
-
-		if (prompt and prompt.Enabled) or clickDetector or touchTransmitter or kind == "present" then
-			seen[obj] = true
-			table.insert(targets, {
-				obj = obj,
-				part = part,
-				prompt = prompt,
-				kind = kind,
-			})
-		end
-	end
-
-	local searchRoots = { Workspace }
-	local functional = Workspace:FindFirstChild("Functional")
-	if functional then
-		table.insert(searchRoots, functional)
-	end
-
-	for _, root in ipairs(searchRoots) do
-		for _, folderName in ipairs(Data.christmasFolderNames) do
-			local folder = root:FindFirstChild(folderName)
-			if folder then
-				for _, child in ipairs(folder:GetChildren()) do
-					addTarget(child, "present")
-				end
-			end
-		end
-	end
-
-	for _, promptName in ipairs(Data.christmasPromptNames) do
-		for _, desc in ipairs(Workspace:GetDescendants()) do
-			pcall(function()
-				if desc:IsA("ProximityPrompt") and desc.Name == promptName and desc.Enabled then
-					local owner = desc.Parent
-					if owner and owner:IsA("BasePart") and owner.Parent and owner.Parent:IsA("Model") and owner.Parent ~= Workspace then
-						owner = owner.Parent
-					end
-					local kind = if isChristmasKeyword(promptName) and string.lower(promptName):find("carol") then "caroler" else "present"
-					addTarget(owner or desc.Parent, kind)
-				end
-			end)
-		end
-	end
-
-	for _, desc in ipairs(Workspace:GetDescendants()) do
-		pcall(function()
-			if desc:IsA("Model") or desc:IsA("BasePart") then
-				if desc:GetAttribute("GiftId") ~= nil or desc:GetAttribute("PresentId") ~= nil or desc:GetAttribute("SantaGift") == true then
-					addTarget(desc, "present")
-				elseif isChristmasKeyword(desc.Name) then
-					local lower = string.lower(desc.Name)
-					if lower:find("carol") or lower:find("pamasko") then
-						addTarget(desc, "caroler")
-					elseif lower:find("gift") or lower:find("present") or lower:find("aguinaldo") or lower:find("stocking") or lower:find("candycane") then
-						addTarget(desc, "present")
-					end
-				end
-			end
-		end)
-	end
-
-	return targets
-end
-
-function Fn.collectChristmasWorldTargets()
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not (root and humanoid and humanoid.Health > 0) then
-		return 0
-	end
-
-	local targets = Fn.findChristmasWorldTargets()
-	if #targets == 0 then
-		return 0
-	end
-
-	table.sort(targets, function(a, b)
-		return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
-	end)
-
-	State.christmasBusy = true
-	if OnPullUpBar.Value and Mod.StopTraining then
-		Mod.StopTraining:FireServer()
-		task.wait(0.45)
-	end
-
-	local collected = 0
-	for _, target in ipairs(targets) do
-		if not isAlive() or not State.autoChristmasWorldEnabled then
-			break
-		end
-		if not target.obj.Parent or not target.part.Parent or Fn.isChristmasTargetOpened(target.obj) then
-			continue
-		end
-
-		character = LocalPlayer.Character
-		root = character and character:FindFirstChild("HumanoidRootPart")
-		if not root then
-			break
-		end
-
-		local dist = (root.Position - target.part.Position).Magnitude
-		if dist > 8.5 then
-			local walkMax = math.clamp(dist / 10 + 10, 12, 40)
-			Fn.walkToPositionBlocking(
-				target.part.Position,
-				8,
-				walkMax,
-				function()
-					return not State.autoChristmasWorldEnabled or not target.obj.Parent
-				end,
-				function(rem)
-					Fn.updateChristmasStatus(string.format("Walking to %s (%d studs)...", target.kind, math.floor(rem)))
-				end
-			)
-		end
-
-		if target.obj.Parent and target.part.Parent and not Fn.isChristmasTargetOpened(target.obj) then
-			Fn.updateChristmasStatus("Opening " .. target.kind .. "...")
-			local acted = Fn.interactWithWorldTarget(target.obj, target.part, target.prompt)
-			if acted then
-				OpenedChristmasRefs[target.obj] = true
-				collected += 1
-				Counts.christmasPresents += 1
-				Fn.updateChristmasStatus("Opened " .. target.kind .. "!")
-				task.wait(0.35)
-			end
-		end
-	end
-
-	State.christmasBusy = false
-	return collected
-end
-
 function Fn.discoverChristmasRemotes()
-	return cacheGet("christmasRemotes", 15.0, function()
+	return cacheGet("christmasRemotes", 10.0, function()
 		local info = {
 			simbangStatus = nil,
 			simbangClaim = nil,
 			aguinaldoStatus = nil,
 			aguinaldoClaim = {},
 			carolerRemotes = {},
+			presentRemotes = {},
 			genericClaims = {},
 		}
 		local seen = {}
@@ -2135,6 +2007,10 @@ function Fn.discoverChristmasRemotes()
 				if not lower:find("status") and not lower:find("get") and not lower:find("info") then
 					table.insert(info.carolerRemotes, name)
 				end
+			elseif lower:find("present") or lower:find("gift") or lower:find("santa") or lower:find("stocking") then
+				if not lower:find("status") and not lower:find("get") and not lower:find("info") and not lower:find("free") then
+					table.insert(info.presentRemotes, name)
+				end
 			elseif lower:find("claim") or lower:find("redeem") or lower:find("open") or lower:find("collect") or lower:find("spin") or lower:find("reward") then
 				table.insert(info.genericClaims, name)
 			end
@@ -2161,6 +2037,223 @@ function Fn.discoverChristmasRemotes()
 
 		return info
 	end)
+end
+
+function Fn.findChristmasWorldTargets()
+	local targets = {}
+	local seen = {}
+
+	local function resolveRootObject(inst)
+		if not inst or not inst.Parent then
+			return nil
+		end
+		if inst:IsA("BasePart") then
+			local parent = inst.Parent
+			if parent and parent:IsA("Model") and parent ~= Workspace and parent.Name ~= "Functional" then
+				local pLower = string.lower(parent.Name)
+				if not pLower:find("folder") and not pLower:find("spawns") and not pLower:find("map") and not pLower:find("workspace") then
+					return parent
+				end
+			end
+		end
+		return inst
+	end
+
+	local function addTarget(rawObj, kind)
+		local obj = resolveRootObject(rawObj)
+		if not obj or seen[obj] or not obj.Parent then
+			return
+		end
+		if Fn.isChristmasTargetOpened(obj) then
+			return
+		end
+		local part = if obj:IsA("BasePart")
+			then obj
+			elseif obj:IsA("Model") then (obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true))
+			else nil
+		if not part then
+			return
+		end
+
+		local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt and part then
+			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		end
+		local clickDetector = obj:FindFirstChildWhichIsA("ClickDetector", true)
+		local touchTransmitter = obj:FindFirstChildWhichIsA("TouchTransmitter", true)
+		local idVal = Fn.getChristmasTargetId(obj) or Fn.getChristmasTargetId(part)
+
+		if not prompt and not clickDetector and not touchTransmitter and idVal == nil then
+			return
+		end
+
+		seen[obj] = true
+		table.insert(targets, {
+			obj = obj,
+			part = part,
+			prompt = prompt,
+			clickDetector = clickDetector,
+			touchTransmitter = touchTransmitter,
+			idVal = idVal,
+			kind = kind,
+		})
+	end
+
+	if typeof(Mod.Tags) == "table" then
+		for k, v in pairs(Mod.Tags) do
+			if typeof(v) == "string" and v ~= "" and (isChristmasKeyword(tostring(k)) or isChristmasKeyword(v)) then
+				local kind = if string.lower(v):find("carol") then "caroler" else "present"
+				for _, tagged in ipairs(CollectionService:GetTagged(v)) do
+					addTarget(tagged, kind)
+				end
+			end
+		end
+	end
+
+	local searchRoots = { Workspace }
+	local functional = Workspace:FindFirstChild("Functional")
+	if functional then
+		table.insert(searchRoots, functional)
+	end
+
+	for _, root in ipairs(searchRoots) do
+		for _, child in ipairs(root:GetChildren()) do
+			if isChristmasKeyword(child.Name) then
+				local lower = string.lower(child.Name)
+				local kind = if lower:find("carol") or lower:find("pamasko") then "caroler" else "present"
+				addTarget(child, kind)
+				for _, desc in ipairs(child:GetDescendants()) do
+					if desc:IsA("Model") or desc:IsA("BasePart") then
+						addTarget(desc, kind)
+					end
+				end
+			end
+		end
+	end
+
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		pcall(function()
+			if desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") or desc:IsA("TouchTransmitter") then
+				local parent = desc.Parent
+				local modelParent = parent and parent.Parent
+				if isChristmasKeyword(desc.Name)
+					or (desc:IsA("ProximityPrompt") and (isChristmasKeyword(desc.ActionText or "") or isChristmasKeyword(desc.ObjectText or "")))
+					or (parent and isChristmasKeyword(parent.Name))
+					or (modelParent and modelParent ~= Workspace and isChristmasKeyword(modelParent.Name)) then
+					local owner = if modelParent and modelParent:IsA("Model") and modelParent ~= Workspace then modelParent else parent
+					local kind = if owner and string.lower(owner.Name):find("carol") then "caroler" else "present"
+					addTarget(owner, kind)
+				end
+			elseif desc:IsA("Model") or desc:IsA("BasePart") then
+				if Fn.getChristmasTargetId(desc) ~= nil or desc:GetAttribute("SantaGift") == true then
+					addTarget(desc, "present")
+				end
+			end
+		end)
+	end
+
+	return targets
+end
+
+function Fn.collectChristmasWorldTargets()
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not (root and humanoid and humanoid.Health > 0) then
+		return 0
+	end
+
+	local targets = Fn.findChristmasWorldTargets()
+	if #targets == 0 then
+		return 0
+	end
+
+	table.sort(targets, function(a, b)
+		return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
+	end)
+
+	State.christmasBusy = true
+	if OnPullUpBar.Value and Mod.StopTraining then
+		Mod.StopTraining:FireServer()
+		task.wait(0.45)
+	end
+
+	local rem = Fn.discoverChristmasRemotes()
+	local collected = 0
+
+	for _, target in ipairs(targets) do
+		if not isAlive() or not State.autoChristmasWorldEnabled then
+			break
+		end
+		if not target.obj.Parent or not target.part.Parent or Fn.isChristmasTargetOpened(target.obj) then
+			continue
+		end
+
+		character = LocalPlayer.Character
+		root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root then
+			break
+		end
+
+		local maxAct = (target.prompt and target.prompt.MaxActivationDistance) or 8
+		local stopRange = math.clamp(maxAct - 2.0, 3.0, 6.0)
+		local dist = (root.Position - target.part.Position).Magnitude
+
+		if dist > stopRange then
+			local walkMax = math.clamp(dist / 10 + 12, 14, 45)
+			Fn.walkToPositionBlocking(
+				target.part.Position,
+				stopRange,
+				walkMax,
+				function()
+					return not State.autoChristmasWorldEnabled or not target.obj.Parent
+				end,
+				function(remDist)
+					Fn.updateChristmasStatus(string.format("Walking to %s (%d studs)...", target.kind, math.floor(remDist)))
+				end
+			)
+		end
+
+		character = LocalPlayer.Character
+		root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root or not target.obj.Parent or not target.part.Parent then
+			continue
+		end
+
+		local finalDist = (root.Position - target.part.Position).Magnitude
+		if finalDist <= maxAct + 2.5 then
+			ChristmasAttemptCounts[target.obj] = (ChristmasAttemptCounts[target.obj] or 0) + 1
+			Fn.updateChristmasStatus("Opening " .. target.kind .. "...")
+
+			if target.prompt and target.prompt.Parent then
+				pcall(function()
+					target.prompt.Enabled = true
+				end)
+			end
+
+			local acted = Fn.interactWithWorldTarget(target.obj, target.part, target.prompt)
+
+			if target.idVal ~= nil then
+				for _, rName in ipairs(rem.presentRemotes) do
+					local okR, resR = Fn.invokeRemoteByName(rName, target.idVal)
+					if okR and resR ~= false then
+						acted = true
+					end
+				end
+			end
+
+			task.wait(0.3)
+			if not target.obj.Parent or Fn.isChristmasTargetOpened(target.obj) or acted then
+				OpenedChristmasRefs[target.obj] = true
+				collected += 1
+				Counts.christmasPresents += 1
+				Fn.updateChristmasStatus("Opened " .. target.kind .. "!")
+			end
+		end
+	end
+
+	State.christmasBusy = false
+	return collected
 end
 
 function Fn.claimAllChristmasRewards()
@@ -2197,6 +2290,12 @@ function Fn.claimAllChristmasRewards()
 		end
 	end
 
+	if #daysToTry == 0 and canTrySimbang then
+		for d = 1, 9 do
+			table.insert(daysToTry, d)
+		end
+	end
+
 	if canTrySimbang then
 		local okNoArg, resNoArg = Fn.invokeRemoteByName(simbangClaimName)
 		if okNoArg and resNoArg ~= false and resNoArg ~= nil then
@@ -2214,7 +2313,7 @@ function Fn.claimAllChristmasRewards()
 						claimedCount += 1
 					end
 				end
-				task.wait(0.12)
+				task.wait(0.1)
 			end
 		end
 	end
@@ -2227,7 +2326,7 @@ function Fn.claimAllChristmasRewards()
 				claimedCount += 1
 			end
 		end
-		task.wait(0.12)
+		task.wait(0.1)
 	end
 
 	for _, carolName in ipairs(rem.carolerRemotes) do
@@ -2237,7 +2336,7 @@ function Fn.claimAllChristmasRewards()
 				claimedCount += 1
 			end
 		end
-		task.wait(0.12)
+		task.wait(0.1)
 	end
 
 	for _, genName in ipairs(rem.genericClaims) do
@@ -2247,7 +2346,7 @@ function Fn.claimAllChristmasRewards()
 				claimedCount += 1
 			end
 		end
-		task.wait(0.12)
+		task.wait(0.1)
 	end
 
 	if claimedCount > 0 then
@@ -2258,65 +2357,212 @@ function Fn.claimAllChristmasRewards()
 	return claimedCount > 0
 end
 
-local ActiveUlanDrops = {}
-
-local function setupUlanListeners()
-	local dropEv = NetFolder:FindFirstChild("RE/UlanDrop")
-	if dropEv and dropEv:IsA("RemoteEvent") then
-		trackConnection(dropEv.OnClientEvent, function(data)
-			if typeof(data) == "table" then
-				local id = data.Id or data.id or data.DropId
-				if id ~= nil then
-					ActiveUlanDrops[tostring(id)] = data
-				end
-			elseif data ~= nil then
-				ActiveUlanDrops[tostring(data)] = { Id = data }
-			end
-		end)
+local function extractDropPosition(drop)
+	if typeof(drop) ~= "table" then
+		return nil
 	end
-	local caughtEv = NetFolder:FindFirstChild("RE/UlanCaught")
-	if caughtEv and caughtEv:IsA("RemoteEvent") then
-		trackConnection(caughtEv.OnClientEvent, function(id)
-			if id ~= nil then
-				ActiveUlanDrops[tostring(id)] = nil
+	for _, k in ipairs({ "Position", "Pos", "Land", "LandPos", "EndPos", "TargetPos", "StartPos", "WorldPos" }) do
+		local v = drop[k]
+		if typeof(v) == "Vector3" then
+			return v
+		elseif typeof(v) == "CFrame" then
+			return v.Position
+		end
+	end
+	if typeof(drop.CFrame) == "CFrame" then
+		return drop.CFrame.Position
+	end
+	if typeof(drop.X) == "number" and typeof(drop.Y) == "number" and typeof(drop.Z) == "number" then
+		return Vector3.new(drop.X, drop.Y, drop.Z)
+	end
+	return nil
+end
+
+local function ingestUlanDropPayload(payload, fallbackKey)
+	if payload == nil then
+		return
+	end
+	if typeof(payload) == "table" then
+		local nested = payload.Drops or payload.ActiveDrops or payload.Active or payload.List or payload.Items
+		if typeof(nested) == "table" then
+			for k, sub in pairs(nested) do
+				ingestUlanDropPayload(sub, k)
 			end
-		end)
+			return
+		end
+		local rawId = payload.Id or payload.id or payload.DropId or payload.UID or payload.Key or fallbackKey
+		if rawId ~= nil then
+			ActiveUlanDrops[tostring(rawId)] = {
+				rawId = rawId,
+				pos = extractDropPosition(payload),
+			}
+		end
+	else
+		ActiveUlanDrops[tostring(payload)] = {
+			rawId = payload,
+			pos = nil,
+		}
 	end
 end
 
-function Fn.catchUlanDrops()
-	local catchName = "UlanCatch"
-	local getName = "UlanGetDrops"
-	local def = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "UlanNgBalut")
-	if typeof(def) == "table" then
-		local cDef = safeGet(def, "Catch")
-		local gDef = safeGet(def, "GetDrops")
-		if typeof(cDef) == "table" and typeof(safeGet(cDef, "Name")) == "string" then
-			catchName = safeGet(cDef, "Name")
+local function removeUlanDropPayload(payload)
+	if payload == nil then
+		return
+	end
+	if typeof(payload) == "table" then
+		local rawId = payload.Id or payload.id or payload.DropId or payload.UID or payload.Key
+		if rawId ~= nil then
+			ActiveUlanDrops[tostring(rawId)] = nil
 		end
-		if typeof(gDef) == "table" and typeof(safeGet(gDef, "Name")) == "string" then
-			getName = safeGet(gDef, "Name")
+	else
+		ActiveUlanDrops[tostring(payload)] = nil
+	end
+end
+
+local function discoverUlanRemotes()
+	return cacheGet("ulanRemotes", 15.0, function()
+		local info = {
+			catch = "UlanCatch",
+			getDrops = "UlanGetDrops",
+			dropEvents = {},
+			caughtEvents = {},
+		}
+		local def = typeof(Mod.RemoteConfig) == "table" and (safeGet(Mod.RemoteConfig, "UlanNgBalut") or safeGet(Mod.RemoteConfig, "BalutRain"))
+		if typeof(def) == "table" then
+			local cDef = safeGet(def, "Catch") or safeGet(def, "CatchDrop")
+			local gDef = safeGet(def, "GetDrops") or safeGet(def, "GetActiveDrops")
+			local dDef = safeGet(def, "Drop") or safeGet(def, "SpawnDrop")
+			local rDef = safeGet(def, "Caught") or safeGet(def, "RemoveDrop")
+			if typeof(cDef) == "table" and typeof(safeGet(cDef, "Name")) == "string" then
+				info.catch = safeGet(cDef, "Name")
+			end
+			if typeof(gDef) == "table" and typeof(safeGet(gDef, "Name")) == "string" then
+				info.getDrops = safeGet(gDef, "Name")
+			end
+			if typeof(dDef) == "table" and typeof(safeGet(dDef, "Name")) == "string" then
+				table.insert(info.dropEvents, safeGet(dDef, "Name"))
+			end
+			if typeof(rDef) == "table" and typeof(safeGet(rDef, "Name")) == "string" then
+				table.insert(info.caughtEvents, safeGet(rDef, "Name"))
+			end
+		end
+
+		for _, child in ipairs(NetFolder:GetChildren()) do
+			local stripped = child.Name:gsub("^R[FE]/", "")
+			local lower = string.lower(stripped)
+			if lower:find("ulan") or lower:find("balutrain") then
+				if child:IsA("RemoteEvent") then
+					if lower:find("caught") or lower:find("remove") or lower:find("despawn") or lower:find("clear") then
+						addUniqueString(info.caughtEvents, stripped)
+					elseif lower:find("drop") or lower:find("spawn") or lower:find("start") then
+						addUniqueString(info.dropEvents, stripped)
+					end
+				end
+				if lower:find("catch") or lower:find("collect") or lower:find("claim") then
+					info.catch = stripped
+				elseif lower:find("get") then
+					info.getDrops = stripped
+				end
+			end
+		end
+
+		return info
+	end)
+end
+
+local function setupUlanListeners()
+	local rem = discoverUlanRemotes()
+	for _, evName in ipairs(rem.dropEvents) do
+		local ev = NetFolder:FindFirstChild("RE/" .. evName)
+		if ev and ev:IsA("RemoteEvent") and not HookedUlanRemotes[ev] then
+			HookedUlanRemotes[ev] = true
+			trackConnection(ev.OnClientEvent, function(data)
+				ingestUlanDropPayload(data, nil)
+			end)
 		end
 	end
+	for _, evName in ipairs(rem.caughtEvents) do
+		local ev = NetFolder:FindFirstChild("RE/" .. evName)
+		if ev and ev:IsA("RemoteEvent") and not HookedUlanRemotes[ev] then
+			HookedUlanRemotes[ev] = true
+			trackConnection(ev.OnClientEvent, function(data)
+				removeUlanDropPayload(data)
+			end)
+		end
+	end
+end
+
+local function scanWorkspaceUlanDrops()
+	local found = {}
+	local searchRoots = { Workspace }
+	local functional = Workspace:FindFirstChild("Functional")
+	if functional then
+		table.insert(searchRoots, functional)
+	end
+
+	for _, root in ipairs(searchRoots) do
+		for _, child in ipairs(root:GetChildren()) do
+			local lower = string.lower(child.Name)
+			if lower:find("ulan") or lower:find("balutrain") or lower:find("raindrop") then
+				local items = if child:IsA("Folder") then child:GetChildren() else { child }
+				for _, item in ipairs(items) do
+					local part = if item:IsA("BasePart")
+						then item
+						elseif item:IsA("Model") then (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true))
+						else nil
+					if part then
+						local rawId = item:GetAttribute("DropId") or item:GetAttribute("UlanId") or item:GetAttribute("Id") or item.Name
+						table.insert(found, {
+							obj = item,
+							part = part,
+							rawId = rawId,
+							pos = part.Position,
+						})
+					end
+				end
+			end
+		end
+	end
+	return found
+end
+
+function Fn.catchUlanDrops()
+	setupUlanListeners()
+	local rem = discoverUlanRemotes()
 	local character = LocalPlayer.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not root then
 		return 0
 	end
 
-	if os.clock() - Timers.ulanPoll >= 1.2 then
+	if os.clock() - Timers.ulanPoll >= 0.9 then
 		Timers.ulanPoll = os.clock()
-		local ok, drops = Fn.invokeRemoteByName(getName)
+		local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
 		if ok and typeof(drops) == "table" then
 			table.clear(ActiveUlanDrops)
-			for k, drop in pairs(drops) do
-				if typeof(drop) == "table" then
-					local id = drop.Id or drop.id or drop.DropId or k
-					ActiveUlanDrops[tostring(id)] = drop
-				elseif drop ~= nil then
-					ActiveUlanDrops[tostring(drop)] = { Id = drop }
+			local list = drops.Drops or drops.ActiveDrops or drops.Active or drops
+			if typeof(list) == "table" then
+				for k, drop in pairs(list) do
+					ingestUlanDropPayload(drop, k)
 				end
 			end
+		end
+	end
+
+	local worldDrops = scanWorkspaceUlanDrops()
+	for _, wd in ipairs(worldDrops) do
+		local key = tostring(wd.rawId)
+		if not ActiveUlanDrops[key] then
+			ActiveUlanDrops[key] = {
+				rawId = wd.rawId,
+				pos = wd.pos,
+				obj = wd.obj,
+				part = wd.part,
+			}
+		else
+			ActiveUlanDrops[key].pos = wd.pos
+			ActiveUlanDrops[key].obj = wd.obj
+			ActiveUlanDrops[key].part = wd.part
 		end
 	end
 
@@ -2328,46 +2574,54 @@ function Fn.catchUlanDrops()
 		if not isAlive() or not State.autoUlanCatchEnabled then
 			break
 		end
-		local id = (typeof(drop) == "table" and (drop.Id or drop.id or drop.DropId)) or key
-		local pos = typeof(drop) == "table" and (drop.Position or drop.Pos or drop.Land or drop.LandPos) or nil
+		local rawId = drop.rawId
+		local pos = drop.pos
+		if drop.part and drop.part.Parent then
+			pos = drop.part.Position
+		end
+
 		if typeof(pos) == "Vector3" then
 			local d = (root.Position - pos).Magnitude
-			if d <= 18 then
-				Fn.fireRemoteByName(catchName, id)
+			if d <= 28 then
+				Fn.invokeRemoteByName(rem.catch, rawId)
+				if drop.obj and drop.obj.Parent then
+					local prompt = drop.obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+					Fn.interactWithWorldTarget(drop.obj, drop.part, prompt)
+				end
 				ActiveUlanDrops[key] = nil
 				caught += 1
 				Counts.ulanCaught += 1
-				task.wait(0.04)
+				task.wait(0.03)
 			elseif d < nearestDist then
 				nearestDist = d
 				nearestPos = pos
 			end
 		else
-			Fn.fireRemoteByName(catchName, id)
+			Fn.invokeRemoteByName(rem.catch, rawId)
 			ActiveUlanDrops[key] = nil
 			caught += 1
 			Counts.ulanCaught += 1
-			task.wait(0.04)
+			task.wait(0.03)
 		end
 	end
 
-	local primaryRoutineBusy = State.petStationBusy
+	local hardBusy = State.petStationBusy
 		or State.christmasBusy
-		or Fn.isThrowPhaseActive()
-		or Fn.isBenchPhaseActive()
-		or Fn.isRollPhaseActive()
 		or (Fn.isNightVendorActive() and State.vendorBusy)
 		or Fn.isLiveEventOverrideActive()
 
-	if caught == 0 and nearestPos and not primaryRoutineBusy then
+	if nearestPos and not hardBusy then
 		if OnPullUpBar.Value then
 			if Mod.StopTraining then
 				Mod.StopTraining:FireServer()
 			end
 		else
-			Fn.stepWalkTo(nearestPos, 12, "UlanCatch", 65)
+			Fn.stepWalkTo(nearestPos, 6, "UlanCatch", 78)
 		end
+	else
+		Fn.stopWalk("UlanCatch")
 	end
+
 	return caught
 end
 
