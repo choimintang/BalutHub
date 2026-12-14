@@ -970,7 +970,9 @@ local function syncGameData()
 	end)
 
 	State.modulesReady = true
-	setupUlanListeners()
+	if Fn.setupUlanListeners then
+		Fn.setupUlanListeners()
+	end
 end
 
 function Fn.getBalutRarityRank(rarityName)
@@ -1450,6 +1452,8 @@ function Fn.isNightOverrideActive()
 	return Fn.isNightActive() and (State.autoThrowAtNightEnabled or Fn.isNightVendorActive())
 end
 
+local ActiveUlanDrops = {}
+
 function Fn.isUlanActive()
 	if not State.autoUlanCatchEnabled then
 		return false
@@ -1916,7 +1920,6 @@ end
 
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
 local ChristmasAttemptCounts = setmetatable({}, { __mode = "k" })
-local ActiveUlanDrops = {}
 local HookedUlanRemotes = {}
 
 function Fn.getChristmasTargetId(obj)
@@ -2491,6 +2494,8 @@ local function setupUlanListeners()
 		end
 	end
 end
+
+Fn.setupUlanListeners = setupUlanListeners
 
 local function scanWorkspaceUlanDrops()
 	local found = {}
