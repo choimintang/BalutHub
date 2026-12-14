@@ -1,5 +1,5 @@
 --[[
-	Balut Hub v2.9.1  —  "Roll and Throw a Balut" (Duwende)
+	Balut Hub v2.10  —  "Roll and Throw a Balut" (Duwende)
 	Live config-driven rarities/baluts (no hardcoded lists), official AutoClick +
 	AutoRoll remotes, Extra tab for QoL, mutation order from MutationsConfig.
 
@@ -66,9 +66,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active") :: BoolVa
 local CONFIG_FILE = "BalutHub_Config.json"
 
 local Window = Rayfield:CreateWindow({
-	Name = "Balut Hub  |  v2.9.1",
+	Name = "Balut Hub  |  v2.10",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "v2.9.1 • Index claim • Lucky Throw • Codes QoL",
+	LoadingSubtitle = "v2.10 • Area power targeting • Index QoL",
 	Theme = "Ocean",
 	ConfigurationSaving = {
 		Enabled = false,
@@ -94,7 +94,7 @@ local State = {
 	autoUpgradeBenchEnabled = false,
 	unlockBenchShiftEnabled = true,
 	useOfficialAutoClick = false, -- removed: needs gamepass
-	useOfficialAutoRoll = true,
+	useOfficialAutoRoll = false,
 
 	-- Roll & Buy
 	autoRollBuyEnabled = false,
@@ -124,6 +124,9 @@ local State = {
 	reserveBalutRarity = "None (Throw All)",
 	throwBestAtNightEnabled = true,
 	minDayThrowRarity = "Common",
+	autoAreaPowerEnabled = true,
+	targetThrowArea = "Max Power",
+	areaPowerMode = "Target Area", -- Target Area | Max Power
 	fallbackBenchWhenNoBalut = true,
 	rearmingThrowPad = false,
 	lastLandedLuck = nil :: number?,
@@ -351,6 +354,10 @@ do
 			Mod.RebirthConfig = dynRequire(ConfigsFolder:WaitForChild("RebirthConfig"))
 			Mod.InventoryConfig = dynRequire(ConfigsFolder:WaitForChild("InventoryConfig"))
 			Mod.ThrowConfig = dynRequire(ConfigsFolder:WaitForChild("ThrowConfig"))
+			local okAreas, areasCfg = pcall(function()
+				return dynRequire(ConfigsFolder:WaitForChild("AreasConfig"))
+			end)
+			Mod.AreasConfig = if okAreas then areasCfg else nil
 			Mod.NightMarketConfig = dynRequire(ConfigsFolder:WaitForChild("NightMarketConfig"))
 
 			local okLevelUp, lvlCfg = pcall(function()
@@ -608,6 +615,37 @@ do
 	end
 	if #Data.vendorBalutNames == 0 then
 		Data.vendorBalutNames = table.clone(Data.buyableBalutNames)
+	end
+
+	-- Area power table from ThrowConfig (for auto power-by-area)
+	Data.AREA_POWER = {}
+	Data.AREA_ORDER = {}
+	Data.THROW_AREA_OPTIONS = { "Max Power" }
+	if typeof(Mod.ThrowConfig) == "table" and typeof(Mod.ThrowConfig.AREA_POWER) == "table" then
+		for areaName, power in pairs(Mod.ThrowConfig.AREA_POWER) do
+			if typeof(areaName) == "string" and typeof(power) == "number" then
+				Data.AREA_POWER[areaName] = power
+			end
+		end
+	end
+	if typeof(Mod.AreasConfig) == "table" and typeof(Mod.AreasConfig.AreaOrder) == "table" then
+		for _, areaName in ipairs(Mod.AreasConfig.AreaOrder) do
+			table.insert(Data.AREA_ORDER, areaName)
+			table.insert(Data.THROW_AREA_OPTIONS, areaName)
+		end
+	else
+		-- fallback: sort AREA_POWER keys by power
+		local tmp = {}
+		for name, power in pairs(Data.AREA_POWER) do
+			table.insert(tmp, { name = name, power = power })
+		end
+		table.sort(tmp, function(a, b)
+			return a.power < b.power
+		end)
+		for _, row in ipairs(tmp) do
+			table.insert(Data.AREA_ORDER, row.name)
+			table.insert(Data.THROW_AREA_OPTIONS, row.name)
+		end
 	end
 end
 
@@ -1544,6 +1582,47 @@ function Fn.redeemCode(code: string): boolean
 	return ok and res ~= false
 end
 
+
+function Fn.getAreaPower(areaName: string): number?
+	if typeof(areaName) ~= "string" then
+		return nil
+	end
+	return Data.AREA_POWER[areaName]
+end
+
+function Fn.applyThrowPowerForArea()
+	if typeof(Mod.ThrowPowerChoice) ~= "table" or typeof(Mod.ThrowPowerChoice.Set) ~= "function" then
+		return
+	end
+	if not State.autoAreaPowerEnabled or State.targetThrowArea == "Max Power" or State.areaPowerMode == "Max Power" then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	local need = Fn.getAreaPower(State.targetThrowArea)
+	if typeof(need) ~= "number" then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	local maxPower = 0
+	pcall(function()
+		maxPower = Mod.ThrowPowerChoice.GetMax() or 0
+	end)
+	if maxPower > 0 and maxPower < need then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+		return
+	end
+	local target = if maxPower > 0 then math.min(need, maxPower) else need
+	pcall(function()
+		Mod.ThrowPowerChoice.Set(target)
+	end)
+end
+
 function Fn.isSkipActive(): boolean
 	-- Independent toggle: works whenever enabled (not tied only to throw phase)
 	return State.skipThrowEnabled == true
@@ -1643,10 +1722,18 @@ function Fn.getThrowPrediction(): (string?, number?)
 		return nil, nil
 	end
 	local power = 0
-	if typeof(Mod.ThrowPowerChoice) == "table" and typeof(Mod.ThrowPowerChoice.Get) == "function" then
-		local ok, val = pcall(Mod.ThrowPowerChoice.Get)
-		if ok and typeof(val) == "number" then
-			power = val
+	if typeof(Mod.ThrowPowerChoice) == "table" then
+		if typeof(Mod.ThrowPowerChoice.Get) == "function" then
+			local ok, val = pcall(Mod.ThrowPowerChoice.Get)
+			if ok and typeof(val) == "number" then
+				power = val
+			end
+		end
+		if power <= 0 and typeof(Mod.ThrowPowerChoice.GetMax) == "function" then
+			local okMax, maxVal = pcall(Mod.ThrowPowerChoice.GetMax)
+			if okMax and typeof(maxVal) == "number" then
+				power = maxVal
+			end
 		end
 	end
 	if power <= 0 then
@@ -1748,9 +1835,13 @@ function Fn.updateBenchStatus()
 	local benchState
 	if Fn.isLiveEventOverrideActive() then
 		benchState = "Paused (Live Event)"
-	elseif Fn.isNightOverrideActive() then
+	elseif Fn.isNightOverrideActive() and not Fn.isBenchFallbackActive() then
 		benchState = "Paused (Night)"
-	elseif Fn.isBenchPhaseActive() or Fn.isBenchFallbackActive() then
+	elseif Fn.isBenchFallbackActive() then
+		benchState = if OnPullUpBar.Value then "Training (Fallback)" else "Walking to Ring"
+	elseif Fn.isThrowPhaseActive() or Fn.isRollPhaseActive() then
+		benchState = if OnPullUpBar.Value then "Leaving Bench" else "Paused (Other Task)"
+	elseif Fn.isBenchPhaseActive() then
 		benchState = if OnPullUpBar.Value then "Training" else "Walking to Ring"
 	elseif State.autoBenchPressEnabled then
 		benchState = if OnPullUpBar.Value then "Manual Bench" else "Paused (Other Task)"
@@ -1790,12 +1881,16 @@ function Fn.updatePetStatus(detail: string?)
 	if detail then
 		State.petActionLabel = detail
 	end
+	local pct = Fn.getSellPercent()
+	local ruleLabel = if pct
+		then string.format("cheapest %s%%", Fn.shortNum(pct))
+		else "$" .. Fn.shortNum(State.maxPetSellValue) .. "/s"
 	Status.pet:Set(string.format(
 		"%s | Equip: %s (%ds) | Sell: %s: %s | Sold: %d | Fused: %d",
 		State.petActionLabel,
 		if State.autoEquipBestPetsEnabled then "ON" else "OFF",
 		State.autoEquipInterval,
-		if Fn.getSellPercent() then string.format("cheapest %s%%", State.maxPetSellText) else "$" .. Fn.shortNum(State.maxPetSellValue) .. "/s",
+		ruleLabel,
 		if State.autoSellPetsEnabled then "ON" else "OFF",
 		Counts.soldPets,
 		Counts.fusedPets
@@ -1960,7 +2055,7 @@ function Fn.updateThrowStatus(stateLabel: string?)
 			local modePrefix = if isNight
 				then (if State.throwBestAtNightEnabled then "[NIGHT: Best] " else "[NIGHT] ")
 				else string.format("[DAY: ≤%s] ", State.minDayThrowRarity)
-			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)")
+			label = modePrefix .. tostring(Mod.ThrowState.Phase or "Idle") .. (if State.skipThrowEnabled then " (Skip ON)" else " (Skip OFF)") .. (if State.autoAreaPowerEnabled then (" | Pwr:" .. tostring(State.targetThrowArea)) else "")
 		end
 	end
 
@@ -1991,11 +2086,22 @@ function Fn.getDefaultConfigTable(): { [string]: any }
 		afkThrowSeconds = 30,
 		autoClaimAfkRewardsEnabled = false,
 		autoLiveEventsEnabled = false,
+		autoSantaGiftsEnabled = false,
+		autoUlanCatchEnabled = false,
+		autoFreeGiftsEnabled = false,
+		autoDailyRewardsEnabled = false,
+		autoOfflineEarningsEnabled = false,
+		autoSimbangGabiEnabled = false,
+		autoIndexClaimEnabled = false,
+		autoLuckyThrowEnabled = false,
+		autoGroupRewardsEnabled = false,
 		autoRebirthEnabled = false,
 		noLevelUpShakeEnabled = true,
 		antiAfkEnabled = true,
 		autoBenchPressEnabled = false,
 		autoUpgradeBenchEnabled = false,
+		useOfficialAutoClick = false,
+		useOfficialAutoRoll = false,
 		unlockBenchShiftEnabled = true,
 		rollBuyMode = "Minimum Rarity",
 		minBuyRarity = "Rare",
@@ -2012,6 +2118,8 @@ function Fn.getDefaultConfigTable(): { [string]: any }
 		reserveBalutRarity = "None (Throw All)",
 		throwBestAtNightEnabled = true,
 		minDayThrowRarity = "Common",
+		autoAreaPowerEnabled = true,
+		targetThrowArea = "Max Power",
 		fallbackBenchWhenNoBalut = true,
 		autoEquipBestPetsEnabled = false,
 		autoEquipInterval = 25,
@@ -2033,6 +2141,15 @@ function Fn.buildConfigTable(): { [string]: any }
 		afkThrowSeconds = State.afkThrowSeconds,
 		autoClaimAfkRewardsEnabled = State.autoClaimAfkRewardsEnabled,
 		autoLiveEventsEnabled = State.autoLiveEventsEnabled,
+		autoSantaGiftsEnabled = State.autoSantaGiftsEnabled,
+		autoUlanCatchEnabled = State.autoUlanCatchEnabled,
+		autoFreeGiftsEnabled = State.autoFreeGiftsEnabled,
+		autoDailyRewardsEnabled = State.autoDailyRewardsEnabled,
+		autoOfflineEarningsEnabled = State.autoOfflineEarningsEnabled,
+		autoSimbangGabiEnabled = State.autoSimbangGabiEnabled,
+		autoIndexClaimEnabled = State.autoIndexClaimEnabled,
+		autoLuckyThrowEnabled = State.autoLuckyThrowEnabled,
+		autoGroupRewardsEnabled = State.autoGroupRewardsEnabled,
 		autoRebirthEnabled = State.autoRebirthEnabled,
 		noLevelUpShakeEnabled = State.noLevelUpShakeEnabled,
 		antiAfkEnabled = State.antiAfkEnabled,
@@ -2056,6 +2173,8 @@ function Fn.buildConfigTable(): { [string]: any }
 		reserveBalutRarity = State.reserveBalutRarity,
 		throwBestAtNightEnabled = State.throwBestAtNightEnabled,
 		minDayThrowRarity = State.minDayThrowRarity,
+		autoAreaPowerEnabled = State.autoAreaPowerEnabled,
+		targetThrowArea = State.targetThrowArea,
 		fallbackBenchWhenNoBalut = State.fallbackBenchWhenNoBalut,
 		autoEquipBestPetsEnabled = State.autoEquipBestPetsEnabled,
 		autoEquipInterval = State.autoEquipInterval,
@@ -2113,6 +2232,42 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 	if typeof(cfg.autoLiveEventsEnabled) == "boolean" then
 		State.autoLiveEventsEnabled = cfg.autoLiveEventsEnabled
 		setCtrl(UI.controls.autoLiveEventsToggle, State.autoLiveEventsEnabled)
+	end
+	if typeof(cfg.autoSantaGiftsEnabled) == "boolean" then
+		State.autoSantaGiftsEnabled = cfg.autoSantaGiftsEnabled
+		setCtrl(UI.controls.autoSantaGiftsToggle, State.autoSantaGiftsEnabled)
+	end
+	if typeof(cfg.autoUlanCatchEnabled) == "boolean" then
+		State.autoUlanCatchEnabled = cfg.autoUlanCatchEnabled
+		setCtrl(UI.controls.autoUlanCatchToggle, State.autoUlanCatchEnabled)
+	end
+	if typeof(cfg.autoFreeGiftsEnabled) == "boolean" then
+		State.autoFreeGiftsEnabled = cfg.autoFreeGiftsEnabled
+		setCtrl(UI.controls.autoFreeGiftsToggle, State.autoFreeGiftsEnabled)
+	end
+	if typeof(cfg.autoDailyRewardsEnabled) == "boolean" then
+		State.autoDailyRewardsEnabled = cfg.autoDailyRewardsEnabled
+		setCtrl(UI.controls.autoDailyRewardsToggle, State.autoDailyRewardsEnabled)
+	end
+	if typeof(cfg.autoOfflineEarningsEnabled) == "boolean" then
+		State.autoOfflineEarningsEnabled = cfg.autoOfflineEarningsEnabled
+		setCtrl(UI.controls.autoOfflineEarningsToggle, State.autoOfflineEarningsEnabled)
+	end
+	if typeof(cfg.autoSimbangGabiEnabled) == "boolean" then
+		State.autoSimbangGabiEnabled = cfg.autoSimbangGabiEnabled
+		setCtrl(UI.controls.autoSimbangGabiToggle, State.autoSimbangGabiEnabled)
+	end
+	if typeof(cfg.autoIndexClaimEnabled) == "boolean" then
+		State.autoIndexClaimEnabled = cfg.autoIndexClaimEnabled
+		setCtrl(UI.controls.autoIndexClaimToggle, State.autoIndexClaimEnabled)
+	end
+	if typeof(cfg.autoLuckyThrowEnabled) == "boolean" then
+		State.autoLuckyThrowEnabled = cfg.autoLuckyThrowEnabled
+		setCtrl(UI.controls.autoLuckyThrowToggle, State.autoLuckyThrowEnabled)
+	end
+	if typeof(cfg.autoGroupRewardsEnabled) == "boolean" then
+		State.autoGroupRewardsEnabled = cfg.autoGroupRewardsEnabled
+		setCtrl(UI.controls.autoGroupRewardsToggle, State.autoGroupRewardsEnabled)
 	end
 	if typeof(cfg.autoRebirthEnabled) == "boolean" then
 		State.autoRebirthEnabled = cfg.autoRebirthEnabled
@@ -2218,6 +2373,15 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 	if typeof(cfg.minDayThrowRarity) == "string" then
 		State.minDayThrowRarity = cfg.minDayThrowRarity
 		setDrop(UI.dropdowns.minDayThrowRarityDropdown, State.minDayThrowRarity)
+	end
+	if typeof(cfg.autoAreaPowerEnabled) == "boolean" then
+		State.autoAreaPowerEnabled = cfg.autoAreaPowerEnabled
+		setCtrl(UI.controls.autoAreaPowerToggle, State.autoAreaPowerEnabled)
+	end
+	if typeof(cfg.targetThrowArea) == "string" then
+		State.targetThrowArea = cfg.targetThrowArea
+		setDrop(UI.dropdowns.targetThrowAreaDropdown, State.targetThrowArea)
+		Fn.applyThrowPowerForArea()
 	end
 	if typeof(cfg.fallbackBenchWhenNoBalut) == "boolean" then
 		State.fallbackBenchWhenNoBalut = cfg.fallbackBenchWhenNoBalut
@@ -2433,9 +2597,8 @@ function Fn.pickBestBalutTool(): Tool?
 	local bestRank = -1
 
 	local isNight = Fn.isNightActive()
-	-- Day: throw selected rarity and BELOW (e.g. Legendary → Common..Legendary)
-	-- Night: still respects reserve (max rarity you can throw); "best at night" only ranks within allowed
-	local maxDayRank = if not isNight
+	local enforceRarityCap = (not isNight) or (not State.throwBestAtNightEnabled)
+	local maxCapRank = if enforceRarityCap
 		then Fn.getRarityRank(State.minDayThrowRarity)
 		else nil
 	local reserveRank = if State.reserveBalutRarity == "None (Throw All)"
@@ -2450,9 +2613,9 @@ function Fn.pickBestBalutTool(): Tool?
 					if typeof(foodName) == "string" then
 						local rarity = Data.foodRarityMap[foodName] or "Common"
 						local rank = Fn.getRarityRank(rarity)
-						local passesDayCap = (not maxDayRank) or (rank <= maxDayRank)
+						local passesCap = (not maxCapRank) or (rank <= maxCapRank)
 						local passesReserve = (not reserveRank) or (rank < reserveRank)
-						if passesDayCap and passesReserve then
+						if passesCap and passesReserve then
 							local score = Data.foodScoreMap[foodName] or (rank * 10000000)
 							if score > bestScore or (score == bestScore and rank > bestRank) then
 								bestScore = score
@@ -3152,7 +3315,7 @@ function Fn.autoFuseDuplicatePets()
 	local eligibleCount = 0
 
 	for _, pet in ipairs(pets) do
-		if pet.equipped then
+		if pet.equipped or pet.favorite then
 			continue
 		end
 		if State.protectMutatedPets and pet.mutation ~= "" then
@@ -3495,8 +3658,18 @@ local function cleanup()
 	State.autoBuyVendorEnabled = false
 	State.autoRollBuyEnabled = false
 	State.autoUpgradeRollEnabled = false
+	State.skipThrowEnabled = false
 	State.autoClaimAfkRewardsEnabled = false
 	State.autoLiveEventsEnabled = false
+	State.autoSantaGiftsEnabled = false
+	State.autoUlanCatchEnabled = false
+	State.autoFreeGiftsEnabled = false
+	State.autoDailyRewardsEnabled = false
+	State.autoOfflineEarningsEnabled = false
+	State.autoSimbangGabiEnabled = false
+	State.autoIndexClaimEnabled = false
+	State.autoLuckyThrowEnabled = false
+	State.autoGroupRewardsEnabled = false
 	State.autoRebirthEnabled = false
 	State.noLevelUpShakeEnabled = false
 	State.autoEquipBestPetsEnabled = false
@@ -3895,7 +4068,7 @@ do
 
 	UI.controls.useOfficialAutoRollToggle = Tabs.roll:CreateToggle({
 		Name = "Official AutoRoll (gamepass only — keep OFF)",
-		CurrentValue = true,
+		CurrentValue = false,
 		Flag = "UseOfficialAutoRoll",
 		Callback = function(enabled: boolean)
 			State.useOfficialAutoRoll = enabled
@@ -4058,7 +4231,7 @@ do
 	Tabs.throw:CreateSection("Throw Safeguards")
 
 	UI.dropdowns.reserveBalutRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Reserve: Max Rarity Allowed (Day & Night)",
+		Name = "Reserve Rarity & Above (Never Throw)",
 		Options = Data.RESERVE_BALUT_OPTIONS,
 		CurrentOption = { "None (Throw All)" },
 		MultipleOptions = false,
@@ -4078,6 +4251,44 @@ do
 		Callback = function(enabled: boolean)
 			State.fallbackBenchWhenNoBalut = enabled
 			Fn.updateBenchStatus()
+		end,
+	})
+
+	Tabs.throw:CreateSection("Area Power (reach pets by zone)")
+
+	UI.controls.autoAreaPowerToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Set Power for Target Area",
+		CurrentValue = true,
+		Flag = "AutoAreaPower",
+		Callback = function(enabled: boolean)
+			State.autoAreaPowerEnabled = enabled
+			Fn.applyThrowPowerForArea()
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.dropdowns.targetThrowAreaDropdown = Tabs.throw:CreateDropdown({
+		Name = "Target Area (sets throw power)",
+		Options = Data.THROW_AREA_OPTIONS,
+		CurrentOption = { State.targetThrowArea },
+		MultipleOptions = false,
+		Flag = "TargetThrowArea",
+		Callback = function(option)
+			local value = option
+			if typeof(option) == "table" then
+				value = option[1]
+			end
+			if typeof(value) == "string" then
+				State.targetThrowArea = value
+				Fn.applyThrowPowerForArea()
+				local p = Fn.getAreaPower(value)
+				if value == "Max Power" then
+					notify("Area Power", "Using maximum throw power", 2)
+				elseif typeof(p) == "number" then
+					notify("Area Power", ("%s needs ~%s power"):format(value, Fn.shortNum(p)), 2.5)
+				end
+				Fn.updateThrowStatus()
+			end
 		end,
 	})
 
@@ -4361,7 +4572,7 @@ do
 				end
 			end
 		end
-		notify("Balut Hub Ready", "v2.9.1 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
+		notify("Balut Hub Ready", "v2.10 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
 	Fn.syncNoShakeEffects()
@@ -5102,6 +5313,7 @@ task.spawn(function()
 		if Fn.isThrowPhaseActive() and humanoid and root and humanoid.Health > 0 then
 			if Mod.ThrowState.Phase == "Idle" then
 				State.pendingThrowLabel = nil
+				Fn.applyThrowPowerForArea()
 				local balutTool = Fn.pickBestBalutTool()
 				if not balutTool then
 					Timers.onPadIdleSince = 0
