@@ -160,6 +160,7 @@ local State = {
 	autoEquipInterval = 25,
 	petsDirty = true,
 	petStationBusy = false,
+	eventCollectBusy = false,
 	autoSellPetsEnabled = false,
 	maxPetSellText = "5000",
 	maxPetSellValue = 5000,
@@ -191,6 +192,8 @@ local Counts = {
 	soldPets = 0,
 	fusedPets = 0,
 	claimedAfk = 0,
+	santaOpened = 0,
+	ulanCaught = 0,
 }
 
 local Timers = {
@@ -441,6 +444,15 @@ do
 				return nil
 			end)
 			Mod.SantaConfig = if okSanta then santaCfg else nil
+
+			local okUlan, ulanCfg = pcall(function()
+				local ev = ConfigsFolder:FindFirstChild("Events")
+				if ev then
+					return dynRequire(ev:WaitForChild("UlanNgBalutConfig"))
+				end
+				return nil
+			end)
+			Mod.UlanNgBalutConfig = if okUlan then ulanCfg else nil
 
 			local okMonet, monetCfg = pcall(function()
 				return dynRequire(ConfigsFolder:WaitForChild("MonetizationConfig"))
@@ -1199,6 +1211,64 @@ function Fn.stopOfficialAutoRoll()
 	end)
 end
 
+local savedEventCFrame: CFrame? = nil
+local activeUlanDrops: { [any]: { Id: any, Position: Vector3, TierId: string, LandsAt: number, GoneAt: number, LastTried: number } } = {}
+local lastUlanSyncAt = 0
+local lastUlanCatchAt = 0
+local santaAttemptState: { [any]: { count: number, lastAt: number } } = {}
+
+local ULAN_TIER_PRIORITY: { [string]: number } = {
+	Bahaghari = 1,
+	Regalo = 2,
+	Ginto = 3,
+	Pilak = 4,
+	Balut = 5,
+}
+
+function Fn.updateEventCollectStatus(detail: string?)
+	if Status.events and typeof(Status.events.Set) == "function" then
+		local stateStr = detail or (if State.eventCollectBusy then "Collecting..." else "Idle")
+		Status.events:Set(string.format(
+			"Santa Opened: %d | Balut Rain Caught: %d | %s",
+			Counts.santaOpened,
+			Counts.ulanCaught,
+			stateStr
+		))
+	end
+end
+
+function Fn.beginEventCollect(root: BasePart): boolean
+	if not (root and root.Parent) then
+		return false
+	end
+	if not State.eventCollectBusy then
+		savedEventCFrame = root.CFrame
+		State.eventCollectBusy = true
+	end
+	if OnPullUpBar.Value then
+		Mod.StopTraining:FireServer()
+		task.wait(0.45)
+	end
+	return true
+end
+
+function Fn.endEventCollect()
+	if not State.eventCollectBusy then
+		return
+	end
+	local restoreCf = savedEventCFrame
+	savedEventCFrame = nil
+	State.eventCollectBusy = false
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if restoreCf and root and root.Parent then
+		pcall(function()
+			root.CFrame = restoreCf
+		end)
+	end
+	Fn.updateEventCollectStatus("Idle")
+end
+
 function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	if not prompt or not prompt.Parent then
 		return
@@ -1207,10 +1277,13 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	pcall(function()
 		hold = math.max(0.4, (prompt.HoldDuration or 0.4) + 0.05)
 	end)
-	-- Prefer executor helper with duration
+	-- Try executor fireproximityprompt first, then fall back to InputHoldBegin/End if still active
 	if typeof(fireproximityprompt) == "function" then
 		pcall(fireproximityprompt, prompt, hold)
-		return
+		task.wait(0.14)
+		if not prompt.Parent or not prompt.Enabled then
+			return
+		end
 	end
 	pcall(function()
 		prompt:InputHoldBegin()
@@ -1221,132 +1294,337 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	end)
 end
 
+function Fn.getUlanRemoteNames(): (string, string, string, string)
+	local dropName = "UlanDrop"
+	local caughtName = "UlanCaught"
+	local getName = "UlanGetDrops"
+	local catchName = "UlanCatch"
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
+	if typeof(def) == "table" then
+		if typeof(def.Drop) == "table" and typeof(def.Drop.Name) == "string" then
+			dropName = def.Drop.Name
+		end
+		if typeof(def.Caught) == "table" and typeof(def.Caught.Name) == "string" then
+			caughtName = def.Caught.Name
+		end
+		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
+			getName = def.GetDrops.Name
+		end
+		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
+			catchName = def.Catch.Name
+		end
+	end
+	return dropName, caughtName, getName, catchName
+end
+
+function Fn.trackUlanDrop(id: any, pos: any, tierId: any, landsAt: any)
+	if id == nil or typeof(pos) ~= "Vector3" then
+		return
+	end
+	local lifetime = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.LIFETIME) or 16
+	local landTime = if typeof(landsAt) == "number" then landsAt else Workspace:GetServerTimeNow()
+	local tier = if typeof(tierId) == "string" and tierId ~= "" then tierId else "Balut"
+	local existing = activeUlanDrops[id]
+	if existing then
+		existing.Position = pos
+		existing.TierId = tier
+		existing.LandsAt = landTime
+		existing.GoneAt = landTime + lifetime
+		return
+	end
+	activeUlanDrops[id] = {
+		Id = id,
+		Position = pos,
+		TierId = tier,
+		LandsAt = landTime,
+		GoneAt = landTime + lifetime,
+		LastTried = 0,
+	}
+end
+
+function Fn.syncUlanDrops()
+	lastUlanSyncAt = os.clock()
+	local _, _, getName, _ = Fn.getUlanRemoteNames()
+	local ok, drops = pcall(function()
+		return Mod.NetModule:Invoke(getName)
+	end)
+	if not ok or typeof(drops) ~= "table" then
+		return
+	end
+	for _, item in pairs(drops) do
+		if typeof(item) == "table" then
+			-- UlanGetDrops returns tuple arrays: { id, position, tierId, landsAt }
+			local id = item[1] or item.Id or item.id or item.DropId
+			local pos = item[2] or item.Position or item.Pos or item.Land or item.LandPos
+			local tierId = item[3] or item.TierId or item.Tier or "Balut"
+			local landsAt = item[4] or item.LandsAt or item.LandAt
+			Fn.trackUlanDrop(id, pos, tierId, landsAt)
+		end
+	end
+end
+
+function Fn.hasReadyUlanDrops(): boolean
+	if not State.autoUlanCatchEnabled then
+		return false
+	end
+	local nowServer = Workspace:GetServerTimeNow()
+	for id, drop in pairs(activeUlanDrops) do
+		if nowServer >= drop.GoneAt then
+			activeUlanDrops[id] = nil
+		elseif nowServer >= drop.LandsAt then
+			return true
+		end
+	end
+	return false
+end
+
 function Fn.collectSantaGifts(): number
-	-- Workspace.SantaGifts (SantaConfig.FOLDER); open via ProximityPrompt hold (HOLD_DURATION 0.4)
+	-- Workspace.SantaGifts (SantaConfig.FOLDER); snap inside ACTIVATION_DISTANCE (11) & open prompt
 	local folderName = "SantaGifts"
 	if typeof(Mod.SantaConfig) == "table" and typeof(Mod.SantaConfig.FOLDER) == "string" then
 		folderName = Mod.SantaConfig.FOLDER
 	end
 	local folder = Workspace:FindFirstChild(folderName)
 	if not folder then
-		-- sometimes nested
 		folder = Workspace:FindFirstChild(folderName, true)
 	end
-	if not folder then
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not (folder and root and humanoid and humanoid.Health > 0) then
+		if State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
+			Fn.endEventCollect()
+		end
 		return 0
 	end
+
+	local nowServer = Workspace:GetServerTimeNow()
+	local nowClock = os.clock()
+	local readyGifts: { { gift: Instance, part: BasePart, prompt: ProximityPrompt, key: any, openedKey: string? } } = {}
+
+	-- Prune stale attempt records
+	for k, rec in pairs(santaAttemptState) do
+		if nowClock - rec.lastAt > 60 then
+			santaAttemptState[k] = nil
+		end
+	end
+
+	for _, gift in ipairs(folder:GetChildren()) do
+		local giftId = gift:GetAttribute("GiftId")
+		local openedKey: string? = nil
+		if giftId ~= nil then
+			openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
+			if LocalPlayer:GetAttribute(openedKey) ~= nil then
+				continue
+			end
+		end
+
+		-- Wait until the parachute finishes landing (DropAt + FallTime)
+		local dropAt = gift:GetAttribute("DropAt")
+		local fallTime = gift:GetAttribute("FallTime")
+		if typeof(dropAt) == "number" and typeof(fallTime) == "number" then
+			if nowServer < (dropAt + fallTime) then
+				continue
+			end
+		end
+
+		local key: any = giftId or gift
+		local attempt = santaAttemptState[key]
+		if attempt and (attempt.count >= 4 or (nowClock - attempt.lastAt) < 1.2) then
+			continue
+		end
+
+		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
+		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt and part then
+			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		end
+		if part and prompt and prompt.Enabled then
+			table.insert(readyGifts, {
+				gift = gift,
+				part = part,
+				prompt = prompt,
+				key = key,
+				openedKey = openedKey,
+			})
+		end
+	end
+
+	if #readyGifts == 0 then
+		if State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
+			Fn.endEventCollect()
+		end
+		return 0
+	end
+
+	table.sort(readyGifts, function(a, b)
+		return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
+	end)
+
+	Fn.beginEventCollect(root)
+	local collected = 0
+
+	for _, entry in ipairs(readyGifts) do
+		if not isAlive() or not State.autoSantaGiftsEnabled then
+			break
+		end
+		character = LocalPlayer.Character
+		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (root and humanoid and humanoid.Health > 0) then
+			break
+		end
+		if not (entry.gift.Parent and entry.part.Parent and entry.prompt.Parent and entry.prompt.Enabled) then
+			continue
+		end
+		if entry.openedKey and LocalPlayer:GetAttribute(entry.openedKey) ~= nil then
+			continue
+		end
+
+		local prevAttempt = santaAttemptState[entry.key]
+		santaAttemptState[entry.key] = {
+			count = (if prevAttempt then prevAttempt.count else 0) + 1,
+			lastAt = os.clock(),
+		}
+
+		Fn.updateEventCollectStatus("Opening Santa Present...")
+		-- Snap directly above the present (well inside ACTIVATION_DISTANCE = 11 studs)
+		pcall(function()
+			root.CFrame = entry.part.CFrame + Vector3.new(0, 3, 0)
+		end)
+		task.wait(0.06)
+
+		Fn.fireProximityPrompt(entry.prompt)
+
+		-- Confirm server replicated SantaGiftOpened_<GiftId> or disabled prompt
+		local opened = false
+		local waitStart = os.clock()
+		while isAlive() and os.clock() - waitStart < 0.45 do
+			if (entry.openedKey and LocalPlayer:GetAttribute(entry.openedKey) ~= nil)
+				or not entry.prompt.Parent
+				or not entry.prompt.Enabled
+			then
+				opened = true
+				break
+			end
+			task.wait(0.05)
+		end
+
+		if opened then
+			collected += 1
+			Counts.santaOpened += 1
+			Fn.updateEventCollectStatus("Opened Santa Present!")
+		end
+		task.wait(0.08)
+	end
+
+	if not Fn.hasReadyUlanDrops() then
+		Fn.endEventCollect()
+	end
+	return collected
+end
+
+function Fn.catchUlanDrops(): number
+	local _, _, _, catchName = Fn.getUlanRemoteNames()
+	local serverRadius = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.SERVER_RADIUS) or 18
+	local maxPerSec = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.MAX_CATCHES_PER_SECOND) or 8
+	local minInterval = math.max(0.14, 1 / math.max(1, maxPerSec))
+
+	-- Periodically refresh drop list in case drops spawned before toggle was enabled
+	local hasAnyTracked = next(activeUlanDrops) ~= nil
+	if not hasAnyTracked or (os.clock() - lastUlanSyncAt) >= 2.5 then
+		Fn.syncUlanDrops()
+	end
+
+	local nowServer = Workspace:GetServerTimeNow()
+	local nowClock = os.clock()
+	local readyDrops: { { Id: any, Position: Vector3, TierId: string, LandsAt: number, GoneAt: number, LastTried: number } } = {}
+
+	for id, drop in pairs(activeUlanDrops) do
+		if nowServer >= drop.GoneAt then
+			activeUlanDrops[id] = nil
+		elseif nowServer >= drop.LandsAt and (nowClock - drop.LastTried) >= 0.45 then
+			table.insert(readyDrops, drop)
+		end
+	end
+
+	if #readyDrops == 0 then
+		if State.eventCollectBusy then
+			Fn.endEventCollect()
+		end
+		return 0
+	end
+
 	local character = LocalPlayer.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not (root and humanoid and humanoid.Health > 0) then
 		return 0
 	end
-	local collected = 0
-	local gifts = folder:GetChildren()
-	table.sort(gifts, function(a, b)
-		local pa = a:IsA("BasePart") and a or a:FindFirstChildWhichIsA("BasePart", true)
-		local pb = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
-		if not pa or not pb then
-			return false
+
+	-- Sort by rarity priority first (Bahaghari > Regalo > Ginto > Pilak > Balut), then nearest
+	table.sort(readyDrops, function(a, b)
+		local pa = ULAN_TIER_PRIORITY[a.TierId] or 99
+		local pb = ULAN_TIER_PRIORITY[b.TierId] or 99
+		if pa ~= pb then
+			return pa < pb
 		end
-		return (root.Position - pa.Position).Magnitude < (root.Position - pb.Position).Magnitude
+		return (root.Position - a.Position).Magnitude < (root.Position - b.Position).Magnitude
 	end)
-	for _, gift in ipairs(gifts) do
-		if not isAlive() or not State.autoSantaGiftsEnabled then
+
+	Fn.beginEventCollect(root)
+	local caught = 0
+	local catchRemote = Mod.NetModule:RemoteEvent(catchName)
+
+	for _, target in ipairs(readyDrops) do
+		if not isAlive() or not State.autoUlanCatchEnabled then
 			break
 		end
-		local giftId = gift:GetAttribute("GiftId")
-		if giftId ~= nil then
-			local openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
-			if LocalPlayer:GetAttribute(openedKey) ~= nil then
-				continue
-			end
+		local drop = activeUlanDrops[target.Id]
+		if not drop then
+			continue
 		end
-		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
-		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if not prompt and part then
-			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
+		local tServer = Workspace:GetServerTimeNow()
+		if tServer >= drop.GoneAt then
+			activeUlanDrops[target.Id] = nil
+			continue
 		end
-		if part then
-			local dist = (root.Position - part.Position).Magnitude
-			if dist > 9 then
-				humanoid:MoveTo(part.Position)
-				local t0 = os.clock()
-				while isAlive() and (root.Position - part.Position).Magnitude > 8 and os.clock() - t0 < 2.5 do
-					task.wait(0.15)
-					root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
-					if not root then
-						break
-					end
-				end
-			end
-		end
-		if prompt and prompt.Enabled then
-			Fn.fireProximityPrompt(prompt)
-			collected += 1
-			task.wait(0.35)
-		elseif part then
-			-- fallback: any prompt under gift after move
-			for _, d in ipairs(gift:GetDescendants()) do
-				if d:IsA("ProximityPrompt") then
-					Fn.fireProximityPrompt(d)
-					collected += 1
-					task.wait(0.35)
-					break
-				end
-			end
-		end
-	end
-	return collected
-end
 
-function Fn.catchUlanDrops(): number
-	-- UlanCatch is a RemoteEvent taking drop Id (number/string), not a part
-	local catchName = "UlanCatch"
-	local getName = "UlanGetDrops"
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
-	if typeof(def) == "table" then
-		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
-			catchName = def.Catch.Name
+		character = LocalPlayer.Character
+		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not (root and humanoid and humanoid.Health > 0) then
+			break
 		end
-		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
-			getName = def.GetDrops.Name
+
+		local waitRate = minInterval - (os.clock() - lastUlanCatchAt)
+		if waitRate > 0 then
+			task.wait(waitRate)
 		end
+
+		Fn.updateEventCollectStatus("Catching " .. tostring(drop.TierId) .. "...")
+		-- Snap within SERVER_RADIUS (18 studs) if out of range
+		if (root.Position - drop.Position).Magnitude > (serverRadius - 3) then
+			pcall(function()
+				root.CFrame = CFrame.new(drop.Position + Vector3.new(0, 3, 0))
+			end)
+			task.wait(0.04)
+		end
+
+		drop.LastTried = os.clock()
+		lastUlanCatchAt = os.clock()
+		pcall(function()
+			catchRemote:FireServer(drop.Id)
+		end)
+		caught += 1
+		Counts.ulanCaught += 1
+		Fn.updateEventCollectStatus("Caught " .. tostring(drop.TierId) .. "!")
+		task.wait(0.05)
 	end
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if not root then
-		return 0
-	end
-	local caught = 0
-	local ok, drops = pcall(function()
-		return Mod.NetModule:Invoke(getName)
-	end)
-	if ok and typeof(drops) == "table" then
-		for _, drop in pairs(drops) do
-			if not isAlive() or not State.autoUlanCatchEnabled then
-				break
-			end
-			local id = nil
-			local pos = nil
-			if typeof(drop) == "table" then
-				id = drop.Id or drop.id or drop.DropId
-				pos = drop.Position or drop.Pos or drop.Land or drop.LandPos
-			else
-				id = drop
-			end
-			if id ~= nil then
-				-- only catch nearby if we have position
-				if typeof(pos) == "Vector3" and (root.Position - pos).Magnitude > 14 then
-					continue
-				end
-				pcall(function()
-					Mod.NetModule:RemoteEvent(catchName):FireServer(id)
-				end)
-				caught += 1
-				task.wait(0.05)
-			end
-		end
+
+	-- Check if any landed drops remain; if none, restore original position
+	if not Fn.hasReadyUlanDrops() then
+		Fn.endEventCollect()
 	end
 	return caught
 end
@@ -3105,7 +3383,7 @@ function Fn.countRemainingPetIds(ids: { string }): number
 end
 
 function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
-	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() then
+	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.eventCollectBusy then
 		return false
 	end
 	local stationPart = Fn.findStationTarget(kind)
@@ -3646,6 +3924,10 @@ local function cleanup()
 	State.running = false
 	State.vendorBusy = false
 	State.petStationBusy = false
+	State.eventCollectBusy = false
+	savedEventCFrame = nil
+	table.clear(activeUlanDrops)
+	table.clear(santaAttemptState)
 	State.rearmingThrowPad = false
 	State.fullAfkEnabled = false
 	State.autoBenchPressEnabled = false
@@ -3791,12 +4073,36 @@ do
 
 	Tabs.extra:CreateSection("Holiday / Update Events")
 
+	Status.events = Status.events or (function()
+		local para = Tabs.extra:CreateParagraph({
+			Title = "Holiday & Event Collector Status",
+			Content = "Santa Opened: 0 | Balut Rain Caught: 0 | Idle",
+		})
+		return {
+			Set = function(_, newContent: string)
+				if para and typeof(para.Set) == "function" then
+					restoreExecutorIdentity()
+					pcall(function()
+						para:Set({
+							Title = "Holiday & Event Collector Status",
+							Content = newContent,
+						})
+					end)
+				end
+			end,
+		}
+	end)()
+
 	UI.controls.autoSantaGiftsToggle = Tabs.extra:CreateToggle({
 		Name = "Auto Collect Santa Presents",
 		CurrentValue = false,
 		Flag = "AutoSantaGifts",
 		Callback = function(enabled: boolean)
 			State.autoSantaGiftsEnabled = enabled
+			if not enabled and State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
+				Fn.endEventCollect()
+			end
+			Fn.updateEventCollectStatus()
 		end,
 	})
 
@@ -3806,6 +4112,14 @@ do
 		Flag = "AutoUlanCatch",
 		Callback = function(enabled: boolean)
 			State.autoUlanCatchEnabled = enabled
+			if enabled then
+				task.spawn(function()
+					Fn.syncUlanDrops()
+				end)
+			elseif State.eventCollectBusy then
+				Fn.endEventCollect()
+			end
+			Fn.updateEventCollectStatus()
 		end,
 	})
 
@@ -4575,6 +4889,33 @@ do
 		notify("Balut Hub Ready", "v2.10 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
 
+	do
+		local dropName, caughtName = Fn.getUlanRemoteNames()
+		local okDrop, dropEv = pcall(function()
+			return Mod.NetModule:RemoteEvent(dropName).OnClientEvent
+		end)
+		if okDrop and dropEv then
+			trackConnection(dropEv, function(id: any, pos: any, tierId: any, landsAt: any)
+				if isAlive() then
+					Fn.trackUlanDrop(id, pos, tierId, landsAt)
+				end
+			end)
+		end
+		local okCaught, caughtEv = pcall(function()
+			return Mod.NetModule:RemoteEvent(caughtName).OnClientEvent
+		end)
+		if okCaught and caughtEv then
+			trackConnection(caughtEv, function(id: any)
+				if id ~= nil then
+					activeUlanDrops[id] = nil
+				end
+			end)
+		end
+		if State.autoUlanCatchEnabled then
+			task.spawn(Fn.syncUlanDrops)
+		end
+	end
+
 	Fn.syncNoShakeEffects()
 	Fn.hookBackpackDirty()
 	Fn.ensureButtonHooked()
@@ -4737,7 +5078,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.autoLiveEventsEnabled then
+		if State.autoLiveEventsEnabled and not State.eventCollectBusy then
 			local activeEvent = Fn.getActiveLiveEvent()
 			if activeEvent then
 				State.pendingEventLabel = "Event: " .. activeEvent .. " Active"
@@ -4877,7 +5218,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy then
+		if State.petStationBusy or State.eventCollectBusy then
 			task.wait(0.25)
 			continue
 		end
@@ -4949,7 +5290,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy then
+		if State.petStationBusy or State.eventCollectBusy then
 			task.wait(0.25)
 			continue
 		end
@@ -5300,7 +5641,7 @@ task.spawn(function()
 		Fn.syncSkipSetting()
 		Fn.handleRevealChoicesUi()
 
-		if State.petStationBusy then
+		if State.petStationBusy or State.eventCollectBusy then
 			Timers.onPadIdleSince = 0
 			task.wait(0.25)
 			continue
@@ -5405,7 +5746,13 @@ task.spawn(function()
 			end
 		end
 		if State.autoUlanCatchEnabled then
-			pcall(Fn.catchUlanDrops)
+			local caughtNow = 0
+			pcall(function()
+				caughtNow = Fn.catchUlanDrops()
+			end)
+			if caughtNow > 0 then
+				notify("Balut Rain", ("Caught %d falling balut(s)!"):format(caughtNow), 2)
+			end
 		end
 		if State.autoFreeGiftsEnabled and os.clock() - (Timers.freeGifts or 0) >= 5 then
 			Timers.freeGifts = os.clock()
@@ -5440,7 +5787,7 @@ task.spawn(function()
 		if State.autoLuckyThrowEnabled then
 			pcall(Fn.ensureLuckyThrowOn)
 		end
-		task.wait(0.55)
+		task.wait(if (State.autoSantaGiftsEnabled or State.autoUlanCatchEnabled) then 0.25 else 0.55)
 	end
 end)
 
