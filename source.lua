@@ -2,12 +2,686 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local PathfindingService = game:GetService("PathfindingService")
+local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
+local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local function getUiParent()
+    if gethui then
+        local ok, hui = pcall(gethui)
+        if ok and hui then
+            return hui
+        end
+    end
+    local okCore = pcall(function()
+        local _ = CoreGui.Name
+    end)
+    if okCore then
+        return CoreGui
+    end
+    return PlayerGui
+end
+
+local UIParent = getUiParent()
+local existingUi = UIParent:FindFirstChild("BalutHubUI")
+if existingUi then
+    existingUi:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BalutHubUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = UIParent
+
+local function makeCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = parent
+    return c
+end
+
+local function makeStroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Color3.fromRGB(45, 50, 65)
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local function makeDraggable(dragHandle, targetFrame)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local NotifyHolder = Instance.new("Frame")
+NotifyHolder.Name = "NotifyHolder"
+NotifyHolder.Size = UDim2.new(0, 260, 1, -24)
+NotifyHolder.Position = UDim2.new(1, -272, 0, 12)
+NotifyHolder.BackgroundTransparency = 1
+NotifyHolder.ZIndex = 50
+NotifyHolder.Parent = ScreenGui
+
+local NotifyLayout = Instance.new("UIListLayout")
+NotifyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+NotifyLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+NotifyLayout.Padding = UDim.new(0, 6)
+NotifyLayout.Parent = NotifyHolder
+
+local UI = {}
+
+function UI:Notify(opts)
+    local title = tostring(opts.Title or "BalutHub")
+    local content = tostring(opts.Content or "")
+    local duration = tonumber(opts.Duration) or 3
+
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, 0, 0, 56)
+    card.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+    card.ZIndex = 51
+    card.Parent = NotifyHolder
+    makeCorner(card, 8)
+    makeStroke(card, Color3.fromRGB(59, 130, 246), 1)
+
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -16, 0, 20)
+    tLbl.Position = UDim2.new(0, 8, 0, 6)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Text = title
+    tLbl.TextColor3 = Color3.fromRGB(240, 244, 255)
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 13
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.ZIndex = 52
+    tLbl.Parent = card
+
+    local cLbl = Instance.new("TextLabel")
+    cLbl.Size = UDim2.new(1, -16, 0, 24)
+    cLbl.Position = UDim2.new(0, 8, 0, 26)
+    cLbl.BackgroundTransparency = 1
+    cLbl.Text = content
+    cLbl.TextColor3 = Color3.fromRGB(175, 185, 205)
+    cLbl.Font = Enum.Font.Gotham
+    cLbl.TextSize = 11
+    cLbl.TextWrapped = true
+    cLbl.TextXAlignment = Enum.TextXAlignment.Left
+    cLbl.ZIndex = 52
+    cLbl.Parent = card
+
+    task.delay(duration, function()
+        if card and card.Parent then
+            card:Destroy()
+        end
+    end)
+end
+
+function UI:CreateWindow(opts)
+    local winTitle = tostring(opts.Name or "BalutHub")
+
+    local PillBtn = Instance.new("TextButton")
+    PillBtn.Name = "TogglePill"
+    PillBtn.Size = UDim2.new(0, 96, 0, 32)
+    PillBtn.Position = UDim2.new(0, 14, 0, 14)
+    PillBtn.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+    PillBtn.Text = "BalutHub"
+    PillBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+    PillBtn.Font = Enum.Font.GothamBold
+    PillBtn.TextSize = 12
+    PillBtn.ZIndex = 30
+    PillBtn.Parent = ScreenGui
+    makeCorner(PillBtn, 16)
+    makeStroke(PillBtn, Color3.fromRGB(59, 130, 246), 1.5)
+    makeDraggable(PillBtn, PillBtn)
+
+    local Main = Instance.new("Frame")
+    Main.Name = "MainFrame"
+    Main.Size = UDim2.new(0, 460, 0, 315)
+    Main.Position = UDim2.new(0.5, -230, 0.5, -157)
+    Main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+    Main.Active = true
+    Main.ZIndex = 10
+    Main.Parent = ScreenGui
+    makeCorner(Main, 10)
+    makeStroke(Main, Color3.fromRGB(48, 54, 72), 1.2)
+
+    local TopBar = Instance.new("Frame")
+    TopBar.Name = "TopBar"
+    TopBar.Size = UDim2.new(1, 0, 0, 36)
+    TopBar.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+    TopBar.ZIndex = 11
+    TopBar.Parent = Main
+    makeCorner(TopBar, 10)
+    makeDraggable(TopBar, Main)
+
+    local TopCover = Instance.new("Frame")
+    TopCover.Size = UDim2.new(1, 0, 0, 10)
+    TopCover.Position = UDim2.new(0, 0, 1, -10)
+    TopCover.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+    TopCover.BorderSizePixel = 0
+    TopCover.ZIndex = 11
+    TopCover.Parent = TopBar
+
+    local TitleLabel = Instance.new("TextLabel")
+    TitleLabel.Size = UDim2.new(1, -90, 1, 0)
+    TitleLabel.Position = UDim2.new(0, 12, 0, 0)
+    TitleLabel.BackgroundTransparency = 1
+    TitleLabel.Text = winTitle
+    TitleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+    TitleLabel.Font = Enum.Font.GothamBold
+    TitleLabel.TextSize = 14
+    TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    TitleLabel.ZIndex = 12
+    TitleLabel.Parent = TopBar
+
+    local MinBtn = Instance.new("TextButton")
+    MinBtn.Size = UDim2.new(0, 28, 0, 24)
+    MinBtn.Position = UDim2.new(1, -66, 0, 6)
+    MinBtn.BackgroundColor3 = Color3.fromRGB(36, 41, 56)
+    MinBtn.Text = "-"
+    MinBtn.TextColor3 = Color3.fromRGB(220, 225, 240)
+    MinBtn.Font = Enum.Font.GothamBold
+    MinBtn.TextSize = 14
+    MinBtn.ZIndex = 12
+    MinBtn.Parent = TopBar
+    makeCorner(MinBtn, 6)
+
+    local CloseBtn = Instance.new("TextButton")
+    CloseBtn.Size = UDim2.new(0, 28, 0, 24)
+    CloseBtn.Position = UDim2.new(1, -34, 0, 6)
+    CloseBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
+    CloseBtn.Text = "X"
+    CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    CloseBtn.Font = Enum.Font.GothamBold
+    CloseBtn.TextSize = 12
+    CloseBtn.ZIndex = 12
+    CloseBtn.Parent = TopBar
+    makeCorner(CloseBtn, 6)
+
+    PillBtn.MouseButton1Click:Connect(function()
+        Main.Visible = not Main.Visible
+    end)
+
+    MinBtn.MouseButton1Click:Connect(function()
+        Main.Visible = false
+    end)
+
+    CloseBtn.MouseButton1Click:Connect(function()
+        Main.Visible = false
+    end)
+
+    local TabBar = Instance.new("ScrollingFrame")
+    TabBar.Name = "TabBar"
+    TabBar.Size = UDim2.new(1, -16, 0, 32)
+    TabBar.Position = UDim2.new(0, 8, 0, 42)
+    TabBar.BackgroundTransparency = 1
+    TabBar.ScrollBarThickness = 0
+    TabBar.ScrollingDirection = Enum.ScrollingDirection.X
+    TabBar.AutomaticCanvasSize = Enum.AutomaticSize.X
+    TabBar.CanvasSize = UDim2.new(0, 0, 0, 0)
+    TabBar.ZIndex = 11
+    TabBar.Parent = Main
+
+    local TabBarLayout = Instance.new("UIListLayout")
+    TabBarLayout.FillDirection = Enum.FillDirection.Horizontal
+    TabBarLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    TabBarLayout.Padding = UDim.new(0, 6)
+    TabBarLayout.Parent = TabBar
+
+    local PageHolder = Instance.new("Frame")
+    PageHolder.Name = "PageHolder"
+    PageHolder.Size = UDim2.new(1, -16, 1, -86)
+    PageHolder.Position = UDim2.new(0, 8, 0, 78)
+    PageHolder.BackgroundTransparency = 1
+    PageHolder.ZIndex = 11
+    PageHolder.Parent = Main
+
+    local tabs = {}
+    local WindowObj = {}
+
+    function WindowObj:CreateTab(tabName)
+        local isFirst = (#tabs == 0)
+
+        local tabBtn = Instance.new("TextButton")
+        tabBtn.Size = UDim2.new(0, 106, 0, 28)
+        tabBtn.BackgroundColor3 = isFirst and Color3.fromRGB(59, 130, 246) or Color3.fromRGB(28, 32, 44)
+        tabBtn.Text = tostring(tabName)
+        tabBtn.TextColor3 = isFirst and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205)
+        tabBtn.Font = Enum.Font.GothamSemibold
+        tabBtn.TextSize = 11
+        tabBtn.ZIndex = 12
+        tabBtn.Parent = TabBar
+        makeCorner(tabBtn, 6)
+
+        local page = Instance.new("ScrollingFrame")
+        page.Name = tostring(tabName) .. "Page"
+        page.Size = UDim2.new(1, 0, 1, 0)
+        page.BackgroundTransparency = 1
+        page.ScrollBarThickness = 4
+        page.ScrollBarImageColor3 = Color3.fromRGB(70, 80, 105)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.Visible = isFirst
+        page.ZIndex = 11
+        page.Parent = PageHolder
+
+        local pageLayout = Instance.new("UIListLayout")
+        pageLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        pageLayout.Padding = UDim.new(0, 6)
+        pageLayout.Parent = page
+
+        local pagePad = Instance.new("UIPadding")
+        pagePad.PaddingRight = UDim.new(0, 6)
+        pagePad.PaddingBottom = UDim.new(0, 8)
+        pagePad.Parent = page
+
+        local tabRecord = { btn = tabBtn, page = page }
+        table.insert(tabs, tabRecord)
+
+        tabBtn.MouseButton1Click:Connect(function()
+            for _, t in ipairs(tabs) do
+                local active = (t == tabRecord)
+                t.page.Visible = active
+                t.btn.BackgroundColor3 = active and Color3.fromRGB(59, 130, 246) or Color3.fromRGB(28, 32, 44)
+                t.btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205)
+            end
+        end)
+
+        local TabObj = {}
+
+        function TabObj:CreateSection(secName)
+            local sec = Instance.new("TextLabel")
+            sec.Size = UDim2.new(1, 0, 0, 22)
+            sec.BackgroundTransparency = 1
+            sec.Text = string.upper(tostring(secName))
+            sec.TextColor3 = Color3.fromRGB(120, 165, 245)
+            sec.Font = Enum.Font.GothamBold
+            sec.TextSize = 11
+            sec.TextXAlignment = Enum.TextXAlignment.Left
+            sec.ZIndex = 12
+            sec.Parent = page
+            return sec
+        end
+
+        function TabObj:CreateToggle(cfg)
+            local state = cfg.CurrentValue == true
+            local cb = cfg.Callback
+
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, 0, 0, 34)
+            row.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.ZIndex = 12
+            row.Parent = page
+            makeCorner(row, 7)
+            makeStroke(row, Color3.fromRGB(40, 45, 60), 1)
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -68, 1, 0)
+            lbl.Position = UDim2.new(0, 10, 0, 0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = tostring(cfg.Name or "Toggle")
+            lbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            lbl.Font = Enum.Font.GothamMedium
+            lbl.TextSize = 12
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.ZIndex = 13
+            lbl.Parent = row
+
+            local pill = Instance.new("Frame")
+            pill.Size = UDim2.new(0, 44, 0, 20)
+            pill.Position = UDim2.new(1, -54, 0.5, -10)
+            pill.BackgroundColor3 = state and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(55, 62, 80)
+            pill.ZIndex = 13
+            pill.Parent = row
+            makeCorner(pill, 10)
+
+            local pillTxt = Instance.new("TextLabel")
+            pillTxt.Size = UDim2.new(1, 0, 1, 0)
+            pillTxt.BackgroundTransparency = 1
+            pillTxt.Text = state and "ON" or "OFF"
+            pillTxt.TextColor3 = Color3.fromRGB(255, 255, 255)
+            pillTxt.Font = Enum.Font.GothamBold
+            pillTxt.TextSize = 10
+            pillTxt.ZIndex = 14
+            pillTxt.Parent = pill
+
+            local function updateVisual()
+                pill.BackgroundColor3 = state and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(55, 62, 80)
+                pillTxt.Text = state and "ON" or "OFF"
+            end
+
+            row.MouseButton1Click:Connect(function()
+                state = not state
+                updateVisual()
+                if cb then
+                    task.spawn(cb, state)
+                end
+            end)
+
+            local ToggleObj = {}
+            function ToggleObj:Set(val)
+                state = val == true
+                updateVisual()
+                if cb then
+                    task.spawn(cb, state)
+                end
+            end
+            return ToggleObj
+        end
+
+        function TabObj:CreateButton(cfg)
+            local cb = cfg.Callback
+
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, 0, 0, 34)
+            btn.BackgroundColor3 = Color3.fromRGB(34, 48, 74)
+            btn.Text = tostring(cfg.Name or "Button")
+            btn.TextColor3 = Color3.fromRGB(235, 242, 255)
+            btn.Font = Enum.Font.GothamSemibold
+            btn.TextSize = 12
+            btn.ZIndex = 12
+            btn.Parent = page
+            makeCorner(btn, 7)
+            makeStroke(btn, Color3.fromRGB(59, 130, 246), 1)
+
+            btn.MouseButton1Click:Connect(function()
+                btn.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+                task.delay(0.12, function()
+                    if btn and btn.Parent then
+                        btn.BackgroundColor3 = Color3.fromRGB(34, 48, 74)
+                    end
+                end)
+                if cb then
+                    task.spawn(cb)
+                end
+            end)
+
+            return btn
+        end
+
+        function TabObj:CreateSlider(cfg)
+            local minVal = cfg.Range and cfg.Range[1] or 0
+            local maxVal = cfg.Range and cfg.Range[2] or 100
+            local inc = cfg.Increment or 1
+            local curVal = cfg.CurrentValue or minVal
+            local cb = cfg.Callback
+
+            local box = Instance.new("Frame")
+            box.Size = UDim2.new(1, 0, 0, 46)
+            box.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            box.ZIndex = 12
+            box.Parent = page
+            makeCorner(box, 7)
+            makeStroke(box, Color3.fromRGB(40, 45, 60), 1)
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -70, 0, 20)
+            lbl.Position = UDim2.new(0, 10, 0, 4)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = tostring(cfg.Name or "Slider")
+            lbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            lbl.Font = Enum.Font.GothamMedium
+            lbl.TextSize = 12
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.ZIndex = 13
+            lbl.Parent = box
+
+            local valLbl = Instance.new("TextLabel")
+            valLbl.Size = UDim2.new(0, 56, 0, 20)
+            valLbl.Position = UDim2.new(1, -66, 0, 4)
+            valLbl.BackgroundTransparency = 1
+            valLbl.Text = tostring(curVal)
+            valLbl.TextColor3 = Color3.fromRGB(96, 165, 250)
+            valLbl.Font = Enum.Font.GothamBold
+            valLbl.TextSize = 12
+            valLbl.TextXAlignment = Enum.TextXAlignment.Right
+            valLbl.ZIndex = 13
+            valLbl.Parent = box
+
+            local track = Instance.new("TextButton")
+            track.Size = UDim2.new(1, -20, 0, 10)
+            track.Position = UDim2.new(0, 10, 0, 28)
+            track.BackgroundColor3 = Color3.fromRGB(42, 48, 66)
+            track.Text = ""
+            track.AutoButtonColor = false
+            track.ZIndex = 13
+            track.Parent = box
+            makeCorner(track, 5)
+
+            local fill = Instance.new("Frame")
+            fill.Size = UDim2.new(math.clamp((curVal - minVal) / math.max(maxVal - minVal, 1), 0, 1), 0, 1, 0)
+            fill.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+            fill.ZIndex = 14
+            fill.Parent = track
+            makeCorner(fill, 5)
+
+            local sliding = false
+
+            local function applyX(posX)
+                local rel = math.clamp((posX - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+                local raw = minVal + (maxVal - minVal) * rel
+                local snapped = math.floor((raw / inc) + 0.5) * inc
+                snapped = math.clamp(snapped, minVal, maxVal)
+                curVal = snapped
+                valLbl.Text = tostring(curVal)
+                fill.Size = UDim2.new((curVal - minVal) / math.max(maxVal - minVal, 1), 0, 1, 0)
+                if cb then
+                    task.spawn(cb, curVal)
+                end
+            end
+
+            track.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    sliding = true
+                    applyX(input.Position.X)
+                end
+            end)
+
+            UserInputService.InputChanged:Connect(function(input)
+                if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                    applyX(input.Position.X)
+                end
+            end)
+
+            UserInputService.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    sliding = false
+                end
+            end)
+
+            return box
+        end
+
+        function TabObj:CreateDropdown(cfg)
+            local options = cfg.Options or {}
+            local multi = cfg.MultipleOptions == true
+            local selected = {}
+            local cb = cfg.Callback
+            local expanded = false
+
+            if type(cfg.CurrentOption) == "table" then
+                for _, v in ipairs(cfg.CurrentOption) do
+                    selected[v] = true
+                end
+            elseif type(cfg.CurrentOption) == "string" then
+                selected[cfg.CurrentOption] = true
+            end
+
+            local container = Instance.new("Frame")
+            container.Size = UDim2.new(1, 0, 0, 36)
+            container.BackgroundColor3 = Color3.fromRGB(25, 29, 40)
+            container.ClipsDescendants = true
+            container.ZIndex = 12
+            container.Parent = page
+            makeCorner(container, 7)
+            makeStroke(container, Color3.fromRGB(40, 45, 60), 1)
+
+            local header = Instance.new("TextButton")
+            header.Size = UDim2.new(1, 0, 0, 36)
+            header.BackgroundTransparency = 1
+            header.Text = ""
+            header.ZIndex = 13
+            header.Parent = container
+
+            local titleLbl = Instance.new("TextLabel")
+            titleLbl.Size = UDim2.new(0.55, -8, 1, 0)
+            titleLbl.Position = UDim2.new(0, 10, 0, 0)
+            titleLbl.BackgroundTransparency = 1
+            titleLbl.Text = tostring(cfg.Name or "Dropdown")
+            titleLbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+            titleLbl.Font = Enum.Font.GothamMedium
+            titleLbl.TextSize = 12
+            titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+            titleLbl.ZIndex = 14
+            titleLbl.Parent = header
+
+            local selLbl = Instance.new("TextLabel")
+            selLbl.Size = UDim2.new(0.45, -14, 1, 0)
+            selLbl.Position = UDim2.new(0.55, 0, 0, 0)
+            selLbl.BackgroundTransparency = 1
+            selLbl.TextColor3 = Color3.fromRGB(96, 165, 250)
+            selLbl.Font = Enum.Font.GothamSemibold
+            selLbl.TextSize = 11
+            selLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            selLbl.TextXAlignment = Enum.TextXAlignment.Right
+            selLbl.ZIndex = 14
+            selLbl.Parent = header
+
+            local listHolder = Instance.new("Frame")
+            listHolder.Size = UDim2.new(1, -16, 0, 0)
+            listHolder.Position = UDim2.new(0, 8, 0, 38)
+            listHolder.BackgroundTransparency = 1
+            listHolder.ZIndex = 13
+            listHolder.Parent = container
+
+            local listLayout = Instance.new("UIListLayout")
+            listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+            listLayout.Padding = UDim.new(0, 4)
+            listLayout.Parent = listHolder
+
+            local function getSelectedList()
+                local out = {}
+                for _, opt in ipairs(options) do
+                    if selected[opt] then
+                        table.insert(out, opt)
+                    end
+                end
+                return out
+            end
+
+            local function updateHeaderText()
+                local list = getSelectedList()
+                if #list == 0 then
+                    selLbl.Text = "None v"
+                elseif #list <= 2 then
+                    selLbl.Text = table.concat(list, ", ") .. " v"
+                else
+                    selLbl.Text = tostring(#list) .. " selected v"
+                end
+            end
+
+            local function rebuildItems()
+                for _, child in ipairs(listHolder:GetChildren()) do
+                    if child:IsA("TextButton") then
+                        child:Destroy()
+                    end
+                end
+                for _, opt in ipairs(options) do
+                    local itemBtn = Instance.new("TextButton")
+                    itemBtn.Size = UDim2.new(1, 0, 0, 26)
+                    itemBtn.BackgroundColor3 = selected[opt] and Color3.fromRGB(45, 85, 155) or Color3.fromRGB(33, 38, 52)
+                    itemBtn.Text = tostring(opt)
+                    itemBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+                    itemBtn.Font = Enum.Font.Gotham
+                    itemBtn.TextSize = 11
+                    itemBtn.ZIndex = 14
+                    itemBtn.Parent = listHolder
+                    makeCorner(itemBtn, 5)
+
+                    itemBtn.MouseButton1Click:Connect(function()
+                        if multi then
+                            selected[opt] = not selected[opt]
+                        else
+                            selected = { [opt] = true }
+                            expanded = false
+                            container.Size = UDim2.new(1, 0, 0, 36)
+                        end
+                        updateHeaderText()
+                        rebuildItems()
+                        if cb then
+                            task.spawn(cb, getSelectedList())
+                        end
+                    end)
+                end
+                if expanded then
+                    container.Size = UDim2.new(1, 0, 0, 44 + (#options * 30))
+                else
+                    container.Size = UDim2.new(1, 0, 0, 36)
+                end
+            end
+
+            updateHeaderText()
+            rebuildItems()
+
+            header.MouseButton1Click:Connect(function()
+                expanded = not expanded
+                rebuildItems()
+            end)
+
+            local DropObj = {}
+            function DropObj:Refresh(newOpts)
+                if type(newOpts) == "table" then
+                    options = newOpts
+                    updateHeaderText()
+                    rebuildItems()
+                end
+            end
+            return DropObj
+        end
+
+        return TabObj
+    end
+
+    return WindowObj
+end
 
 local GameConfig = {
     PerfectMultiplier = 1.05,
@@ -1271,25 +1945,17 @@ LocalPlayer.Idled:Connect(function()
     end
 end)
 
-local Window = Rayfield:CreateWindow({
-    Name = "BalutHub",
-    LoadingTitle = "BalutHub",
-    LoadingSubtitle = "Dynamic Game-Synced Edition",
-    ConfigurationSaving = {
-        Enabled = true,
-        FolderName = "BalutHub",
-        FileName = "Config"
-    }
+local Window = UI:CreateWindow({
+    Name = "BalutHub"
 })
 
-local FarmTab = Window:CreateTab("Auto Farm", 4483362458)
+local FarmTab = Window:CreateTab("Auto Farm")
 
 FarmTab:CreateSection("Balut Rolling & Rarity Hierarchy")
 
 FarmTab:CreateToggle({
     Name = "Auto Roll & Buy Balut",
     CurrentValue = false,
-    Flag = "AutoRoll",
     Callback = function(v)
         State.AutoRoll = v
         if not v then
@@ -1302,7 +1968,6 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Auto Upgrade Food Roll",
     CurrentValue = false,
-    Flag = "AutoUpgradeRoll",
     Callback = function(v)
         State.AutoUpgradeRoll = v
     end
@@ -1313,7 +1978,6 @@ FarmTab:CreateDropdown({
     Options = { "Hierarchy", "Specific" },
     CurrentOption = { "Hierarchy" },
     MultipleOptions = false,
-    Flag = "RarityMode",
     Callback = function(opt)
         State.RarityMode = opt[1] or "Hierarchy"
     end
@@ -1324,7 +1988,6 @@ MinRarityDropdown = FarmTab:CreateDropdown({
     Options = RARITY_ORDER,
     CurrentOption = { "Mythic" },
     MultipleOptions = false,
-    Flag = "MinRarity",
     Callback = function(opt)
         State.MinRarity = opt[1] or "Mythic"
     end
@@ -1335,7 +1998,6 @@ SpecificRaritiesDropdown = FarmTab:CreateDropdown({
     Options = RARITY_ORDER,
     CurrentOption = { "Mythic", "Divine", "Cosmic", "Eternal", "Secret", "Limited" },
     MultipleOptions = true,
-    Flag = "SpecificRarities",
     Callback = function(opts)
         for _, r in ipairs(RARITY_ORDER) do
             State.SelectedRarities[r] = false
@@ -1351,7 +2013,6 @@ FarmTab:CreateSection("Training & Throwing")
 FarmTab:CreateToggle({
     Name = "Auto Pull-Up Bar Training",
     CurrentValue = false,
-    Flag = "AutoPullUp",
     Callback = function(v)
         State.AutoPullUp = v
         if not v then
@@ -1363,7 +2024,6 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Auto Claim X2 Boost Orb",
     CurrentValue = true,
-    Flag = "AutoPullUpX2",
     Callback = function(v)
         State.AutoPullUpX2 = v
     end
@@ -1372,7 +2032,6 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Auto Upgrade Pull-Up Bar",
     CurrentValue = false,
-    Flag = "AutoPullUpUpgrade",
     Callback = function(v)
         State.AutoPullUpUpgrade = v
     end
@@ -1381,7 +2040,6 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Auto Perfect Throw",
     CurrentValue = false,
-    Flag = "AutoThrow",
     Callback = function(v)
         State.AutoThrow = v
         if not v then
@@ -1393,7 +2051,6 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Actual Skip Throw Animation",
     CurrentValue = true,
-    Flag = "SkipThrowAnim",
     Callback = function(v)
         State.SkipThrowAnim = v
     end
@@ -1402,20 +2059,18 @@ FarmTab:CreateToggle({
 FarmTab:CreateToggle({
     Name = "Auto Click Go Back After Throw",
     CurrentValue = true,
-    Flag = "AutoGoBack",
     Callback = function(v)
         State.AutoGoBack = v
     end
 })
 
-local EventTab = Window:CreateTab("Events & Market", 4483362458)
+local EventTab = Window:CreateTab("Events & Market")
 
 EventTab:CreateSection("Balut Rain & Pasko Events")
 
 EventTab:CreateToggle({
     Name = "Auto Catch Balut Rain (Ulan ng Balut)",
     CurrentValue = false,
-    Flag = "AutoBalutRain",
     Callback = function(v)
         State.AutoBalutRain = v
         if not v then
@@ -1427,7 +2082,6 @@ EventTab:CreateToggle({
 EventTab:CreateToggle({
     Name = "Auto Collect Santa Presents (Walk)",
     CurrentValue = false,
-    Flag = "AutoSantaPresents",
     Callback = function(v)
         State.AutoSantaPresents = v
         if not v then
@@ -1439,7 +2093,6 @@ EventTab:CreateToggle({
 EventTab:CreateToggle({
     Name = "Auto Claim Santa Gifts (Simbang Gabi / Aguinaldo)",
     CurrentValue = false,
-    Flag = "AutoSantaGifts",
     Callback = function(v)
         State.AutoSantaGifts = v
     end
@@ -1457,7 +2110,6 @@ EventTab:CreateSection("Night Market")
 EventTab:CreateToggle({
     Name = "Auto Walk to Night Market Vendor",
     CurrentValue = false,
-    Flag = "AutoNightMarket",
     Callback = function(v)
         State.AutoNightMarket = v
         if not v then
@@ -1466,14 +2118,13 @@ EventTab:CreateToggle({
     end
 })
 
-local PetsTab = Window:CreateTab("Pets & Base", 4483362458)
+local PetsTab = Window:CreateTab("Pets & Base")
 
 PetsTab:CreateSection("Pet Automation")
 
 PetsTab:CreateToggle({
     Name = "Auto Equip Best Animals",
     CurrentValue = false,
-    Flag = "AutoEquipBest",
     Callback = function(v)
         State.AutoEquipBest = v
     end
@@ -1482,7 +2133,6 @@ PetsTab:CreateToggle({
 PetsTab:CreateToggle({
     Name = "Auto Fuse Pets",
     CurrentValue = false,
-    Flag = "AutoFuse",
     Callback = function(v)
         State.AutoFuse = v
     end
@@ -1491,7 +2141,6 @@ PetsTab:CreateToggle({
 PetsTab:CreateToggle({
     Name = "Auto Claim Animal Index Rewards",
     CurrentValue = false,
-    Flag = "AutoAnimalIndex",
     Callback = function(v)
         State.AutoAnimalIndex = v
     end
@@ -1502,7 +2151,6 @@ PetsTab:CreateSection("Progression")
 PetsTab:CreateToggle({
     Name = "Auto Rebirth",
     CurrentValue = false,
-    Flag = "AutoRebirth",
     Callback = function(v)
         State.AutoRebirth = v
     end
@@ -1511,13 +2159,12 @@ PetsTab:CreateToggle({
 PetsTab:CreateToggle({
     Name = "Auto Base Upgrade",
     CurrentValue = false,
-    Flag = "AutoBaseUpgrade",
     Callback = function(v)
         State.AutoBaseUpgrade = v
     end
 })
 
-local MiscTab = Window:CreateTab("Movement & Misc", 4483362458)
+local MiscTab = Window:CreateTab("Movement & Misc")
 
 MiscTab:CreateSection("20Hz Pathfinder Movement")
 
@@ -1526,7 +2173,6 @@ MiscTab:CreateSlider({
     Range = { 16, 100 },
     Increment = 1,
     CurrentValue = 24,
-    Flag = "WalkSpeed",
     Callback = function(v)
         State.WalkSpeed = v
     end
@@ -1537,7 +2183,6 @@ MiscTab:CreateSlider({
     Range = { 50, 150 },
     Increment = 5,
     CurrentValue = 50,
-    Flag = "JumpPower",
     Callback = function(v)
         State.JumpPower = v
     end
@@ -1546,7 +2191,6 @@ MiscTab:CreateSlider({
 MiscTab:CreateToggle({
     Name = "Teleport Fallback If Stuck > 6s",
     CurrentValue = false,
-    Flag = "TeleportFallback",
     Callback = function(v)
         State.TeleportFallback = v
     end
@@ -1565,7 +2209,6 @@ MiscTab:CreateSection("Rewards, Live Game Sync & Codes")
 MiscTab:CreateToggle({
     Name = "Auto Claim Daily / Playtime / Offline / OG",
     CurrentValue = false,
-    Flag = "AutoClaimRewards",
     Callback = function(v)
         State.AutoClaimRewards = v
     end
@@ -1574,7 +2217,6 @@ MiscTab:CreateToggle({
 MiscTab:CreateToggle({
     Name = "Auto Discover & Redeem Game Codes",
     CurrentValue = false,
-    Flag = "AutoRedeemCodes",
     Callback = function(v)
         State.AutoRedeemCodes = v
         if v then
@@ -1587,7 +2229,7 @@ MiscTab:CreateButton({
     Name = "Redeem All Discovered Game Codes Now",
     Callback = function()
         local redeemed = redeemDiscoveredCodes()
-        Rayfield:Notify({
+        UI:Notify({
             Title = "Game Code Scanner",
             Content = "Redeemed " .. tostring(redeemed) .. " newly discovered codes.",
             Duration = 3
@@ -1598,7 +2240,6 @@ MiscTab:CreateButton({
 MiscTab:CreateToggle({
     Name = "Auto-Sync Configs & Remotes From Game",
     CurrentValue = true,
-    Flag = "AutoSyncGame",
     Callback = function(v)
         State.AutoSyncGame = v
     end
@@ -1616,7 +2257,7 @@ MiscTab:CreateButton({
         for _ in pairs(GameConfig.DiscoveredCodes) do
             codeCount = codeCount + 1
         end
-        Rayfield:Notify({
+        UI:Notify({
             Title = "Game Sync Complete",
             Content = "Foods: " .. foodCount .. " | Rarities: " .. #RARITY_ORDER .. " | Codes: " .. codeCount,
             Duration = 4
@@ -1627,8 +2268,13 @@ MiscTab:CreateButton({
 MiscTab:CreateToggle({
     Name = "Anti-AFK",
     CurrentValue = true,
-    Flag = "AntiAFK",
     Callback = function(v)
         State.AntiAFK = v
     end
+})
+
+UI:Notify({
+    Title = "BalutHub Loaded",
+    Content = "Synced with ReplicatedStorage. Tap BalutHub pill to toggle.",
+    Duration = 4
 })
