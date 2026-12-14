@@ -54,6 +54,7 @@ local VirtualUser = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local GuiService = game:GetService("GuiService")
 local HttpService = game:GetService("HttpService")
+local PathfindingService = game:GetService("PathfindingService")
 local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
@@ -153,6 +154,7 @@ local State = {
 	autoRebirthEnabled = false,
 	noLevelUpShakeEnabled = true,
 	antiAfkEnabled = true,
+	allowTeleportFallback = false,
 	autoLoadConfigEnabled = false,
 
 	-- Pets
@@ -160,7 +162,6 @@ local State = {
 	autoEquipInterval = 25,
 	petsDirty = true,
 	petStationBusy = false,
-	eventCollectBusy = false,
 	autoSellPetsEnabled = false,
 	maxPetSellText = "5000",
 	maxPetSellValue = 5000,
@@ -192,8 +193,6 @@ local Counts = {
 	soldPets = 0,
 	fusedPets = 0,
 	claimedAfk = 0,
-	santaOpened = 0,
-	ulanCaught = 0,
 }
 
 local Timers = {
@@ -444,15 +443,6 @@ do
 				return nil
 			end)
 			Mod.SantaConfig = if okSanta then santaCfg else nil
-
-			local okUlan, ulanCfg = pcall(function()
-				local ev = ConfigsFolder:FindFirstChild("Events")
-				if ev then
-					return dynRequire(ev:WaitForChild("UlanNgBalutConfig"))
-				end
-				return nil
-			end)
-			Mod.UlanNgBalutConfig = if okUlan then ulanCfg else nil
 
 			local okMonet, monetCfg = pcall(function()
 				return dynRequire(ConfigsFolder:WaitForChild("MonetizationConfig"))
@@ -1211,64 +1201,6 @@ function Fn.stopOfficialAutoRoll()
 	end)
 end
 
-local savedEventCFrame: CFrame? = nil
-local activeUlanDrops: { [any]: { Id: any, Position: Vector3, TierId: string, LandsAt: number, GoneAt: number, LastTried: number } } = {}
-local lastUlanSyncAt = 0
-local lastUlanCatchAt = 0
-local santaAttemptState: { [any]: { count: number, lastAt: number } } = {}
-
-local ULAN_TIER_PRIORITY: { [string]: number } = {
-	Bahaghari = 1,
-	Regalo = 2,
-	Ginto = 3,
-	Pilak = 4,
-	Balut = 5,
-}
-
-function Fn.updateEventCollectStatus(detail: string?)
-	if Status.events and typeof(Status.events.Set) == "function" then
-		local stateStr = detail or (if State.eventCollectBusy then "Collecting..." else "Idle")
-		Status.events:Set(string.format(
-			"Santa Opened: %d | Balut Rain Caught: %d | %s",
-			Counts.santaOpened,
-			Counts.ulanCaught,
-			stateStr
-		))
-	end
-end
-
-function Fn.beginEventCollect(root: BasePart): boolean
-	if not (root and root.Parent) then
-		return false
-	end
-	if not State.eventCollectBusy then
-		savedEventCFrame = root.CFrame
-		State.eventCollectBusy = true
-	end
-	if OnPullUpBar.Value then
-		Mod.StopTraining:FireServer()
-		task.wait(0.45)
-	end
-	return true
-end
-
-function Fn.endEventCollect()
-	if not State.eventCollectBusy then
-		return
-	end
-	local restoreCf = savedEventCFrame
-	savedEventCFrame = nil
-	State.eventCollectBusy = false
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if restoreCf and root and root.Parent then
-		pcall(function()
-			root.CFrame = restoreCf
-		end)
-	end
-	Fn.updateEventCollectStatus("Idle")
-end
-
 function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	if not prompt or not prompt.Parent then
 		return
@@ -1277,13 +1209,10 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	pcall(function()
 		hold = math.max(0.4, (prompt.HoldDuration or 0.4) + 0.05)
 	end)
-	-- Try executor fireproximityprompt first, then fall back to InputHoldBegin/End if still active
+	-- Prefer executor helper with duration
 	if typeof(fireproximityprompt) == "function" then
 		pcall(fireproximityprompt, prompt, hold)
-		task.wait(0.14)
-		if not prompt.Parent or not prompt.Enabled then
-			return
-		end
+		return
 	end
 	pcall(function()
 		prompt:InputHoldBegin()
@@ -1294,337 +1223,378 @@ function Fn.fireProximityPrompt(prompt: ProximityPrompt)
 	end)
 end
 
-function Fn.getUlanRemoteNames(): (string, string, string, string)
-	local dropName = "UlanDrop"
-	local caughtName = "UlanCaught"
-	local getName = "UlanGetDrops"
-	local catchName = "UlanCatch"
-	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
-	if typeof(def) == "table" then
-		if typeof(def.Drop) == "table" and typeof(def.Drop.Name) == "string" then
-			dropName = def.Drop.Name
-		end
-		if typeof(def.Caught) == "table" and typeof(def.Caught.Name) == "string" then
-			caughtName = def.Caught.Name
-		end
-		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
-			getName = def.GetDrops.Name
-		end
-		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
-			catchName = def.Catch.Name
-		end
-	end
-	return dropName, caughtName, getName, catchName
+local Nav = {
+	goalKey = "",
+	waypoints = {} :: { PathWaypoint },
+	index = 1,
+	computedAt = 0,
+	lastPos = nil :: Vector3?,
+	stuckSince = 0,
+	lastJumpAt = 0,
+}
+
+function Fn.clearNav()
+	Nav.goalKey = ""
+	table.clear(Nav.waypoints)
+	Nav.index = 1
+	Nav.computedAt = 0
+	Nav.lastPos = nil
+	Nav.stuckSince = 0
 end
 
-function Fn.trackUlanDrop(id: any, pos: any, tierId: any, landsAt: any)
-	if id == nil or typeof(pos) ~= "Vector3" then
-		return
-	end
-	local lifetime = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.LIFETIME) or 16
-	local landTime = if typeof(landsAt) == "number" then landsAt else Workspace:GetServerTimeNow()
-	local tier = if typeof(tierId) == "string" and tierId ~= "" then tierId else "Balut"
-	local existing = activeUlanDrops[id]
-	if existing then
-		existing.Position = pos
-		existing.TierId = tier
-		existing.LandsAt = landTime
-		existing.GoneAt = landTime + lifetime
-		return
-	end
-	activeUlanDrops[id] = {
-		Id = id,
-		Position = pos,
-		TierId = tier,
-		LandsAt = landTime,
-		GoneAt = landTime + lifetime,
-		LastTried = 0,
-	}
-end
-
-function Fn.syncUlanDrops()
-	lastUlanSyncAt = os.clock()
-	local _, _, getName, _ = Fn.getUlanRemoteNames()
-	local ok, drops = pcall(function()
-		return Mod.NetModule:Invoke(getName)
+local function computeAgentPath(fromPos: Vector3, toPos: Vector3): { PathWaypoint }?
+	local ok, path = pcall(function()
+		return PathfindingService:CreatePath({
+			AgentRadius = 2.5,
+			AgentHeight = 5.0,
+			AgentCanJump = true,
+			AgentCanClimb = true,
+			WaypointSpacing = 4.5,
+		})
 	end)
-	if not ok or typeof(drops) ~= "table" then
-		return
+	if not ok or not path then
+		return nil
 	end
-	for _, item in pairs(drops) do
-		if typeof(item) == "table" then
-			-- UlanGetDrops returns tuple arrays: { id, position, tierId, landsAt }
-			local id = item[1] or item.Id or item.id or item.DropId
-			local pos = item[2] or item.Position or item.Pos or item.Land or item.LandPos
-			local tierId = item[3] or item.TierId or item.Tier or "Balut"
-			local landsAt = item[4] or item.LandsAt or item.LandAt
-			Fn.trackUlanDrop(id, pos, tierId, landsAt)
+	local computed = pcall(function()
+		path:ComputeAsync(fromPos, toPos)
+	end)
+	if computed and path.Status == Enum.PathStatus.Success then
+		local wps = path:GetWaypoints()
+		if #wps > 0 then
+			return wps
 		end
 	end
+	return nil
 end
 
-function Fn.hasReadyUlanDrops(): boolean
-	if not State.autoUlanCatchEnabled then
+-- Non-blocking pathfinder step for periodic background loops (Bench, Roll, Vendor, Throw, Events).
+-- Uses direct MoveTo for short unobstructed moves (<= 14 studs) and cached PathfindingService
+-- waypoints with automatic jump/recompute unsticking for longer walks.
+function Fn.stepWalkTo(targetPos: Vector3, stopRange: number?): boolean
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not (humanoid and root and humanoid.Health > 0) then
 		return false
 	end
-	local nowServer = Workspace:GetServerTimeNow()
-	for id, drop in pairs(activeUlanDrops) do
-		if nowServer >= drop.GoneAt then
-			activeUlanDrops[id] = nil
-		elseif nowServer >= drop.LandsAt then
-			return true
+
+	local range = stopRange or 4
+	local dist = (root.Position - targetPos).Magnitude
+	if dist <= range then
+		Fn.clearNav()
+		return true
+	end
+
+	local now = os.clock()
+	if Nav.lastPos then
+		local moved = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(Nav.lastPos.X, 0, Nav.lastPos.Z)).Magnitude
+		if moved < 1.1 then
+			if Nav.stuckSince == 0 then
+				Nav.stuckSince = now
+			elseif now - Nav.stuckSince >= 0.75 and now - Nav.lastJumpAt >= 0.85 then
+				Nav.lastJumpAt = now
+				humanoid.Jump = true
+			end
+		else
+			Nav.stuckSince = 0
 		end
 	end
+	Nav.lastPos = root.Position
+
+	-- Short local steps (e.g. stepping onto ThrowPad or Bench ring) stay crisp with direct MoveTo
+	if dist <= 14 then
+		Fn.clearNav()
+		humanoid:MoveTo(targetPos)
+		return false
+	end
+
+	local goalKey = string.format("%d_%d_%d", math.floor(targetPos.X / 4), math.floor(targetPos.Y / 4), math.floor(targetPos.Z / 4))
+	local needsRecompute = (Nav.goalKey ~= goalKey)
+		or (#Nav.waypoints == 0)
+		or (Nav.index > #Nav.waypoints)
+		or (now - Nav.computedAt >= 1.75)
+		or (Nav.stuckSince > 0 and now - Nav.stuckSince >= 1.6)
+
+	if needsRecompute then
+		local wps = computeAgentPath(root.Position, targetPos)
+		Nav.goalKey = goalKey
+		Nav.computedAt = now
+		Nav.stuckSince = 0
+		if wps then
+			Nav.waypoints = wps
+			Nav.index = if #wps >= 2 then 2 else 1
+		else
+			table.clear(Nav.waypoints)
+			Nav.index = 1
+		end
+	end
+
+	if #Nav.waypoints > 0 and Nav.index <= #Nav.waypoints then
+		while Nav.index < #Nav.waypoints do
+			local wp = Nav.waypoints[Nav.index]
+			local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
+			if horiz <= 3.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6 then
+				Nav.index += 1
+			else
+				break
+			end
+		end
+		local wp = Nav.waypoints[Nav.index]
+		if wp then
+			if wp.Action == Enum.PathWaypointAction.Jump and now - Nav.lastJumpAt >= 0.75 then
+				Nav.lastJumpAt = now
+				humanoid.Jump = true
+			end
+			humanoid:MoveTo(wp.Position)
+			return false
+		end
+	end
+
+	humanoid:MoveTo(targetPos)
 	return false
 end
 
+-- Blocking pathfinder walk for long multi-step journeys (Sell booth, Fuse station, Santa gifts).
+-- Navigates around buildings/fences via PathfindingService instead of teleporting.
+function Fn.walkToPositionBlocking(
+	targetPos: Vector3,
+	stopRange: number,
+	maxSeconds: number,
+	cancelCheck: (() -> boolean)?,
+	onProgress: ((number) -> ())?
+): boolean
+	local deadline = os.clock() + maxSeconds
+	local waypoints: { PathWaypoint }? = nil
+	local wpIndex = 1
+	local lastComputeAt = 0
+	local lastCheckPos: Vector3? = nil
+	local stuckSince = 0
+	local lastJumpAt = 0
+
+	while isAlive() and os.clock() < deadline do
+		if cancelCheck and cancelCheck() then
+			Fn.clearNav()
+			return false
+		end
+
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if not (humanoid and root and humanoid.Health > 0) then
+			task.wait(0.2)
+			continue
+		end
+
+		local dist = (root.Position - targetPos).Magnitude
+		if dist <= stopRange then
+			Fn.clearNav()
+			return true
+		end
+
+		if onProgress then
+			onProgress(dist)
+		end
+
+		local now = os.clock()
+		if lastCheckPos then
+			local moved = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(lastCheckPos.X, 0, lastCheckPos.Z)).Magnitude
+			if moved < 1.1 then
+				if stuckSince == 0 then
+					stuckSince = now
+				elseif now - stuckSince >= 0.7 and now - lastJumpAt >= 0.8 then
+					lastJumpAt = now
+					humanoid.Jump = true
+				end
+			else
+				stuckSince = 0
+			end
+		end
+		lastCheckPos = root.Position
+
+		if dist <= 14 then
+			humanoid:MoveTo(targetPos)
+			task.wait(0.15)
+			continue
+		end
+
+		if not waypoints or wpIndex > #waypoints or (now - lastComputeAt >= 2.2) or (stuckSince > 0 and now - stuckSince >= 1.5) then
+			waypoints = computeAgentPath(root.Position, targetPos)
+			lastComputeAt = now
+			stuckSince = 0
+			wpIndex = if waypoints and #waypoints >= 2 then 2 else 1
+		end
+
+		if waypoints and wpIndex <= #waypoints then
+			while wpIndex < #waypoints do
+				local wp = waypoints[wpIndex]
+				local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
+				if horiz <= 3.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6 then
+					wpIndex += 1
+				else
+					break
+				end
+			end
+			local wp = waypoints[wpIndex]
+			if wp then
+				if wp.Action == Enum.PathWaypointAction.Jump and now - lastJumpAt >= 0.75 then
+					lastJumpAt = now
+					humanoid.Jump = true
+				end
+				humanoid:MoveTo(wp.Position)
+			end
+		else
+			humanoid:MoveTo(targetPos)
+		end
+
+		task.wait(0.15)
+	end
+
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	Fn.clearNav()
+	return root ~= nil and (root.Position - targetPos).Magnitude <= stopRange
+end
+
 function Fn.collectSantaGifts(): number
-	-- Workspace.SantaGifts (SantaConfig.FOLDER); snap inside ACTIVATION_DISTANCE (11) & open prompt
+	-- Workspace.SantaGifts (SantaConfig.FOLDER); open via ProximityPrompt hold (HOLD_DURATION 0.4)
 	local folderName = "SantaGifts"
 	if typeof(Mod.SantaConfig) == "table" and typeof(Mod.SantaConfig.FOLDER) == "string" then
 		folderName = Mod.SantaConfig.FOLDER
 	end
 	local folder = Workspace:FindFirstChild(folderName)
 	if not folder then
+		-- sometimes nested
 		folder = Workspace:FindFirstChild(folderName, true)
 	end
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not (folder and root and humanoid and humanoid.Health > 0) then
-		if State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
-			Fn.endEventCollect()
-		end
+	if not folder then
 		return 0
 	end
-
-	local nowServer = Workspace:GetServerTimeNow()
-	local nowClock = os.clock()
-	local readyGifts: { { gift: Instance, part: BasePart, prompt: ProximityPrompt, key: any, openedKey: string? } } = {}
-
-	-- Prune stale attempt records
-	for k, rec in pairs(santaAttemptState) do
-		if nowClock - rec.lastAt > 60 then
-			santaAttemptState[k] = nil
-		end
-	end
-
-	for _, gift in ipairs(folder:GetChildren()) do
-		local giftId = gift:GetAttribute("GiftId")
-		local openedKey: string? = nil
-		if giftId ~= nil then
-			openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
-			if LocalPlayer:GetAttribute(openedKey) ~= nil then
-				continue
-			end
-		end
-
-		-- Wait until the parachute finishes landing (DropAt + FallTime)
-		local dropAt = gift:GetAttribute("DropAt")
-		local fallTime = gift:GetAttribute("FallTime")
-		if typeof(dropAt) == "number" and typeof(fallTime) == "number" then
-			if nowServer < (dropAt + fallTime) then
-				continue
-			end
-		end
-
-		local key: any = giftId or gift
-		local attempt = santaAttemptState[key]
-		if attempt and (attempt.count >= 4 or (nowClock - attempt.lastAt) < 1.2) then
-			continue
-		end
-
-		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
-		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if not prompt and part then
-			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
-		end
-		if part and prompt and prompt.Enabled then
-			table.insert(readyGifts, {
-				gift = gift,
-				part = part,
-				prompt = prompt,
-				key = key,
-				openedKey = openedKey,
-			})
-		end
-	end
-
-	if #readyGifts == 0 then
-		if State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
-			Fn.endEventCollect()
-		end
-		return 0
-	end
-
-	table.sort(readyGifts, function(a, b)
-		return (root.Position - a.part.Position).Magnitude < (root.Position - b.part.Position).Magnitude
-	end)
-
-	Fn.beginEventCollect(root)
-	local collected = 0
-
-	for _, entry in ipairs(readyGifts) do
-		if not isAlive() or not State.autoSantaGiftsEnabled then
-			break
-		end
-		character = LocalPlayer.Character
-		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-		humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not (root and humanoid and humanoid.Health > 0) then
-			break
-		end
-		if not (entry.gift.Parent and entry.part.Parent and entry.prompt.Parent and entry.prompt.Enabled) then
-			continue
-		end
-		if entry.openedKey and LocalPlayer:GetAttribute(entry.openedKey) ~= nil then
-			continue
-		end
-
-		local prevAttempt = santaAttemptState[entry.key]
-		santaAttemptState[entry.key] = {
-			count = (if prevAttempt then prevAttempt.count else 0) + 1,
-			lastAt = os.clock(),
-		}
-
-		Fn.updateEventCollectStatus("Opening Santa Present...")
-		-- Snap directly above the present (well inside ACTIVATION_DISTANCE = 11 studs)
-		pcall(function()
-			root.CFrame = entry.part.CFrame + Vector3.new(0, 3, 0)
-		end)
-		task.wait(0.06)
-
-		Fn.fireProximityPrompt(entry.prompt)
-
-		-- Confirm server replicated SantaGiftOpened_<GiftId> or disabled prompt
-		local opened = false
-		local waitStart = os.clock()
-		while isAlive() and os.clock() - waitStart < 0.45 do
-			if (entry.openedKey and LocalPlayer:GetAttribute(entry.openedKey) ~= nil)
-				or not entry.prompt.Parent
-				or not entry.prompt.Enabled
-			then
-				opened = true
-				break
-			end
-			task.wait(0.05)
-		end
-
-		if opened then
-			collected += 1
-			Counts.santaOpened += 1
-			Fn.updateEventCollectStatus("Opened Santa Present!")
-		end
-		task.wait(0.08)
-	end
-
-	if not Fn.hasReadyUlanDrops() then
-		Fn.endEventCollect()
-	end
-	return collected
-end
-
-function Fn.catchUlanDrops(): number
-	local _, _, _, catchName = Fn.getUlanRemoteNames()
-	local serverRadius = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.SERVER_RADIUS) or 18
-	local maxPerSec = (typeof(Mod.UlanNgBalutConfig) == "table" and Mod.UlanNgBalutConfig.MAX_CATCHES_PER_SECOND) or 8
-	local minInterval = math.max(0.14, 1 / math.max(1, maxPerSec))
-
-	-- Periodically refresh drop list in case drops spawned before toggle was enabled
-	local hasAnyTracked = next(activeUlanDrops) ~= nil
-	if not hasAnyTracked or (os.clock() - lastUlanSyncAt) >= 2.5 then
-		Fn.syncUlanDrops()
-	end
-
-	local nowServer = Workspace:GetServerTimeNow()
-	local nowClock = os.clock()
-	local readyDrops: { { Id: any, Position: Vector3, TierId: string, LandsAt: number, GoneAt: number, LastTried: number } } = {}
-
-	for id, drop in pairs(activeUlanDrops) do
-		if nowServer >= drop.GoneAt then
-			activeUlanDrops[id] = nil
-		elseif nowServer >= drop.LandsAt and (nowClock - drop.LastTried) >= 0.45 then
-			table.insert(readyDrops, drop)
-		end
-	end
-
-	if #readyDrops == 0 then
-		if State.eventCollectBusy then
-			Fn.endEventCollect()
-		end
-		return 0
-	end
-
 	local character = LocalPlayer.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not (root and humanoid and humanoid.Health > 0) then
 		return 0
 	end
-
-	-- Sort by rarity priority first (Bahaghari > Regalo > Ginto > Pilak > Balut), then nearest
-	table.sort(readyDrops, function(a, b)
-		local pa = ULAN_TIER_PRIORITY[a.TierId] or 99
-		local pb = ULAN_TIER_PRIORITY[b.TierId] or 99
-		if pa ~= pb then
-			return pa < pb
+	local collected = 0
+	local gifts = folder:GetChildren()
+	table.sort(gifts, function(a, b)
+		local pa = a:IsA("BasePart") and a or a:FindFirstChildWhichIsA("BasePart", true)
+		local pb = b:IsA("BasePart") and b or b:FindFirstChildWhichIsA("BasePart", true)
+		if not pa or not pb then
+			return false
 		end
-		return (root.Position - a.Position).Magnitude < (root.Position - b.Position).Magnitude
+		return (root.Position - pa.Position).Magnitude < (root.Position - pb.Position).Magnitude
 	end)
-
-	Fn.beginEventCollect(root)
-	local caught = 0
-	local catchRemote = Mod.NetModule:RemoteEvent(catchName)
-
-	for _, target in ipairs(readyDrops) do
-		if not isAlive() or not State.autoUlanCatchEnabled then
+	for _, gift in ipairs(gifts) do
+		if not isAlive() or not State.autoSantaGiftsEnabled then
 			break
 		end
-		local drop = activeUlanDrops[target.Id]
-		if not drop then
-			continue
+		local giftId = gift:GetAttribute("GiftId")
+		if giftId ~= nil then
+			local openedKey = ("SantaGiftOpened_%s"):format(tostring(giftId))
+			if LocalPlayer:GetAttribute(openedKey) ~= nil then
+				continue
+			end
 		end
-		local tServer = Workspace:GetServerTimeNow()
-		if tServer >= drop.GoneAt then
-			activeUlanDrops[target.Id] = nil
-			continue
+		local part: BasePart? = if gift:IsA("BasePart") then gift else gift:FindFirstChildWhichIsA("BasePart", true)
+		local prompt = gift:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt and part then
+			prompt = part:FindFirstChildWhichIsA("ProximityPrompt", true)
 		end
-
-		character = LocalPlayer.Character
-		root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-		humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not (root and humanoid and humanoid.Health > 0) then
-			break
+		if part then
+			local dist = (root.Position - part.Position).Magnitude
+			if dist > 8.5 then
+				local walkMax = math.clamp(dist / 10 + 8, 10, 32)
+				Fn.walkToPositionBlocking(part.Position, 8, walkMax, function()
+					return not State.autoSantaGiftsEnabled
+				end)
+				root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				if not root then
+					break
+				end
+			end
 		end
-
-		local waitRate = minInterval - (os.clock() - lastUlanCatchAt)
-		if waitRate > 0 then
-			task.wait(waitRate)
+		if prompt and prompt.Enabled then
+			Fn.fireProximityPrompt(prompt)
+			collected += 1
+			task.wait(0.35)
+		elseif part then
+			-- fallback: any prompt under gift after move
+			for _, d in ipairs(gift:GetDescendants()) do
+				if d:IsA("ProximityPrompt") then
+					Fn.fireProximityPrompt(d)
+					collected += 1
+					task.wait(0.35)
+					break
+				end
+			end
 		end
-
-		Fn.updateEventCollectStatus("Catching " .. tostring(drop.TierId) .. "...")
-		-- Snap within SERVER_RADIUS (18 studs) if out of range
-		if (root.Position - drop.Position).Magnitude > (serverRadius - 3) then
-			pcall(function()
-				root.CFrame = CFrame.new(drop.Position + Vector3.new(0, 3, 0))
-			end)
-			task.wait(0.04)
-		end
-
-		drop.LastTried = os.clock()
-		lastUlanCatchAt = os.clock()
-		pcall(function()
-			catchRemote:FireServer(drop.Id)
-		end)
-		caught += 1
-		Counts.ulanCaught += 1
-		Fn.updateEventCollectStatus("Caught " .. tostring(drop.TierId) .. "!")
-		task.wait(0.05)
 	end
+	return collected
+end
 
-	-- Check if any landed drops remain; if none, restore original position
-	if not Fn.hasReadyUlanDrops() then
-		Fn.endEventCollect()
+function Fn.catchUlanDrops(): number
+	-- UlanCatch is a RemoteEvent taking drop Id (number/string), not a part
+	local catchName = "UlanCatch"
+	local getName = "UlanGetDrops"
+	local def = Mod.RemoteConfig and Mod.RemoteConfig.UlanNgBalut
+	if typeof(def) == "table" then
+		if typeof(def.Catch) == "table" and typeof(def.Catch.Name) == "string" then
+			catchName = def.Catch.Name
+		end
+		if typeof(def.GetDrops) == "table" and typeof(def.GetDrops.Name) == "string" then
+			getName = def.GetDrops.Name
+		end
+	end
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not root then
+		return 0
+	end
+	local caught = 0
+	local nearestPos: Vector3? = nil
+	local nearestDist = math.huge
+	local ok, drops = pcall(function()
+		return Mod.NetModule:Invoke(getName)
+	end)
+	if ok and typeof(drops) == "table" then
+		for _, drop in pairs(drops) do
+			if not isAlive() or not State.autoUlanCatchEnabled then
+				break
+			end
+			local id = nil
+			local pos = nil
+			if typeof(drop) == "table" then
+				id = drop.Id or drop.id or drop.DropId
+				pos = drop.Position or drop.Pos or drop.Land or drop.LandPos
+			else
+				id = drop
+			end
+			if id ~= nil then
+				if typeof(pos) == "Vector3" then
+					local d = (root.Position - pos).Magnitude
+					if d > 16 then
+						if d < nearestDist then
+							nearestDist = d
+							nearestPos = pos
+						end
+						continue
+					end
+				end
+				pcall(function()
+					Mod.NetModule:RemoteEvent(catchName):FireServer(id)
+				end)
+				caught += 1
+				task.wait(0.05)
+			end
+		end
+	end
+	if caught == 0 and nearestPos and not State.petStationBusy and not Fn.isThrowPhaseActive() then
+		if OnPullUpBar.Value then
+			Mod.StopTraining:FireServer()
+		else
+			Fn.stepWalkTo(nearestPos, 11)
+		end
 	end
 	return caught
 end
@@ -2376,6 +2346,7 @@ function Fn.getDefaultConfigTable(): { [string]: any }
 		autoRebirthEnabled = false,
 		noLevelUpShakeEnabled = true,
 		antiAfkEnabled = true,
+		allowTeleportFallback = false,
 		autoBenchPressEnabled = false,
 		autoUpgradeBenchEnabled = false,
 		useOfficialAutoClick = false,
@@ -2431,6 +2402,7 @@ function Fn.buildConfigTable(): { [string]: any }
 		autoRebirthEnabled = State.autoRebirthEnabled,
 		noLevelUpShakeEnabled = State.noLevelUpShakeEnabled,
 		antiAfkEnabled = State.antiAfkEnabled,
+		allowTeleportFallback = State.allowTeleportFallback,
 		autoBenchPressEnabled = State.autoBenchPressEnabled,
 		autoUpgradeBenchEnabled = State.autoUpgradeBenchEnabled,
 		useOfficialAutoClick = State.useOfficialAutoClick,
@@ -2558,6 +2530,10 @@ function Fn.applyConfigTable(cfg: { [string]: any })
 	if typeof(cfg.antiAfkEnabled) == "boolean" then
 		State.antiAfkEnabled = cfg.antiAfkEnabled
 		setCtrl(UI.controls.antiAfkToggle, State.antiAfkEnabled)
+	end
+	if typeof(cfg.allowTeleportFallback) == "boolean" then
+		State.allowTeleportFallback = cfg.allowTeleportFallback
+		setCtrl(UI.controls.allowTeleportFallbackToggle, State.allowTeleportFallback)
 	end
 	if typeof(cfg.autoBenchPressEnabled) == "boolean" then
 		State.autoBenchPressEnabled = cfg.autoBenchPressEnabled
@@ -3383,7 +3359,7 @@ function Fn.countRemainingPetIds(ids: { string }): number
 end
 
 function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
-	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.eventCollectBusy then
+	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() then
 		return false
 	end
 	local stationPart = Fn.findStationTarget(kind)
@@ -3427,24 +3403,26 @@ function Fn.tryApproachPetStation(kind: "fuse" | "sell"): boolean
 		task.wait(0.45)
 	end
 
-	-- Short walk first: if the station is nearby, path there normally.
-	local deadline = os.clock() + 6
-	while isAlive() and os.clock() < deadline and not Fn.isThrowPhaseActive() and not Fn.isLiveEventOverrideActive() do
-		d = distance()
-		if d == nil or d <= requiredRange then
-			break
-		end
-		humanoid:MoveTo(stationPart.Position)
-		task.wait(0.25)
-	end
+	-- Legit PathfindingService walk across the map (no forced teleporting).
+	local startDist = d or 160
+	local walkBudget = math.clamp(startDist / 10 + 12, 16, 45)
+	local labelPrefix = if kind == "fuse" then "Walking to Fuse station" else "Walking to Sell booth"
 
-	-- The sell booth sits on the far side of the map (~220 studs from the plots),
-	-- which is more than a 6s walk. Pathing also gets stuck on props, so if we are
-	-- still out of range, place the character at the booth's approach side instead
-	-- of invoking from too far away (the server would refuse the batch).
+	Fn.walkToPositionBlocking(
+		stationPart.Position,
+		requiredRange,
+		walkBudget,
+		function()
+			return Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive()
+		end,
+		function(remDist: number)
+			Fn.updatePetStatus(string.format("%s (%d studs)...", labelPrefix, math.floor(remDist)))
+		end
+	)
+
 	d = distance()
-	if d ~= nil and d > sendRange and root then
-		Fn.updatePetStatus(if kind == "fuse" then "Teleporting to Fuse station..." else "Teleporting to Sell booth...")
+	if d ~= nil and d > sendRange and root and State.allowTeleportFallback then
+		Fn.updatePetStatus(if kind == "fuse" then "Teleport fallback to Fuse..." else "Teleport fallback to Sell...")
 		local spot = stationPart.Position + Vector3.new(0, 3, 4)
 		pcall(function()
 			root.CFrame = CFrame.new(spot)
@@ -3924,10 +3902,6 @@ local function cleanup()
 	State.running = false
 	State.vendorBusy = false
 	State.petStationBusy = false
-	State.eventCollectBusy = false
-	savedEventCFrame = nil
-	table.clear(activeUlanDrops)
-	table.clear(santaAttemptState)
 	State.rearmingThrowPad = false
 	State.fullAfkEnabled = false
 	State.autoBenchPressEnabled = false
@@ -3963,8 +3937,14 @@ local function cleanup()
 	State.pendingEventLabel = nil
 	State.appliedSkipActive = false
 
+	Fn.clearNav()
 	Fn.syncNoShakeEffects()
 	Fn.syncThrowSkipTimers(false)
+	if typeof(Mod.ThrowPowerChoice) == "table" and typeof(Mod.ThrowPowerChoice.Set) == "function" then
+		pcall(function()
+			Mod.ThrowPowerChoice.Set(nil)
+		end)
+	end
 	Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
 	Mod.ThrowTimingBar.SectionAt = Mod.origSectionAt
 	Mod.ThrowRevealChoices.Wait = Mod.origRevealWait
@@ -4073,36 +4053,12 @@ do
 
 	Tabs.extra:CreateSection("Holiday / Update Events")
 
-	Status.events = Status.events or (function()
-		local para = Tabs.extra:CreateParagraph({
-			Title = "Holiday & Event Collector Status",
-			Content = "Santa Opened: 0 | Balut Rain Caught: 0 | Idle",
-		})
-		return {
-			Set = function(_, newContent: string)
-				if para and typeof(para.Set) == "function" then
-					restoreExecutorIdentity()
-					pcall(function()
-						para:Set({
-							Title = "Holiday & Event Collector Status",
-							Content = newContent,
-						})
-					end)
-				end
-			end,
-		}
-	end)()
-
 	UI.controls.autoSantaGiftsToggle = Tabs.extra:CreateToggle({
 		Name = "Auto Collect Santa Presents",
 		CurrentValue = false,
 		Flag = "AutoSantaGifts",
 		Callback = function(enabled: boolean)
 			State.autoSantaGiftsEnabled = enabled
-			if not enabled and State.eventCollectBusy and not Fn.hasReadyUlanDrops() then
-				Fn.endEventCollect()
-			end
-			Fn.updateEventCollectStatus()
 		end,
 	})
 
@@ -4112,14 +4068,6 @@ do
 		Flag = "AutoUlanCatch",
 		Callback = function(enabled: boolean)
 			State.autoUlanCatchEnabled = enabled
-			if enabled then
-				task.spawn(function()
-					Fn.syncUlanDrops()
-				end)
-			elseif State.eventCollectBusy then
-				Fn.endEventCollect()
-			end
-			Fn.updateEventCollectStatus()
 		end,
 	})
 
@@ -4253,6 +4201,15 @@ do
 		Callback = function(enabled: boolean)
 			State.antiAfkEnabled = enabled
 			Fn.updateAfkStatus()
+		end,
+	})
+
+	UI.controls.allowTeleportFallbackToggle = Tabs.extra:CreateToggle({
+		Name = "Allow Teleport Fallback if Stuck (OFF = Always Walk)",
+		CurrentValue = false,
+		Flag = "AllowTeleportFallback",
+		Callback = function(enabled: boolean)
+			State.allowTeleportFallback = enabled
 		end,
 	})
 
@@ -4855,6 +4812,7 @@ do
 
 	trackConnection(LocalPlayer.CharacterAdded, function(newChar: Model)
 		table.clear(Cache) -- plot/marker/equipped caches are stale after a respawn
+		Fn.clearNav()
 		Fn.bindCharacterBenchWatcher(newChar)
 		task.wait(0.5)
 		Fn.hookBackpackDirty()
@@ -4888,33 +4846,6 @@ do
 		end
 		notify("Balut Hub Ready", "v2.10 — live configs • AutoClick/AutoRoll • Extra tab", 2.5)
 	end)
-
-	do
-		local dropName, caughtName = Fn.getUlanRemoteNames()
-		local okDrop, dropEv = pcall(function()
-			return Mod.NetModule:RemoteEvent(dropName).OnClientEvent
-		end)
-		if okDrop and dropEv then
-			trackConnection(dropEv, function(id: any, pos: any, tierId: any, landsAt: any)
-				if isAlive() then
-					Fn.trackUlanDrop(id, pos, tierId, landsAt)
-				end
-			end)
-		end
-		local okCaught, caughtEv = pcall(function()
-			return Mod.NetModule:RemoteEvent(caughtName).OnClientEvent
-		end)
-		if okCaught and caughtEv then
-			trackConnection(caughtEv, function(id: any)
-				if id ~= nil then
-					activeUlanDrops[id] = nil
-				end
-			end)
-		end
-		if State.autoUlanCatchEnabled then
-			task.spawn(Fn.syncUlanDrops)
-		end
-	end
 
 	Fn.syncNoShakeEffects()
 	Fn.hookBackpackDirty()
@@ -5078,7 +5009,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.autoLiveEventsEnabled and not State.eventCollectBusy then
+		if State.autoLiveEventsEnabled then
 			local activeEvent = Fn.getActiveLiveEvent()
 			if activeEvent then
 				State.pendingEventLabel = "Event: " .. activeEvent .. " Active"
@@ -5131,7 +5062,7 @@ task.spawn(function()
 					end
 
 					if targetPos and bestDist > 4 then
-						humanoid:MoveTo(targetPos)
+						Fn.stepWalkTo(targetPos, 4)
 					end
 				end
 			elseif State.pendingEventLabel then
@@ -5218,7 +5149,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy or State.eventCollectBusy then
+		if State.petStationBusy then
 			task.wait(0.25)
 			continue
 		end
@@ -5257,7 +5188,7 @@ task.spawn(function()
 				if humanoid and root and isAlive() then
 					if (root.Position - upgradePosition).Magnitude > Data.UPGRADE_BUY_RANGE then
 						State.benchUpgradePhase = "Walking to pad"
-						humanoid:MoveTo(upgradePosition)
+						Fn.stepWalkTo(upgradePosition, Data.UPGRADE_BUY_RANGE)
 					else
 						State.benchUpgradePhase = "Buying upgrade"
 						Timers.benchUpgrade = os.clock()
@@ -5275,7 +5206,7 @@ task.spawn(function()
 				if humanoid and root and humanoid.Health > 0 and not OnPullUpBar.Value and Mod.ThrowState.Phase == "Idle" then
 					local target = Fn.getBenchTargetPosition()
 					if target then
-						humanoid:MoveTo(target)
+						Fn.stepWalkTo(target, 3.5)
 					end
 				end
 				Fn.updateBenchStatus()
@@ -5290,7 +5221,7 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.petStationBusy or State.eventCollectBusy then
+		if State.petStationBusy then
 			task.wait(0.25)
 			continue
 		end
@@ -5314,7 +5245,7 @@ task.spawn(function()
 				elseif (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
 					State.pendingRollLabel = "Walking to roll station..."
 					Fn.updateRollStatus()
-					humanoid:MoveTo(stationPos)
+					Fn.stepWalkTo(stationPos, Data.ROLL_STATION_RANGE)
 					task.wait(0.3)
 				else
 					State.pendingRollLabel = "Rolling..."
@@ -5453,9 +5384,9 @@ task.spawn(function()
 					local buyDist = (Mod.NightMarketConfig.BUY_DISTANCE or 45) - 6
 					local dist = (root.Position - vendorRoot.Position).Magnitude
 					if dist > buyDist then
-						State.pendingVendorLabel = "Approaching Night Vendor..."
+						State.pendingVendorLabel = "Walking to Night Vendor..."
 						Fn.updateVendorStatus()
-						humanoid:MoveTo(vendorRoot.Position)
+						Fn.stepWalkTo(vendorRoot.Position, buyDist)
 						task.wait(0.35)
 					else
 						local infoOk, vendorInfo = pcall(function()
@@ -5641,7 +5572,7 @@ task.spawn(function()
 		Fn.syncSkipSetting()
 		Fn.handleRevealChoicesUi()
 
-		if State.petStationBusy or State.eventCollectBusy then
+		if State.petStationBusy then
 			Timers.onPadIdleSince = 0
 			task.wait(0.25)
 			continue
@@ -5669,7 +5600,7 @@ task.spawn(function()
 						if not OnPullUpBar.Value then
 							local benchTarget = Fn.getBenchTargetPosition()
 							if benchTarget then
-								humanoid:MoveTo(benchTarget)
+								Fn.stepWalkTo(benchTarget, 3.5)
 							end
 						end
 					else
@@ -5698,7 +5629,7 @@ task.spawn(function()
 							Timers.onPadIdleSince = 0
 							State.rearmingThrowPad = false
 							Fn.updateThrowStatus("Walking to throw pad...")
-							humanoid:MoveTo(pad.Position)
+							Fn.stepWalkTo(pad.Position, 2.5)
 						else
 							-- Character is standing on ThrowPad with balut equipped; unstick if v_u_39 is false
 							if Timers.onPadIdleSince == 0 then
@@ -5746,13 +5677,7 @@ task.spawn(function()
 			end
 		end
 		if State.autoUlanCatchEnabled then
-			local caughtNow = 0
-			pcall(function()
-				caughtNow = Fn.catchUlanDrops()
-			end)
-			if caughtNow > 0 then
-				notify("Balut Rain", ("Caught %d falling balut(s)!"):format(caughtNow), 2)
-			end
+			pcall(Fn.catchUlanDrops)
 		end
 		if State.autoFreeGiftsEnabled and os.clock() - (Timers.freeGifts or 0) >= 5 then
 			Timers.freeGifts = os.clock()
@@ -5787,7 +5712,7 @@ task.spawn(function()
 		if State.autoLuckyThrowEnabled then
 			pcall(Fn.ensureLuckyThrowOn)
 		end
-		task.wait(if (State.autoSantaGiftsEnabled or State.autoUlanCatchEnabled) then 0.25 else 0.55)
+		task.wait(0.55)
 	end
 end)
 
