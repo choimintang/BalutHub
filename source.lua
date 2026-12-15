@@ -873,19 +873,19 @@ end
 local function refreshDropdownOptions()
 	pcall(function()
 		if UI.dropdowns.minBuyRarityDropdown and UI.dropdowns.minBuyRarityDropdown.Refresh then
-			UI.dropdowns.minBuyRarityDropdown:Refresh(Data.MIN_BUY_BALUT_OPTIONS, true)
+			UI.dropdowns.minBuyRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
 		end
 		if UI.dropdowns.minVendorRarityDropdown and UI.dropdowns.minVendorRarityDropdown.Refresh then
-			UI.dropdowns.minVendorRarityDropdown:Refresh(Data.MIN_VENDOR_BALUT_OPTIONS, true)
+			UI.dropdowns.minVendorRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
 		end
 		if UI.dropdowns.minDayThrowRarityDropdown and UI.dropdowns.minDayThrowRarityDropdown.Refresh then
-			UI.dropdowns.minDayThrowRarityDropdown:Refresh(Data.MIN_DAY_THROW_BALUT_OPTIONS, true)
+			UI.dropdowns.minDayThrowRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
 		end
-		if UI.dropdowns.reserveBalutDropdown and UI.dropdowns.reserveBalutDropdown.Refresh then
-			UI.dropdowns.reserveBalutDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
+		if UI.dropdowns.reserveBalutRarityDropdown and UI.dropdowns.reserveBalutRarityDropdown.Refresh then
+			UI.dropdowns.reserveBalutRarityDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
 		end
 		if UI.dropdowns.maxFuseRarityDropdown and UI.dropdowns.maxFuseRarityDropdown.Refresh then
-			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.MAX_FUSE_PET_OPTIONS, true)
+			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.PET_RARITY_ORDER, true)
 		end
 		if UI.dropdowns.minPetKeepRarityDropdown and UI.dropdowns.minPetKeepRarityDropdown.Refresh then
 			UI.dropdowns.minPetKeepRarityDropdown:Refresh(Data.KEEP_PET_OPTIONS, true)
