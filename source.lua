@@ -351,9 +351,9 @@ local BALUT_CANONICAL_RARITIES = {
 	"Cosmic",
 	"Secret",
 	"Eternal",
-	"Limited",
 	"Admin",
 	"Event",
+	"Limited",
 }
 
 local PET_CANONICAL_RARITIES = {
