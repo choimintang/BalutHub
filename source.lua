@@ -457,39 +457,6 @@ local function rebuildBalutRarityTables()
 
 	table.clear(Data.BALUT_RARITY_RANK)
 	table.clear(Data.BALUT_RARITY_RANK_LOWER)
-	table.clear(Data.RESERVE_BALUT_OPTIONS)
-	table.insert(Data.RESERVE_BALUT_OPTIONS, "None (Throw All)")
-
-	for idx, rarityName in ipairs(Data.BALUT_RARITY_ORDER) do
-		Data.BALUT_RARITY_RANK[rarityName] = idx
-		Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
-		table.insert(Data.RESERVE_BALUT_OPTIONS, rarityName)
-	end
-end
-
-local function rebuildBalutRarityTables()
-	local canonicalIdx = {}
-	for i, r in ipairs(BALUT_CANONICAL_RARITIES) do
-		canonicalIdx[string.lower(r)] = i
-	end
-
-	table.sort(Data.BALUT_RARITY_ORDER, function(a, b)
-		local ia = canonicalIdx[string.lower(a)]
-		local ib = canonicalIdx[string.lower(b)]
-		if ia and ib then
-			return ia < ib
-		end
-		if ia then
-			return true
-		end
-		if ib then
-			return false
-		end
-		return a < b
-	end)
-
-	table.clear(Data.BALUT_RARITY_RANK)
-	table.clear(Data.BALUT_RARITY_RANK_LOWER)
 	table.clear(Data.MIN_BUY_BALUT_OPTIONS)
 	table.clear(Data.MIN_VENDOR_BALUT_OPTIONS)
 	table.clear(Data.MIN_DAY_THROW_BALUT_OPTIONS)
@@ -856,11 +823,10 @@ local function parseConfigTable(modName, cfg)
 		}
 	end
 
-	if lower:find("areasconfig") then
+    if lower:find("areasconfig") then
 		local rarities = safeGet(cfg, "RARITIES")
 		if typeof(rarities) == "table" then
 			for _, r in ipairs(rarities) do
-				registerBalutRarity(r)
 				registerPetRarity(r)
 			end
 		end
@@ -873,19 +839,19 @@ end
 local function refreshDropdownOptions()
 	pcall(function()
 		if UI.dropdowns.minBuyRarityDropdown and UI.dropdowns.minBuyRarityDropdown.Refresh then
-			UI.dropdowns.minBuyRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
+			UI.dropdowns.minBuyRarityDropdown:Refresh(Data.MIN_BUY_BALUT_OPTIONS, true)
 		end
 		if UI.dropdowns.minVendorRarityDropdown and UI.dropdowns.minVendorRarityDropdown.Refresh then
-			UI.dropdowns.minVendorRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
+			UI.dropdowns.minVendorRarityDropdown:Refresh(Data.MIN_VENDOR_BALUT_OPTIONS, true)
 		end
 		if UI.dropdowns.minDayThrowRarityDropdown and UI.dropdowns.minDayThrowRarityDropdown.Refresh then
-			UI.dropdowns.minDayThrowRarityDropdown:Refresh(Data.BALUT_RARITY_ORDER, true)
+			UI.dropdowns.minDayThrowRarityDropdown:Refresh(Data.MIN_DAY_THROW_BALUT_OPTIONS, true)
 		end
-		if UI.dropdowns.reserveBalutRarityDropdown and UI.dropdowns.reserveBalutRarityDropdown.Refresh then
-			UI.dropdowns.reserveBalutRarityDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
+		if UI.dropdowns.reserveBalutDropdown and UI.dropdowns.reserveBalutDropdown.Refresh then
+			UI.dropdowns.reserveBalutDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
 		end
 		if UI.dropdowns.maxFuseRarityDropdown and UI.dropdowns.maxFuseRarityDropdown.Refresh then
-			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.PET_RARITY_ORDER, true)
+			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.MAX_FUSE_PET_OPTIONS, true)
 		end
 		if UI.dropdowns.minPetKeepRarityDropdown and UI.dropdowns.minPetKeepRarityDropdown.Refresh then
 			UI.dropdowns.minPetKeepRarityDropdown:Refresh(Data.KEEP_PET_OPTIONS, true)
