@@ -1497,7 +1497,7 @@ function Fn.isBenchPhaseActive()
 	return if State.fullAfkEnabled then (State.afkPhase == "Bench") else State.autoBenchPressEnabled
 end
 
-function Fn.isRollPhaseActive()
+function Fn.isBenchUpgradeActive()
 	if Fn.isUlanActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
 	end
@@ -1517,7 +1517,7 @@ function Fn.isRollUpgradeActive()
 	end
 	return if State.fullAfkEnabled then (State.afkPhase == "Roll" and State.autoUpgradeRollEnabled) else State.autoUpgradeRollEnabled
 end
-							
+
 function Fn.isThrowPhaseActive()
 	if Fn.isUlanActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
 		return false
@@ -1945,7 +1945,6 @@ function Fn.updateChristmasStatus(detail)
 end
 
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
-local ChristmasAttemptCounts = setmetatable({}, { __mode = "k" })
 local HookedUlanRemotes = {}
 local HookedSantaFolders = setmetatable({}, { __mode = "k" })
 local SantaWatcherStarted = false
@@ -2280,6 +2279,7 @@ function Fn.startSantaWatcher()
 		end
 		SantaWatcherStarted = false
 	end)
+end
 
 function Fn.discoverChristmasRemotes()
 	return cacheGet("christmasRemotes", 15.0, function()
@@ -2290,6 +2290,21 @@ function Fn.discoverChristmasRemotes()
 			carolerRemotes = {},
 			genericClaims = {},
 		}
+
+		local rc = typeof(Mod.RemoteConfig) == "table" and Mod.RemoteConfig or nil
+		if rc then
+			local sg = safeGet(rc, "SimbangGabi")
+			if typeof(sg) == "table" then
+				local st = safeGet(sg, "GetStatus") or safeGet(sg, "Status")
+				local cl = safeGet(sg, "Claim") or safeGet(sg, "ClaimDay")
+				if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
+					info.simbangStatus = safeGet(st, "Name")
+				end
+				if typeof(cl) == "table" and typeof(safeGet(cl, "Name")) == "string" then
+					info.simbangClaim = safeGet(cl, "Name")
+				end
+			end
+		end
 
 		for _, child in ipairs(NetFolder:GetChildren()) do
 			local stripped = child.Name:gsub("^R[FE]/", "")
@@ -2316,6 +2331,60 @@ function Fn.discoverChristmasRemotes()
 
 		return info
 	end)
+end
+
+function Fn.claimAllChristmasRewards()
+	local info = Fn.discoverChristmasRemotes()
+	local claimedAny = false
+
+	local okStatus, status = Fn.invokeRemoteByName(info.simbangStatus)
+	if okStatus and typeof(status) == "table" then
+		local days = safeGet(status, "Days") or safeGet(status, "Tiers") or safeGet(status, "Rewards") or status
+		if typeof(days) == "table" then
+			for key, entry in pairs(days) do
+				local canClaim = false
+				local arg = key
+				if typeof(entry) == "table" then
+					canClaim = (entry.CanClaim == true or entry.Ready == true or entry.Claimable == true or entry.Unlocked == true)
+						and entry.Claimed ~= true
+					arg = entry.Day or entry.Index or entry.Id or key
+				elseif typeof(entry) == "boolean" then
+					canClaim = entry
+				end
+				if canClaim then
+					local okClaim, resClaim = Fn.invokeRemoteByName(info.simbangClaim, arg)
+					if okClaim and resClaim ~= false then
+						claimedAny = true
+						Counts.christmasRewards += 1
+						task.wait(0.2)
+					end
+				end
+			end
+		end
+	end
+
+	for _, remName in ipairs(info.aguinaldoClaim) do
+		local ok, res = Fn.invokeRemoteByName(remName)
+		if ok and res ~= false and res ~= nil then
+			claimedAny = true
+			Counts.christmasRewards += 1
+			task.wait(0.2)
+		end
+	end
+
+	for _, remName in ipairs(info.genericClaims) do
+		local ok, res = Fn.invokeRemoteByName(remName)
+		if ok and res ~= false and res ~= nil then
+			claimedAny = true
+			Counts.christmasRewards += 1
+			task.wait(0.2)
+		end
+	end
+
+	if claimedAny then
+		Fn.updateChristmasStatus("Claimed rewards!")
+	end
+	return claimedAny
 end
 
 local ULAN_TIER_PRIORITY = {
@@ -2520,7 +2589,7 @@ function Fn.catchUlanDrops()
 
 		local flatDist = ((root.Position - drop.pos) * Vector3.new(1, 0, 1)).Magnitude
 		local yDiff = math.abs(root.Position.Y - drop.pos.Y)
-		local priority = UlanTierPriority[tostring(drop.tierId)] or 5
+		local priority = ULAN_TIER_PRIORITY[tostring(drop.tierId)] or 5
 		local score = flatDist + (priority * 8)
 
 		if score < bestScore then
@@ -2528,7 +2597,6 @@ function Fn.catchUlanDrops()
 			bestDrop = drop
 		end
 
-		-- Trigger catch as soon as the balut lands (with small network lead) and we are within SERVER_RADIUS
 		if now >= (drop.landsAt - 0.1) and flatDist <= catchRadius and yDiff < 16 then
 			if clk - (drop.lastAsk or 0) >= 0.25 then
 				drop.lastAsk = clk
@@ -2543,7 +2611,6 @@ function Fn.catchUlanDrops()
 		end
 	end
 
-	-- Walk directly to the highest-priority / closest drop even while it is still falling
 	if bestDrop and typeof(bestDrop.pos) == "Vector3" then
 		local flatDist = ((root.Position - bestDrop.pos) * Vector3.new(1, 0, 1)).Magnitude
 		if flatDist > (pickupRadius * 0.65) then
