@@ -2,7 +2,7 @@
 
 Automation hub for **Roll and Throw a Balut** (Duwende).
 
-Built around a Rayfield UI with Full AFK cycles, bench / roll / throw / pets automation, event helpers, and config save/load.
+Built around a Rayfield UI with Full AFK cycles, bench / roll / vendor / throw / pets automation, event helpers, rewards, and config save/load.
 
 | | |
 |---|---|
@@ -20,9 +20,10 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/choimintang/BalutHub/
 
 **Requirements**
 - Roblox executor with `HttpGet`
-- Optional: `readfile` / `writefile` / `isfile` / `delfile` for configs
+- Rayfield loads automatically (sirius.menu or GitHub fallback)
+- Optional: executor file API for configs (`readfile` / `writefile` / `isfile` / `delfile`)
 
-If the GitHub file is outdated, replace `source.lua` with the latest build from chat, then use the loadstring above.
+Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`BalutHub_Config`).
 
 ---
 
@@ -30,20 +31,25 @@ If the GitHub file is outdated, replace `source.lua` with the latest build from 
 
 | Tab | What it covers |
 |-----|----------------|
-| **AFK & Overview** | Full AFK loop, playtime claims, live status |
-| **Bench** | Train, 2x boost clicks, upgrade, shift unlock |
-| **Roll & Vendor** | Auto roll/buy, night vendor (one-time cash stock) |
-| **Throw** | Auto throw, skip anims, area power, day/night rarity rules |
-| **Pets** | Equip best, fuse-before-sell, sell by $/s |
-| **Extra** | Events, rewards, index, codes, QoL |
-| **Configs** | Save / load / delete / auto-load |
+| **Main** | Full AFK cycle timers, auto rebirth, lucky throw, live status |
+| **Bench** | Auto train, 2x clicks, upgrade, shift unlock |
+| **Roll** | Auto roll + buy (min rarity / target / all affordable), roll upgrade |
+| **Vendor** | Night vendor — one-time cash stock buys |
+| **Throw** | Auto throw, night mode, skip anims, day/night rarity filters, bench fallback |
+| **Pets** | Equip best, fuse, sell by value, protect mutated, cleanup |
+| **Events** | Santa presents, Christmas claims, Balut rain (Ulan), live events |
+| **Rewards** | Free gifts, daily, offline cash, playtime, index, group, code redeem |
+| **Settings** | Anti-AFK, disable shake, refresh data, unload |
 
 ---
 
 ## Feature overview
 
-### Full AFK
-Timed cycle: **Bench → Roll → Throw**. Night and live events can override the cycle. Playtime rewards claim only when tiers are ready (`GetPlaytimeRewardsStatus` → `ClaimPlaytimeReward`).
+### Main — Full AFK & Progression
+Timed cycle: **Bench → Roll → Throw** (configurable durations).  
+- **Full AFK Loop** drives the cycle  
+- **Auto Rebirth**  
+- **Lucky Throw** (keeps it on when charges exist)
 
 ### Bench
 - Walk to bar and train
@@ -53,66 +59,64 @@ Timed cycle: **Bench → Roll → Throw**. Night and live events can override th
 
 > Official **AutoClick** is a gamepass. This hub does **not** unlock passes; it uses the normal 2x button flow.
 
-### Roll & Night Vendor
-- Roll + buy with min rarity / specific balut / all affordable
-- Custom roll loop (no gamepass)
-- Night vendor: buy each stock **once**, cash only (no Robux-only items)
+### Roll
+- Auto roll + buy with modes: minimum rarity, specific balut, or all affordable
+- Optional roll upgrade
+- Custom loop (no gamepass required for the hub’s own roll logic)
 
-> Official **AutoRoll** is also gamepass-gated. Leave that toggle off unless you own it.
+> Official **AutoRoll** is gamepass-gated. Leave related toggles off unless you own it.
+
+### Vendor (Night)
+- Buys each cash stock item **once** per night session
+- Modes: min rarity / target balut / all affordable
+- Skips Robux-only items
 
 ### Throw
-- Auto throw with perfect timing hooks
-- **Skip throw animations / reveal** (separate toggle)
-- **Area power targeting** — set power for a zone so throws can reach that area’s pets
-- Day: throw selected rarity **and below**
-- Night: respects **reserve** (max rarity allowed); optional prefer-best within reserve
-- Fallback to bench when out of balut
+- Auto throw with timing hooks
+- **Skip Animations** (skip throw anim / reveal)
+- **Night Throw** + **Night Best** (prefer best within reserve)
+- **Day Min Rarity** — throw that rarity and below
+- **Reserve Rarity** — max rarity allowed at night (`None` = throw all)
+- **Bench Fallback** when out of balut
+- **Auto Return** after throw
 
 ### Pets
-- Auto equip best (interval slider)
-- **Fuse first**, then sell
-- Sell threshold in **$/s** (suffixes work: `5K`, `10M`, `1B`, `500Sp`, …)
-- Protect mutated pets, minimum keep rarity, max fuse rarity
+- **Auto Equip** best (interval slider)
+- **Auto Fuse** (max fuse rarity)
+- **Auto Sell** by max value (`$/s` style thresholds; suffixes like `5K`, `10M` work)
+- Protect mutated pets + minimum keep rarity
+- **Run Pet Cleanup** button
 
-### Extra
-- **Santa** present collection (proximity hold)
-- **Ulan Ng Balut** rain catch (`UlanGetDrops` → `UlanCatch(id)`)
-- **Free Gifts** spin when ready
-- Daily rewards · Offline earnings · Simbang Gabi
-- **Animal Index** claim (`ClaimAllAnimalRewards` / per-entry claim)
-- **Lucky Throw** keep-on when you have charges
-- Group rewards · Code redeem
-- Live events (UFO / Disco) · Auto rebirth
-- No shake · Anti-AFK · Unload
+### Events
+- **Santa Presents** (proximity collection)
+- **Event Rewards** / **Claim Christmas**
+- **Balut Rain** (Ulan Ng Balut catch)
+- **Live Events** (active world events)
 
-### Configs
-Saved as `BalutHub_Config.json` in the executor workspace.
+### Rewards
+- Free Gifts · Daily Rewards · Offline Cash · Playtime Rewards
+- Index Rewards · Group Rewards
+- Code redeem input
 
----
-
-## Area power (Index farming)
-
-Each zone has a minimum power in `ThrowConfig.AREA_POWER`. The hub can set `ThrowPowerChoice` before throws:
-
-1. Enable **Auto Throw**
-2. Enable **Auto Set Power for Target Area**
-3. Choose the area (or **Max Power**)
-4. Farm that zone; switch area when you’re done
-
-This aims distance for the zone. It does **not** grant pets or complete the Index for free — you still earn pets by throwing.
+### Settings
+- **Anti AFK**
+- **Disable Shake**
+- **Refresh Data** (rebuilds live lists from game configs)
+- **Unload Hub**
 
 ---
 
 ## Live game data
 
-Rarities, balut lists, and mutation order are built at runtime from:
+Rarities, balut lists, mutations, areas, and related tables are built at runtime from game modules such as:
 
 - `FoodConfig`
 - `AnimalsConfig`
 - `MutationsConfig`
-- `AreasConfig` / `ThrowConfig` (areas & power)
+- `AreasConfig` / `ThrowConfig`
+- `NightMarketConfig`, `AFKConfig`, `PlaytimeRewardsConfig`, etc.
 
-After a game update, **re-run the loadstring** so lists refresh. No hardcoded rarity/balut tables required for new items.
+After a game update, **re-run the loadstring** (or use **Refresh Data**) so lists refresh. No hardcoded rarity/balut tables are required for new items.
 
 ---
 
