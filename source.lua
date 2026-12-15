@@ -61,8 +61,9 @@ local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active")
 local Window = Rayfield:CreateWindow({
 	Name = "Balut Hub",
 	LoadingTitle = "Balut Hub",
-	LoadingSubtitle = "Paywall-Free Automation",
+	LoadingSubtitle = "Automation Suite",
 	Theme = "Ocean",
+	ToggleUIKeybind = "K",
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "BalutHub",
@@ -71,12 +72,15 @@ local Window = Rayfield:CreateWindow({
 })
 
 local Tabs = {
-	afk = Window:CreateTab("AFK & Overview"),
+	main = Window:CreateTab("Main"),
 	bench = Window:CreateTab("Bench"),
-	roll = Window:CreateTab("Roll & Vendor"),
+	roll = Window:CreateTab("Roll"),
+	vendor = Window:CreateTab("Vendor"),
 	throw = Window:CreateTab("Throw"),
 	pets = Window:CreateTab("Pets"),
-	extra = Window:CreateTab("Events & Extra"),
+	events = Window:CreateTab("Events"),
+	rewards = Window:CreateTab("Rewards"),
+	settings = Window:CreateTab("Settings"),
 }
 
 local State = {
@@ -284,14 +288,15 @@ do
 		}
 	end
 
-	Status.overview = createStatusParagraph(Tabs.afk, "Live Player & World Overview", "Cash: $0 | Lv 1 | Rebirths: 0 | Day")
-	Status.afk = createStatusParagraph(Tabs.afk, "AFK & Events Status", "Idle | Rebirths: 0 | AFK Claims: 0 | Anti-AFK: ON")
-	Status.bench = createStatusParagraph(Tabs.bench, "Bench & 2x Boost Telemetry", "Disabled | 0 XP/s | Upgrade: OFF")
-	Status.roll = createStatusParagraph(Tabs.roll, "Roll Station Status", "Disabled | Rolls: 0 | Bought: 0")
-	Status.vendor = createStatusParagraph(Tabs.roll, "Night Vendor Status", "Disabled | Bought: 0")
-	Status.throw = createStatusParagraph(Tabs.throw, "Throw Telemetry", "Disabled | Throws: 0")
-	Status.pet = createStatusParagraph(Tabs.pets, "Pet Manager Status", "Idle | Sold: 0 | Fused: 0")
-	Status.christmas = createStatusParagraph(Tabs.extra, "Christmas Event Status", "Idle | Presents: 0 | Rewards: 0")
+	local noopStatus = { Set = function() end }
+	Status.overview = createStatusParagraph(Tabs.main, "Live Status", "Cash: $0 | Lv 1 | Rebirths: 0 | Day | Mode: Idle")
+	Status.afk = noopStatus
+	Status.bench = noopStatus
+	Status.roll = noopStatus
+	Status.vendor = noopStatus
+	Status.throw = noopStatus
+	Status.pet = noopStatus
+	Status.christmas = noopStatus
 end
 
 local function isSignalLike(val)
@@ -397,12 +402,12 @@ local Data = {
 	MIN_BUY_BALUT_OPTIONS = {},
 	MIN_VENDOR_BALUT_OPTIONS = {},
 	MIN_DAY_THROW_BALUT_OPTIONS = {},
-	RESERVE_BALUT_OPTIONS = { "None (Throw All)" },
+	RESERVE_BALUT_OPTIONS = { "None" },
 	PET_RARITY_ORDER = table.clone(PET_CANONICAL_RARITIES),
 	PET_RARITY_RANK = {},
 	PET_RARITY_RANK_LOWER = {},
 	MAX_FUSE_PET_OPTIONS = {},
-	KEEP_PET_OPTIONS = { "None (Sell All Below $)" },
+	KEEP_PET_OPTIONS = { "None" },
 	MUTATION_ORDER = {},
 	SUFFIX_LIST = {
 		{ suffix = "Dd", mult = 1e39 },
@@ -462,7 +467,7 @@ local function rebuildBalutRarityTables()
 	table.clear(Data.MIN_DAY_THROW_BALUT_OPTIONS)
 	table.clear(Data.RESERVE_BALUT_OPTIONS)
 
-	table.insert(Data.RESERVE_BALUT_OPTIONS, "None (Throw All)")
+	table.insert(Data.RESERVE_BALUT_OPTIONS, "None")
 
 	for idx, rarityName in ipairs(Data.BALUT_RARITY_ORDER) do
 		Data.BALUT_RARITY_RANK[rarityName] = idx
@@ -500,7 +505,7 @@ local function rebuildPetRarityTables()
 	table.clear(Data.MAX_FUSE_PET_OPTIONS)
 	table.clear(Data.KEEP_PET_OPTIONS)
 
-	table.insert(Data.KEEP_PET_OPTIONS, "None (Sell All Below $)")
+	table.insert(Data.KEEP_PET_OPTIONS, "None")
 
 	for idx, rarityName in ipairs(Data.PET_RARITY_ORDER) do
 		Data.PET_RARITY_RANK[rarityName] = idx
@@ -3423,7 +3428,7 @@ function Fn.isBalutToolAllowed(tool)
 			return false
 		end
 	end
-	if State.reserveBalutRarity ~= "None (Throw All)" then
+	if State.reserveBalutRarity ~= "None" then
 		local reserveRank = Fn.getBalutRarityRank(State.reserveBalutRarity)
 		if info.rank >= reserveRank then
 			return false
@@ -3442,7 +3447,7 @@ function Fn.pickBestBalutTool()
 	local minRank = if enforceMin
 		then Fn.getBalutRarityRank(State.minDayThrowRarity)
 		else nil
-	local reserveRank = if State.reserveBalutRarity == "None (Throw All)"
+	local reserveRank = if State.reserveBalutRarity == "None"
 		then nil
 		else Fn.getBalutRarityRank(State.reserveBalutRarity)
 
@@ -4137,7 +4142,7 @@ function Fn.sellLowValuePets()
 		return
 	end
 
-	local keepRank = if State.minPetKeepRarity == "None (Sell All Below $)"
+	local keepRank = if State.minPetKeepRarity == "None"
 		then nil
 		else Fn.getPetRarityRank(State.minPetKeepRarity)
 
@@ -4446,10 +4451,10 @@ end
 do
 	restoreExecutorIdentity()
 
-	Tabs.afk:CreateSection("Full AFK Cycle (Bench -> Roll -> Throw)")
+	Tabs.main:CreateSection("AFK Cycle")
 
-	UI.controls.fullAfkToggle = Tabs.afk:CreateToggle({
-		Name = "Full AFK Loop (Bench -> Roll -> Throw)",
+	UI.controls.fullAfkToggle = Tabs.main:CreateToggle({
+		Name = "Full AFK Loop",
 		CurrentValue = false,
 		Flag = "FullAfkLoop",
 		Callback = function(enabled)
@@ -4463,8 +4468,8 @@ do
 		end,
 	})
 
-	UI.controls.benchDurationSlider = Tabs.afk:CreateSlider({
-		Name = "Bench Phase Duration",
+	UI.controls.benchDurationSlider = Tabs.main:CreateSlider({
+		Name = "Bench Duration",
 		Range = { 10, 600 },
 		Increment = 5,
 		Suffix = "s",
@@ -4475,8 +4480,8 @@ do
 		end,
 	})
 
-	UI.controls.rollDurationSlider = Tabs.afk:CreateSlider({
-		Name = "Roll Phase Duration",
+	UI.controls.rollDurationSlider = Tabs.main:CreateSlider({
+		Name = "Roll Duration",
 		Range = { 5, 300 },
 		Increment = 5,
 		Suffix = "s",
@@ -4487,8 +4492,8 @@ do
 		end,
 	})
 
-	UI.controls.throwDurationSlider = Tabs.afk:CreateSlider({
-		Name = "Throw Phase Duration",
+	UI.controls.throwDurationSlider = Tabs.main:CreateSlider({
+		Name = "Throw Duration",
 		Range = { 5, 300 },
 		Increment = 5,
 		Suffix = "s",
@@ -4499,19 +4504,9 @@ do
 		end,
 	})
 
-	Tabs.afk:CreateSection("Rewards & Safety")
+	Tabs.main:CreateSection("Progression")
 
-	UI.controls.autoClaimAfkRewardsToggle = Tabs.afk:CreateToggle({
-		Name = "Auto Claim Playtime / AFK Rewards",
-		CurrentValue = false,
-		Flag = "AutoClaimAfkRewards",
-		Callback = function(enabled)
-			State.autoClaimAfkRewardsEnabled = enabled
-			Fn.updateAfkStatus()
-		end,
-	})
-
-	UI.controls.autoRebirthToggle = Tabs.afk:CreateToggle({
+	UI.controls.autoRebirthToggle = Tabs.main:CreateToggle({
 		Name = "Auto Rebirth",
 		CurrentValue = false,
 		Flag = "AutoRebirth",
@@ -4521,30 +4516,22 @@ do
 		end,
 	})
 
-	UI.controls.antiAfkToggle = Tabs.afk:CreateToggle({
-		Name = "Anti-AFK (Prevent Idle Kick)",
-		CurrentValue = true,
-		Flag = "AntiAfk",
+	UI.controls.autoLuckyThrowToggle = Tabs.main:CreateToggle({
+		Name = "Lucky Throw",
+		CurrentValue = false,
+		Flag = "AutoLuckyThrow",
 		Callback = function(enabled)
-			State.antiAfkEnabled = enabled
-			Fn.updateAfkStatus()
+			State.autoLuckyThrowEnabled = enabled
+			if enabled then
+				Fn.ensureLuckyThrowOn()
+			end
 		end,
 	})
 
-	UI.controls.noLevelUpShakeToggle = Tabs.afk:CreateToggle({
-		Name = "Disable Level-Up & Throw Shake",
-		CurrentValue = true,
-		Flag = "NoLevelUpShake",
-		Callback = function(enabled)
-			State.noLevelUpShakeEnabled = enabled
-			Fn.syncNoShakeEffects()
-		end,
-	})
-
-	Tabs.bench:CreateSection("Bench Automation & QoL")
+	Tabs.bench:CreateSection("Bench Training")
 
 	UI.controls.autoBenchPressToggle = Tabs.bench:CreateToggle({
-		Name = "Auto Bench Press + Auto 2x",
+		Name = "Auto Bench",
 		CurrentValue = false,
 		Flag = "AutoBenchPress",
 		Callback = function(enabled)
@@ -4559,7 +4546,7 @@ do
 	})
 
 	UI.controls.autoUpgradeBenchToggle = Tabs.bench:CreateToggle({
-		Name = "Auto Upgrade Bench",
+		Name = "Auto Upgrade",
 		CurrentValue = false,
 		Flag = "AutoUpgradeBench",
 		Callback = function(enabled)
@@ -4569,7 +4556,7 @@ do
 	})
 
 	UI.controls.unlockBenchShiftToggle = Tabs.bench:CreateToggle({
-		Name = "Unlock Shift-Lock on Bench",
+		Name = "Unlock Shift",
 		CurrentValue = true,
 		Flag = "UnlockBenchShift",
 		Callback = function(enabled)
@@ -4580,10 +4567,23 @@ do
 		end,
 	})
 
-	Tabs.roll:CreateSection("Balut Roll Station")
+	Tabs.roll:CreateSection("Balut Roll")
+
+	UI.controls.autoRollBuyToggle = Tabs.roll:CreateToggle({
+		Name = "Auto Roll",
+		CurrentValue = false,
+		Flag = "AutoRollBuy",
+		Callback = function(enabled)
+			State.autoRollBuyEnabled = enabled
+			State.pendingRollLabel = nil
+			Fn.updateOverviewStatus()
+			Fn.updateRollStatus()
+			Fn.updateBenchStatus()
+		end,
+	})
 
 	UI.dropdowns.rollBuyModeDropdown = Tabs.roll:CreateDropdown({
-		Name = "Buy Filter Mode",
+		Name = "Buy Mode",
 		Options = { "Minimum Rarity", "Specific Balut", "All Affordable" },
 		CurrentOption = { "Minimum Rarity" },
 		MultipleOptions = false,
@@ -4597,21 +4597,21 @@ do
 	})
 
 	UI.dropdowns.minBuyRarityDropdown = Tabs.roll:CreateDropdown({
-	Name = "Roll Minimum Balut Rarity",
-	Options = Data.MIN_BUY_BALUT_OPTIONS,
-	CurrentOption = { "Rare" },
-	MultipleOptions = false,
-	Flag = "MinBuyRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.minBuyRarity = selected
-		end
-	end,
-    })
+		Name = "Min Rarity",
+		Options = Data.MIN_BUY_BALUT_OPTIONS,
+		CurrentOption = { "Rare" },
+		MultipleOptions = false,
+		Flag = "MinBuyRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minBuyRarity = selected
+			end
+		end,
+	})
 
 	UI.dropdowns.targetBalutDropdown = Tabs.roll:CreateDropdown({
-		Name = "Specific Balut to Buy",
+		Name = "Target Balut",
 		Options = Data.buyableBalutNames,
 		CurrentOption = { Data.buyableBalutNames[1] or "Balut" },
 		MultipleOptions = false,
@@ -4624,21 +4624,8 @@ do
 		end,
 	})
 
-	UI.controls.autoRollBuyToggle = Tabs.roll:CreateToggle({
-		Name = "Auto Roll & Buy Balut",
-		CurrentValue = false,
-		Flag = "AutoRollBuy",
-		Callback = function(enabled)
-			State.autoRollBuyEnabled = enabled
-			State.pendingRollLabel = nil
-			Fn.updateOverviewStatus()
-			Fn.updateRollStatus()
-			Fn.updateBenchStatus()
-		end,
-	})
-
 	UI.controls.autoUpgradeRollToggle = Tabs.roll:CreateToggle({
-		Name = "Auto Upgrade Roll Stats",
+		Name = "Auto Upgrade",
 		CurrentValue = false,
 		Flag = "AutoUpgradeRoll",
 		Callback = function(enabled)
@@ -4647,52 +4634,10 @@ do
 		end,
 	})
 
-	Tabs.roll:CreateSection("Night Vendor (Once Per Stock)")
+	Tabs.vendor:CreateSection("Night Vendor")
 
-	UI.dropdowns.vendorBuyModeDropdown = Tabs.roll:CreateDropdown({
-		Name = "Night Vendor Buy Mode",
-		Options = { "All Affordable", "Minimum Rarity", "Specific Balut" },
-		CurrentOption = { "All Affordable" },
-		MultipleOptions = false,
-		Flag = "VendorBuyMode",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.vendorBuyMode = selected
-			end
-		end,
-	})
-
-	UI.dropdowns.minVendorRarityDropdown = Tabs.roll:CreateDropdown({
-	Name = "Night Vendor Minimum Balut Rarity",
-	Options = Data.MIN_VENDOR_BALUT_OPTIONS,
-	CurrentOption = { "Rare" },
-	MultipleOptions = false,
-	Flag = "MinVendorRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.minVendorRarity = selected
-		end
-	end,
-    })
-
-	UI.dropdowns.targetVendorBalutDropdown = Tabs.roll:CreateDropdown({
-		Name = "Night Vendor Specific Balut",
-		Options = Data.vendorBalutNames,
-		CurrentOption = { Data.vendorBalutNames[1] or "Admin Balut" },
-		MultipleOptions = false,
-		Flag = "TargetVendorBalut",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.targetVendorBalutName = selected
-			end
-		end,
-	})
-
-	UI.controls.autoBuyVendorToggle = Tabs.roll:CreateToggle({
-		Name = "Auto Buy Night Vendor",
+	UI.controls.autoBuyVendorToggle = Tabs.vendor:CreateToggle({
+		Name = "Auto Vendor",
 		CurrentValue = false,
 		Flag = "AutoBuyVendor",
 		Callback = function(enabled)
@@ -4708,6 +4653,48 @@ do
 			Fn.updateBenchStatus()
 			Fn.updateRollStatus()
 			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.dropdowns.vendorBuyModeDropdown = Tabs.vendor:CreateDropdown({
+		Name = "Buy Mode",
+		Options = { "All Affordable", "Minimum Rarity", "Specific Balut" },
+		CurrentOption = { "All Affordable" },
+		MultipleOptions = false,
+		Flag = "VendorBuyMode",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.vendorBuyMode = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.minVendorRarityDropdown = Tabs.vendor:CreateDropdown({
+		Name = "Min Rarity",
+		Options = Data.MIN_VENDOR_BALUT_OPTIONS,
+		CurrentOption = { "Rare" },
+		MultipleOptions = false,
+		Flag = "MinVendorRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minVendorRarity = selected
+			end
+		end,
+	})
+
+	UI.dropdowns.targetVendorBalutDropdown = Tabs.vendor:CreateDropdown({
+		Name = "Target Balut",
+		Options = Data.vendorBalutNames,
+		CurrentOption = { Data.vendorBalutNames[1] or "Admin Balut" },
+		MultipleOptions = false,
+		Flag = "TargetVendorBalut",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.targetVendorBalutName = selected
+			end
 		end,
 	})
 
@@ -4729,31 +4716,8 @@ do
 		end,
 	})
 
-	UI.controls.skipThrowToggle = Tabs.throw:CreateToggle({
-		Name = "True Skip Throw Animations & Reveal",
-		CurrentValue = false,
-		Flag = "SkipThrow",
-		Callback = function(enabled)
-			State.skipThrowEnabled = enabled
-			Fn.syncSkipSetting()
-			if enabled then
-				Fn.stopThrowAnimations()
-			end
-			Fn.updateThrowStatus()
-		end,
-	})
-
-	UI.controls.autoGoBackToggle = Tabs.throw:CreateToggle({
-		Name = "Auto Go Back After Throw",
-		CurrentValue = true,
-		Flag = "AutoGoBack",
-		Callback = function(enabled)
-			State.autoGoBackEnabled = enabled
-		end,
-	})
-
 	UI.controls.autoThrowAtNightToggle = Tabs.throw:CreateToggle({
-		Name = "Auto Throw at Night (After Vendor)",
+		Name = "Night Throw",
 		CurrentValue = false,
 		Flag = "AutoThrowAtNight",
 		Callback = function(enabled)
@@ -4768,10 +4732,33 @@ do
 		end,
 	})
 
-	Tabs.throw:CreateSection("Balut Day / Night Rarity Filter")
+	UI.controls.skipThrowToggle = Tabs.throw:CreateToggle({
+		Name = "Skip Animations",
+		CurrentValue = false,
+		Flag = "SkipThrow",
+		Callback = function(enabled)
+			State.skipThrowEnabled = enabled
+			Fn.syncSkipSetting()
+			if enabled then
+				Fn.stopThrowAnimations()
+			end
+			Fn.updateThrowStatus()
+		end,
+	})
+
+	UI.controls.autoGoBackToggle = Tabs.throw:CreateToggle({
+		Name = "Auto Return",
+		CurrentValue = true,
+		Flag = "AutoGoBack",
+		Callback = function(enabled)
+			State.autoGoBackEnabled = enabled
+		end,
+	})
+
+	Tabs.throw:CreateSection("Throw Filters")
 
 	UI.controls.throwBestAtNightToggle = Tabs.throw:CreateToggle({
-		Name = "Throw Best Available Balut at Night",
+		Name = "Night Best",
 		CurrentValue = true,
 		Flag = "ThrowBestAtNight",
 		Callback = function(enabled)
@@ -4781,37 +4768,35 @@ do
 	})
 
 	UI.dropdowns.minDayThrowRarityDropdown = Tabs.throw:CreateDropdown({
-	Name = "Minimum Balut Rarity to Throw (Day)",
-	Options = Data.MIN_DAY_THROW_BALUT_OPTIONS,
-	CurrentOption = { "Common" },
-	MultipleOptions = false,
-	Flag = "MinDayThrowRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.minDayThrowRarity = selected
-		end
-	end,
-    })
-
-	Tabs.throw:CreateSection("Balut Safeguards")
+		Name = "Day Min Rarity",
+		Options = Data.MIN_DAY_THROW_BALUT_OPTIONS,
+		CurrentOption = { "Common" },
+		MultipleOptions = false,
+		Flag = "MinDayThrowRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minDayThrowRarity = selected
+			end
+		end,
+	})
 
 	UI.dropdowns.reserveBalutDropdown = Tabs.throw:CreateDropdown({
-	Name = "Reserve Balut Rarity & Above",
-	Options = Data.RESERVE_BALUT_OPTIONS,
-	CurrentOption = { "None (Throw All)" },
-	MultipleOptions = false,
-	Flag = "ReserveBalutRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.reserveBalutRarity = selected
-		end
-	end,
-    })
+		Name = "Reserve Rarity",
+		Options = Data.RESERVE_BALUT_OPTIONS,
+		CurrentOption = { "None" },
+		MultipleOptions = false,
+		Flag = "ReserveBalutRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.reserveBalutRarity = selected
+			end
+		end,
+	})
 
 	UI.controls.fallbackBenchToggle = Tabs.throw:CreateToggle({
-		Name = "Train on Bench When Out of Balut",
+		Name = "Bench Fallback",
 		CurrentValue = true,
 		Flag = "FallbackBenchWhenNoBalut",
 		Callback = function(enabled)
@@ -4820,10 +4805,10 @@ do
 		end,
 	})
 
-	Tabs.pets:CreateSection("Smart Auto Equip")
+	Tabs.pets:CreateSection("Auto Equip")
 
 	UI.controls.autoEquipBestPetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Equip Best Pets",
+		Name = "Auto Equip",
 		CurrentValue = false,
 		Flag = "AutoEquipBestPets",
 		Callback = function(enabled)
@@ -4838,7 +4823,7 @@ do
 	})
 
 	UI.controls.autoEquipIntervalSlider = Tabs.pets:CreateSlider({
-		Name = "Auto Equip Check Interval",
+		Name = "Equip Interval",
 		Range = { 5, 120 },
 		Increment = 5,
 		Suffix = "s",
@@ -4850,24 +4835,10 @@ do
 		end,
 	})
 
-	Tabs.pets:CreateSection("Auto Fuse (Pet Rarity)")
-
-	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
-	Name = "Max Pet Rarity to Fuse",
-	Options = Data.MAX_FUSE_PET_OPTIONS,
-	CurrentOption = { "Legendary" },
-	MultipleOptions = false,
-	Flag = "MaxFuseRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.maxFuseRarity = selected
-		end
-	end,
-    })
+	Tabs.pets:CreateSection("Auto Fuse")
 
 	UI.controls.autoFusePetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Fuse Duplicate Pets",
+		Name = "Auto Fuse",
 		CurrentValue = false,
 		Flag = "AutoFusePets",
 		Callback = function(enabled)
@@ -4877,12 +4848,37 @@ do
 		end,
 	})
 
-	Tabs.pets:CreateSection("Auto Sell & Pet Safeguards")
+	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
+		Name = "Max Fuse Rarity",
+		Options = Data.MAX_FUSE_PET_OPTIONS,
+		CurrentOption = { "Legendary" },
+		MultipleOptions = false,
+		Flag = "MaxFuseRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.maxFuseRarity = selected
+			end
+		end,
+	})
+
+	Tabs.pets:CreateSection("Auto Sell")
+
+	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
+		Name = "Auto Sell",
+		CurrentValue = false,
+		Flag = "AutoSellPets",
+		Callback = function(enabled)
+			State.autoSellPetsEnabled = enabled
+			Timers.sellPets = 0
+			Fn.updatePetStatus(if enabled then "Scanning sell..." else "Idle")
+		end,
+	})
 
 	UI.controls.maxPetSellInput = Tabs.pets:CreateInput({
-		Name = "Max $/s to Sell (5K / 10M / 500Sp) or % (25%)",
+		Name = "Max Sell Value",
 		CurrentValue = "5000",
-		PlaceholderText = "e.g. 5K, 10M, 500Sp or 25%",
+		PlaceholderText = "5K, 10M, 25%",
 		RemoveTextAfterFocusLost = false,
 		Flag = "MaxPetSellValue",
 		Callback = function(text)
@@ -4895,8 +4891,22 @@ do
 		end,
 	})
 
+	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
+		Name = "Min Keep Rarity",
+		Options = Data.KEEP_PET_OPTIONS,
+		CurrentOption = { "Mythic" },
+		MultipleOptions = false,
+		Flag = "MinPetKeepRarity",
+		Callback = function(opt)
+			local selected = if typeof(opt) == "table" then opt[1] else opt
+			if typeof(selected) == "string" then
+				State.minPetKeepRarity = selected
+			end
+		end,
+	})
+
 	UI.controls.protectMutatedToggle = Tabs.pets:CreateToggle({
-		Name = "Protect Mutated Pets",
+		Name = "Protect Mutated",
 		CurrentValue = true,
 		Flag = "ProtectMutatedPets",
 		Callback = function(enabled)
@@ -4904,33 +4914,8 @@ do
 		end,
 	})
 
-	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
-	Name = "Minimum Pet Rarity to Keep",
-	Options = Data.KEEP_PET_OPTIONS,
-	CurrentOption = { "Mythic" },
-	MultipleOptions = false,
-	Flag = "MinPetKeepRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.minPetKeepRarity = selected
-		end
-	end,
-    })
-
-	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Sell Pets <= Max $/s",
-		CurrentValue = false,
-		Flag = "AutoSellPets",
-		Callback = function(enabled)
-			State.autoSellPetsEnabled = enabled
-			Timers.sellPets = 0
-			Fn.updatePetStatus(if enabled then "Scanning sell..." else "Idle")
-		end,
-	})
-
 	Tabs.pets:CreateButton({
-		Name = "Run Fuse & Sell Now",
+		Name = "Run Pet Cleanup",
 		Callback = function()
 			task.spawn(function()
 				restoreExecutorIdentity()
@@ -4948,10 +4933,10 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateSection("Christmas & Santa Event")
+	Tabs.events:CreateSection("Christmas Event")
 
-	UI.controls.autoChristmasWorldToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Collect Christmas Presents & Carolers (Walk)",
+	UI.controls.autoChristmasWorldToggle = Tabs.events:CreateToggle({
+		Name = "Santa Presents",
 		CurrentValue = false,
 		Flag = "AutoChristmasWorld",
 		Callback = function(enabled)
@@ -4966,8 +4951,8 @@ do
 		end,
 	})
 
-	UI.controls.autoChristmasClaimsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Simbang Gabi & Aguinaldo Rewards",
+	UI.controls.autoChristmasClaimsToggle = Tabs.events:CreateToggle({
+		Name = "Event Rewards",
 		CurrentValue = false,
 		Flag = "AutoChristmasClaims",
 		Callback = function(enabled)
@@ -4981,8 +4966,8 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateButton({
-		Name = "Claim All Christmas Rewards Now",
+	Tabs.events:CreateButton({
+		Name = "Claim Christmas",
 		Callback = function()
 			task.spawn(function()
 				restoreExecutorIdentity()
@@ -4992,10 +4977,10 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateSection("Balut Rain & Live Events")
+	Tabs.events:CreateSection("World Events")
 
-	UI.controls.autoUlanCatchToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Catch Balut Rain (Ulan)",
+	UI.controls.autoUlanCatchToggle = Tabs.events:CreateToggle({
+		Name = "Balut Rain",
 		CurrentValue = false,
 		Flag = "AutoUlanCatch",
 		Callback = function(enabled)
@@ -5003,8 +4988,8 @@ do
 		end,
 	})
 
-	UI.controls.autoLiveEventsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Farm Live Events (UFO & Disco)",
+	UI.controls.autoLiveEventsToggle = Tabs.events:CreateToggle({
+		Name = "Live Events",
 		CurrentValue = false,
 		Flag = "AutoLiveEvents",
 		Callback = function(enabled)
@@ -5018,10 +5003,10 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateSection("Daily · Free Gifts · Index · Group")
+	Tabs.rewards:CreateSection("Claimables")
 
-	UI.controls.autoFreeGiftsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Spin Free Gifts",
+	UI.controls.autoFreeGiftsToggle = Tabs.rewards:CreateToggle({
+		Name = "Free Gifts",
 		CurrentValue = false,
 		Flag = "AutoFreeGifts",
 		Callback = function(enabled)
@@ -5029,8 +5014,8 @@ do
 		end,
 	})
 
-	UI.controls.autoDailyRewardsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Daily Rewards",
+	UI.controls.autoDailyRewardsToggle = Tabs.rewards:CreateToggle({
+		Name = "Daily Rewards",
 		CurrentValue = false,
 		Flag = "AutoDailyRewards",
 		Callback = function(enabled)
@@ -5038,8 +5023,8 @@ do
 		end,
 	})
 
-	UI.controls.autoOfflineEarningsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Offline Earnings",
+	UI.controls.autoOfflineEarningsToggle = Tabs.rewards:CreateToggle({
+		Name = "Offline Cash",
 		CurrentValue = false,
 		Flag = "AutoOfflineEarnings",
 		Callback = function(enabled)
@@ -5047,8 +5032,18 @@ do
 		end,
 	})
 
-	UI.controls.autoIndexClaimToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Animal Index Rewards",
+	UI.controls.autoClaimAfkRewardsToggle = Tabs.rewards:CreateToggle({
+		Name = "Playtime Rewards",
+		CurrentValue = false,
+		Flag = "AutoClaimAfkRewards",
+		Callback = function(enabled)
+			State.autoClaimAfkRewardsEnabled = enabled
+			Fn.updateAfkStatus()
+		end,
+	})
+
+	UI.controls.autoIndexClaimToggle = Tabs.rewards:CreateToggle({
+		Name = "Index Rewards",
 		CurrentValue = false,
 		Flag = "AutoIndexClaim",
 		Callback = function(enabled)
@@ -5056,20 +5051,10 @@ do
 		end,
 	})
 
-	UI.controls.autoLuckyThrowToggle = Tabs.extra:CreateToggle({
-		Name = "Keep Lucky Throw ON",
-		CurrentValue = false,
-		Flag = "AutoLuckyThrow",
-		Callback = function(enabled)
-			State.autoLuckyThrowEnabled = enabled
-			if enabled then
-				Fn.ensureLuckyThrowOn()
-			end
-		end,
-	})
+	Tabs.rewards:CreateSection("Group & Codes")
 
-	UI.controls.autoGroupRewardsToggle = Tabs.extra:CreateToggle({
-		Name = "Auto Claim Group Rewards",
+	UI.controls.autoGroupRewardsToggle = Tabs.rewards:CreateToggle({
+		Name = "Group Rewards",
 		CurrentValue = false,
 		Flag = "AutoGroupRewards",
 		Callback = function(enabled)
@@ -5077,12 +5062,11 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateSection("Codes & System")
-
-	UI.controls.codeInput = Tabs.extra:CreateInput({
+	UI.controls.codeInput = Tabs.rewards:CreateInput({
 		Name = "Redeem Code",
-		PlaceholderText = "ENTER CODE",
+		PlaceholderText = "Enter code",
 		RemoveTextAfterFocusLost = false,
+		Flag = "RedeemCodeInput",
 		Callback = function(text)
 			local code = string.gsub(text or "", "^%s*(.-)%s*$", "%1")
 			if code == "" then
@@ -5093,16 +5077,40 @@ do
 		end,
 	})
 
-	Tabs.extra:CreateButton({
-		Name = "Refresh Live Game Data",
+	Tabs.settings:CreateSection("Safety & Visuals")
+
+	UI.controls.antiAfkToggle = Tabs.settings:CreateToggle({
+		Name = "Anti AFK",
+		CurrentValue = true,
+		Flag = "AntiAfk",
+		Callback = function(enabled)
+			State.antiAfkEnabled = enabled
+			Fn.updateAfkStatus()
+		end,
+	})
+
+	UI.controls.noLevelUpShakeToggle = Tabs.settings:CreateToggle({
+		Name = "Disable Shake",
+		CurrentValue = true,
+		Flag = "NoLevelUpShake",
+		Callback = function(enabled)
+			State.noLevelUpShakeEnabled = enabled
+			Fn.syncNoShakeEffects()
+		end,
+	})
+
+	Tabs.settings:CreateSection("Script Controls")
+
+	Tabs.settings:CreateButton({
+		Name = "Refresh Data",
 		Callback = function()
 			syncGameData()
 			notify("Balut Hub", string.format("Synced %d balut rarities | %d pet rarities", #Data.BALUT_RARITY_ORDER, #Data.PET_RARITY_ORDER), 2.5)
 		end,
 	})
 
-	Tabs.extra:CreateButton({
-		Name = "Unload Balut Hub",
+	Tabs.settings:CreateButton({
+		Name = "Unload Hub",
 		Callback = cleanup,
 	})
 end
