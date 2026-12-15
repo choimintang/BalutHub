@@ -348,10 +348,12 @@ local BALUT_CANONICAL_RARITIES = {
 	"Legendary",
 	"Mythic",
 	"Divine",
+	"Cosmic",
 	"Secret",
+	"Eternal",
+	"Limited",
 	"Admin",
 	"Event",
-	"Limited",
 }
 
 local PET_CANONICAL_RARITIES = {
@@ -363,8 +365,11 @@ local PET_CANONICAL_RARITIES = {
 	"Mythic",
 	"Divine",
 	"Cosmic",
-	"Eternal",
 	"Secret",
+	"Eternal",
+	"Celestial",
+	"Transcendent",
+	"Infinity",
 	"Limited",
 }
 
@@ -386,13 +391,17 @@ local Data = {
 	SELL_MAX_DISTANCE = 30,
 	SELL_STATION_RANGE = 8,
 	SELL_BATCH_SIZE = 100,
-	BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
+    BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
 	BALUT_RARITY_RANK = {},
 	BALUT_RARITY_RANK_LOWER = {},
+	MIN_BUY_BALUT_OPTIONS = {},
+	MIN_VENDOR_BALUT_OPTIONS = {},
+	MIN_DAY_THROW_BALUT_OPTIONS = {},
 	RESERVE_BALUT_OPTIONS = { "None (Throw All)" },
 	PET_RARITY_ORDER = table.clone(PET_CANONICAL_RARITIES),
 	PET_RARITY_RANK = {},
 	PET_RARITY_RANK_LOWER = {},
+	MAX_FUSE_PET_OPTIONS = {},
 	KEEP_PET_OPTIONS = { "None (Sell All Below $)" },
 	MUTATION_ORDER = {},
 	SUFFIX_LIST = {
@@ -458,6 +467,46 @@ local function rebuildBalutRarityTables()
 	end
 end
 
+local function rebuildBalutRarityTables()
+	local canonicalIdx = {}
+	for i, r in ipairs(BALUT_CANONICAL_RARITIES) do
+		canonicalIdx[string.lower(r)] = i
+	end
+
+	table.sort(Data.BALUT_RARITY_ORDER, function(a, b)
+		local ia = canonicalIdx[string.lower(a)]
+		local ib = canonicalIdx[string.lower(b)]
+		if ia and ib then
+			return ia < ib
+		end
+		if ia then
+			return true
+		end
+		if ib then
+			return false
+		end
+		return a < b
+	end)
+
+	table.clear(Data.BALUT_RARITY_RANK)
+	table.clear(Data.BALUT_RARITY_RANK_LOWER)
+	table.clear(Data.MIN_BUY_BALUT_OPTIONS)
+	table.clear(Data.MIN_VENDOR_BALUT_OPTIONS)
+	table.clear(Data.MIN_DAY_THROW_BALUT_OPTIONS)
+	table.clear(Data.RESERVE_BALUT_OPTIONS)
+
+	table.insert(Data.RESERVE_BALUT_OPTIONS, "None (Throw All)")
+
+	for idx, rarityName in ipairs(Data.BALUT_RARITY_ORDER) do
+		Data.BALUT_RARITY_RANK[rarityName] = idx
+		Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		table.insert(Data.MIN_BUY_BALUT_OPTIONS, rarityName)
+		table.insert(Data.MIN_VENDOR_BALUT_OPTIONS, rarityName)
+		table.insert(Data.MIN_DAY_THROW_BALUT_OPTIONS, rarityName)
+		table.insert(Data.RESERVE_BALUT_OPTIONS, rarityName)
+	end
+end
+
 local function rebuildPetRarityTables()
 	local canonicalIdx = {}
 	for i, r in ipairs(PET_CANONICAL_RARITIES) do
@@ -481,12 +530,15 @@ local function rebuildPetRarityTables()
 
 	table.clear(Data.PET_RARITY_RANK)
 	table.clear(Data.PET_RARITY_RANK_LOWER)
+	table.clear(Data.MAX_FUSE_PET_OPTIONS)
 	table.clear(Data.KEEP_PET_OPTIONS)
+
 	table.insert(Data.KEEP_PET_OPTIONS, "None (Sell All Below $)")
 
 	for idx, rarityName in ipairs(Data.PET_RARITY_ORDER) do
 		Data.PET_RARITY_RANK[rarityName] = idx
 		Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		table.insert(Data.MAX_FUSE_PET_OPTIONS, rarityName)
 		table.insert(Data.KEEP_PET_OPTIONS, rarityName)
 	end
 end
@@ -819,24 +871,26 @@ local function parseConfigTable(modName, cfg)
 end
 
 local function refreshDropdownOptions()
-	restoreExecutorIdentity()
-	local map = {
-		{ drop = UI.dropdowns.minBuyRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
-		{ drop = UI.dropdowns.targetBalutDropdown, opts = Data.buyableBalutNames },
-		{ drop = UI.dropdowns.minVendorRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
-		{ drop = UI.dropdowns.targetVendorBalutDropdown, opts = Data.vendorBalutNames },
-		{ drop = UI.dropdowns.minDayThrowRarityDropdown, opts = Data.BALUT_RARITY_ORDER },
-		{ drop = UI.dropdowns.reserveBalutRarityDropdown, opts = Data.RESERVE_BALUT_OPTIONS },
-		{ drop = UI.dropdowns.maxFuseRarityDropdown, opts = Data.PET_RARITY_ORDER },
-		{ drop = UI.dropdowns.minPetKeepRarityDropdown, opts = Data.KEEP_PET_OPTIONS },
-	}
-	for _, entry in ipairs(map) do
-		if entry.drop and typeof(entry.drop.Refresh) == "function" then
-			pcall(function()
-				entry.drop:Refresh(entry.opts)
-			end)
+	pcall(function()
+		if UI.dropdowns.minBuyRarityDropdown and UI.dropdowns.minBuyRarityDropdown.Refresh then
+			UI.dropdowns.minBuyRarityDropdown:Refresh(Data.MIN_BUY_BALUT_OPTIONS, true)
 		end
-	end
+		if UI.dropdowns.minVendorRarityDropdown and UI.dropdowns.minVendorRarityDropdown.Refresh then
+			UI.dropdowns.minVendorRarityDropdown:Refresh(Data.MIN_VENDOR_BALUT_OPTIONS, true)
+		end
+		if UI.dropdowns.minDayThrowRarityDropdown and UI.dropdowns.minDayThrowRarityDropdown.Refresh then
+			UI.dropdowns.minDayThrowRarityDropdown:Refresh(Data.MIN_DAY_THROW_BALUT_OPTIONS, true)
+		end
+		if UI.dropdowns.reserveBalutDropdown and UI.dropdowns.reserveBalutDropdown.Refresh then
+			UI.dropdowns.reserveBalutDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
+		end
+		if UI.dropdowns.maxFuseRarityDropdown and UI.dropdowns.maxFuseRarityDropdown.Refresh then
+			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.MAX_FUSE_PET_OPTIONS, true)
+		end
+		if UI.dropdowns.minPetKeepRarityDropdown and UI.dropdowns.minPetKeepRarityDropdown.Refresh then
+			UI.dropdowns.minPetKeepRarityDropdown:Refresh(Data.KEEP_PET_OPTIONS, true)
+		end
+	end)
 end
 
 local Fn = {}
@@ -4577,18 +4631,18 @@ do
 	})
 
 	UI.dropdowns.minBuyRarityDropdown = Tabs.roll:CreateDropdown({
-		Name = "Minimum Balut Rarity to Buy",
-		Options = Data.BALUT_RARITY_ORDER,
-		CurrentOption = { "Rare" },
-		MultipleOptions = false,
-		Flag = "MinBuyRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.minBuyRarity = selected
-			end
-		end,
-	})
+	Name = "Roll Minimum Balut Rarity",
+	Options = Data.MIN_BUY_BALUT_OPTIONS,
+	CurrentOption = { "Rare" },
+	MultipleOptions = false,
+	Flag = "MinBuyRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.minBuyRarity = selected
+		end
+	end,
+    })
 
 	UI.dropdowns.targetBalutDropdown = Tabs.roll:CreateDropdown({
 		Name = "Specific Balut to Buy",
@@ -4644,18 +4698,18 @@ do
 	})
 
 	UI.dropdowns.minVendorRarityDropdown = Tabs.roll:CreateDropdown({
-		Name = "Night Vendor Minimum Balut Rarity",
-		Options = Data.BALUT_RARITY_ORDER,
-		CurrentOption = { "Rare" },
-		MultipleOptions = false,
-		Flag = "MinVendorRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.minVendorRarity = selected
-			end
-		end,
-	})
+	Name = "Night Vendor Minimum Balut Rarity",
+	Options = Data.MIN_VENDOR_BALUT_OPTIONS,
+	CurrentOption = { "Rare" },
+	MultipleOptions = false,
+	Flag = "MinVendorRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.minVendorRarity = selected
+		end
+	end,
+    })
 
 	UI.dropdowns.targetVendorBalutDropdown = Tabs.roll:CreateDropdown({
 		Name = "Night Vendor Specific Balut",
@@ -4761,35 +4815,34 @@ do
 	})
 
 	UI.dropdowns.minDayThrowRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Minimum Balut Rarity to Throw (Day)",
-		Options = Data.BALUT_RARITY_ORDER,
-		CurrentOption = { "Common" },
-		MultipleOptions = false,
-		Flag = "MinDayThrowRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.minDayThrowRarity = selected
-				Fn.updateThrowStatus()
-			end
-		end,
-	})
+	Name = "Minimum Balut Rarity to Throw (Day)",
+	Options = Data.MIN_DAY_THROW_BALUT_OPTIONS,
+	CurrentOption = { "Common" },
+	MultipleOptions = false,
+	Flag = "MinDayThrowRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.minDayThrowRarity = selected
+		end
+	end,
+    })
 
 	Tabs.throw:CreateSection("Balut Safeguards")
 
-	UI.dropdowns.reserveBalutRarityDropdown = Tabs.throw:CreateDropdown({
-		Name = "Reserve Balut Rarity & Above (Never Throw)",
-		Options = Data.RESERVE_BALUT_OPTIONS,
-		CurrentOption = { "None (Throw All)" },
-		MultipleOptions = false,
-		Flag = "ReserveBalutRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.reserveBalutRarity = selected
-			end
-		end,
-	})
+	UI.dropdowns.reserveBalutDropdown = Tabs.throw:CreateDropdown({
+	Name = "Reserve Balut Rarity & Above",
+	Options = Data.RESERVE_BALUT_OPTIONS,
+	CurrentOption = { "None (Throw All)" },
+	MultipleOptions = false,
+	Flag = "ReserveBalutRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.reserveBalutRarity = selected
+		end
+	end,
+    })
 
 	UI.controls.fallbackBenchToggle = Tabs.throw:CreateToggle({
 		Name = "Train on Bench When Out of Balut",
@@ -4834,18 +4887,18 @@ do
 	Tabs.pets:CreateSection("Auto Fuse (Pet Rarity)")
 
 	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
-		Name = "Max Pet Rarity to Auto Fuse",
-		Options = Data.PET_RARITY_ORDER,
-		CurrentOption = { "Legendary" },
-		MultipleOptions = false,
-		Flag = "MaxFuseRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.maxFuseRarity = selected
-			end
-		end,
-	})
+	Name = "Max Pet Rarity to Fuse",
+	Options = Data.MAX_FUSE_PET_OPTIONS,
+	CurrentOption = { "Legendary" },
+	MultipleOptions = false,
+	Flag = "MaxFuseRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.maxFuseRarity = selected
+		end
+	end,
+    })
 
 	UI.controls.autoFusePetsToggle = Tabs.pets:CreateToggle({
 		Name = "Auto Fuse Duplicate Pets",
@@ -4886,18 +4939,18 @@ do
 	})
 
 	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
-		Name = "Minimum Pet Rarity to Keep",
-		Options = Data.KEEP_PET_OPTIONS,
-		CurrentOption = { "Mythic" },
-		MultipleOptions = false,
-		Flag = "MinPetKeepRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.minPetKeepRarity = selected
-			end
-		end,
-	})
+	Name = "Minimum Pet Rarity to Keep",
+	Options = Data.KEEP_PET_OPTIONS,
+	CurrentOption = { "Mythic" },
+	MultipleOptions = false,
+	Flag = "MinPetKeepRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.minPetKeepRarity = selected
+		end
+	end,
+    })
 
 	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
 		Name = "Auto Sell Pets <= Max $/s",
