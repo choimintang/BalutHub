@@ -136,16 +136,6 @@ local State = {
 	autoEquipInterval = 25,
 	petsDirty = true,
 	petStationBusy = false,
-	autoSellPetsEnabled = false,
-	maxPetSellText = "5000",
-	maxPetSellValue = 5000,
-	protectMutatedPets = true,
-	minPetKeepRarity = "Mythic",
-	autoFusePetsEnabled = false,
-	maxFuseRarity = "Legendary",
-	petActionLabel = "Idle",
-	resolvedSellMethod = nil,
-	resolvedFuseMethod = nil,
 	benchUpgradePhase = nil,
 	pendingRollLabel = nil,
 	pendingThrowLabel = nil,
@@ -163,8 +153,6 @@ local Counts = {
 	bought = 0,
 	vendorBought = 0,
 	rebirth = 0,
-	soldPets = 0,
-	fusedPets = 0,
 	claimedAfk = 0,
 	christmasPresents = 0,
 	christmasRewards = 0,
@@ -182,8 +170,6 @@ local Timers = {
 	vendorCheck = 0,
 	rebirthCheck = 0,
 	equipBest = 0,
-	sellPets = 0,
-	fusePets = 0,
 	afkRewardCheck = 0,
 	freeGifts = 0,
 	christmasClaims = 0,
@@ -290,7 +276,7 @@ do
 	Status.roll = createStatusParagraph(Tabs.roll, "Roll Station Status", "Disabled | Rolls: 0 | Bought: 0")
 	Status.vendor = createStatusParagraph(Tabs.roll, "Night Vendor Status", "Disabled | Bought: 0")
 	Status.throw = createStatusParagraph(Tabs.throw, "Throw Telemetry", "Disabled | Throws: 0")
-	Status.pet = createStatusParagraph(Tabs.pets, "Pet Manager Status", "Idle | Sold: 0 | Fused: 0")
+	Status.pet = createStatusParagraph(Tabs.pets, "Pet Manager Status", "Idle")
 	Status.christmas = createStatusParagraph(Tabs.extra, "Christmas Event Status", "Idle | Presents: 0 | Rewards: 0")
 end
 
@@ -385,12 +371,6 @@ local Data = {
 	X2_RETRY_DELAY = 1,
 	X2_COOLDOWN_TOLERANCE = 0.25,
 	ROLL_STATION_RANGE = 10,
-	FUSE_REQUIRED_COUNT = 3,
-	FUSE_STATION_NAME = "Fuse",
-	FUSE_STATION_RANGE = 13,
-	SELL_MAX_DISTANCE = 30,
-	SELL_STATION_RANGE = 8,
-	SELL_BATCH_SIZE = 100,
     BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
 	BALUT_RARITY_RANK = {},
 	BALUT_RARITY_RANK_LOWER = {},
@@ -401,7 +381,6 @@ local Data = {
 	PET_RARITY_ORDER = table.clone(PET_CANONICAL_RARITIES),
 	PET_RARITY_RANK = {},
 	PET_RARITY_RANK_LOWER = {},
-	MAX_FUSE_PET_OPTIONS = {},
 	KEEP_PET_OPTIONS = { "None (Sell All Below $)" },
 	MUTATION_ORDER = {},
 	SUFFIX_LIST = {
@@ -497,7 +476,6 @@ local function rebuildPetRarityTables()
 
 	table.clear(Data.PET_RARITY_RANK)
 	table.clear(Data.PET_RARITY_RANK_LOWER)
-	table.clear(Data.MAX_FUSE_PET_OPTIONS)
 	table.clear(Data.KEEP_PET_OPTIONS)
 
 	table.insert(Data.KEEP_PET_OPTIONS, "None (Sell All Below $)")
@@ -505,7 +483,6 @@ local function rebuildPetRarityTables()
 	for idx, rarityName in ipairs(Data.PET_RARITY_ORDER) do
 		Data.PET_RARITY_RANK[rarityName] = idx
 		Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
-		table.insert(Data.MAX_FUSE_PET_OPTIONS, rarityName)
 		table.insert(Data.KEEP_PET_OPTIONS, rarityName)
 	end
 end
@@ -716,72 +693,6 @@ local function parseConfigTable(modName, cfg)
 		extractChristmasConfigStrings(cfg, 1)
 	end
 
-	if lower:find("pullupbar") then
-		local x2 = safeGet(cfg, "X2Boost")
-		if typeof(x2) == "table" then
-			Data.X2_MULTIPLIER = safeGet(x2, "MULTIPLIER") or Data.X2_MULTIPLIER
-			Data.X2_DURATION = safeGet(x2, "DURATION") or Data.X2_DURATION
-			Data.X2_FIRST_DELAY = safeGet(x2, "FIRST_APPEAR_DELAY") or Data.X2_FIRST_DELAY
-			Data.X2_REAPPEAR_DELAY = safeGet(x2, "REAPPEAR_DELAY") or Data.X2_REAPPEAR_DELAY
-			Data.X2_RETRY_DELAY = safeGet(x2, "RETRY_DELAY") or Data.X2_RETRY_DELAY
-			Data.X2_COOLDOWN_TOLERANCE = safeGet(x2, "SERVER_COOLDOWN_TOLERANCE") or Data.X2_COOLDOWN_TOLERANCE
-		end
-		local padOff = safeGet(cfg, "UPGRADE_PAD_OFFSET")
-		if typeof(padOff) == "Vector3" then
-			Data.BENCH_UPGRADE_OFFSET = padOff
-		end
-		local ringOff = safeGet(cfg, "RANGE_RING_HEIGHT_OFFSET")
-		if typeof(ringOff) == "number" then
-			Data.BENCH_RING_Y_OFFSET = ringOff
-		end
-	end
-
-	if lower:find("foodroll") then
-		local dist = safeGet(cfg, "LEVER_PROMPT_DISTANCE")
-		if typeof(dist) == "number" then
-			Data.ROLL_STATION_RANGE = math.max(10, dist - 1)
-		end
-	end
-
-	if lower:find("fuse") then
-		local req = safeGet(cfg, "PETS_REQUIRED")
-		if typeof(req) == "number" then
-			Data.FUSE_REQUIRED_COUNT = req
-		end
-		local stName = safeGet(cfg, "STATION_NAME")
-		if typeof(stName) == "string" and stName ~= "" then
-			Data.FUSE_STATION_NAME = stName
-		end
-		local slack = safeGet(cfg, "STATION_SLACK")
-		if typeof(slack) == "number" then
-			Data.FUSE_STATION_RANGE = math.max(8, slack - 2)
-		end
-	end
-
-	if lower:find("sell") then
-		local maxD = safeGet(cfg, "MAX_SELL_DISTANCE")
-		if typeof(maxD) == "number" then
-			Data.SELL_MAX_DISTANCE = maxD
-			Data.SELL_STATION_RANGE = math.min(8, math.max(6, maxD - 4))
-		end
-		local maxItems = safeGet(cfg, "MAX_ITEMS_PER_SELL")
-		if typeof(maxItems) == "number" then
-			Data.SELL_BATCH_SIZE = math.min(100, maxItems)
-		end
-	end
-
-	if lower:find("mutations") then
-		local ord = safeGet(cfg, "Order")
-		if typeof(ord) == "table" then
-			table.clear(Data.MUTATION_ORDER)
-			for _, n in ipairs(ord) do
-				if typeof(n) == "string" then
-					table.insert(Data.MUTATION_ORDER, n)
-				end
-			end
-		end
-	end
-
 	if lower:find("throwconfig") then
 		local sections = safeGet(cfg, "TIMING_SECTIONS")
 		if typeof(sections) == "table" and #sections > 0 then
@@ -850,12 +761,6 @@ local function refreshDropdownOptions()
 		if UI.dropdowns.reserveBalutDropdown and UI.dropdowns.reserveBalutDropdown.Refresh then
 			UI.dropdowns.reserveBalutDropdown:Refresh(Data.RESERVE_BALUT_OPTIONS, true)
 		end
-		if UI.dropdowns.maxFuseRarityDropdown and UI.dropdowns.maxFuseRarityDropdown.Refresh then
-			UI.dropdowns.maxFuseRarityDropdown:Refresh(Data.MAX_FUSE_PET_OPTIONS, true)
-		end
-		if UI.dropdowns.minPetKeepRarityDropdown and UI.dropdowns.minPetKeepRarityDropdown.Refresh then
-			UI.dropdowns.minPetKeepRarityDropdown:Refresh(Data.KEEP_PET_OPTIONS, true)
-		end
 	end)
 end
 
@@ -906,8 +811,6 @@ local function syncGameData()
 			{ key = "LevelUpConfig", name = "LevelUpConfig" },
 			{ key = "AFKConfig", name = "AFKConfig" },
 			{ key = "PlaytimeRewardsConfig", name = "PlaytimeRewardsConfig" },
-			{ key = "FuseConfig", name = "FuseConfig" },
-			{ key = "SellConfig", name = "SellConfig" },
 			{ key = "Tags", name = "Tags" },
 			{ key = "MutationsConfig", name = "MutationsConfig" },
 		}
@@ -3034,35 +2937,15 @@ function Fn.updateBenchStatus()
 	))
 end
 
-function Fn.getSellPercent()
-	local text = State.maxPetSellText
-	if typeof(text) ~= "string" then
-		return nil
-	end
-	local pct = tonumber(string.match(text, "^%s*(%d+%.?%d*)%s*%%%s*$"))
-	if not pct then
-		return nil
-	end
-	return math.clamp(pct, 0.01, 100)
-end
-
 function Fn.updatePetStatus(detail)
 	if detail then
 		State.petActionLabel = detail
 	end
-	local pct = Fn.getSellPercent()
-	local ruleLabel = if pct
-		then string.format("cheapest %s%%", Fn.shortNum(pct))
-		else "$" .. Fn.shortNum(State.maxPetSellValue) .. "/s"
 	Status.pet:Set(string.format(
-		"%s | Equip: %s (%ds) | Sell: %s (%s) | Sold: %d | Fused: %d",
+		"%s | Equip: %s (%ds)",
 		State.petActionLabel,
 		if State.autoEquipBestPetsEnabled then "ON" else "OFF",
-		State.autoEquipInterval,
-		ruleLabel,
-		if State.autoSellPetsEnabled then "ON" else "OFF",
-		Counts.soldPets,
-		Counts.fusedPets
+		State.autoEquipInterval
 	))
 end
 
@@ -3795,65 +3678,6 @@ function Fn.findStationTarget(kind)
 end
 
 local _remoteCache = {}
-function Fn.findCandidateRemotes(kind)
-	local cached = _remoteCache[kind]
-	if cached and (os.clock() - cached.at) < 45 and #cached.names > 0 then
-		return cached.names
-	end
-	local candidates = {}
-	local seen = {}
-
-	local function addName(name)
-		if typeof(name) == "string" and name ~= "" and not seen[name] then
-			if NetFolder:FindFirstChild("RF/" .. name) or NetFolder:FindFirstChild("RE/" .. name) then
-				seen[name] = true
-				table.insert(candidates, name)
-			end
-		end
-	end
-
-	if typeof(Mod.RemoteConfig) == "table" then
-		if kind == "fuse" then
-			local fuseCfg = safeGet(Mod.RemoteConfig, "Fuse")
-			local fp = typeof(fuseCfg) == "table" and safeGet(fuseCfg, "FusePets")
-			if typeof(fp) == "table" then
-				addName(safeGet(fp, "Name"))
-			end
-		else
-			local invCfg = safeGet(Mod.RemoteConfig, "Inventory")
-			local ss = typeof(invCfg) == "table" and safeGet(invCfg, "SellSelected")
-			if typeof(ss) == "table" then
-				addName(safeGet(ss, "Name"))
-			end
-			local animCfg = safeGet(Mod.RemoteConfig, "Animals")
-			if typeof(animCfg) == "table" then
-				for _, key in ipairs({ "SellSelected", "SellAnimals", "SellAnimal", "SellPets", "SellPet", "Sell" }) do
-					local entry = safeGet(animCfg, key)
-					if typeof(entry) == "table" then
-						addName(safeGet(entry, "Name"))
-					end
-				end
-			end
-		end
-	end
-
-	for _, child in ipairs(NetFolder:GetChildren()) do
-		local stripped = child.Name:gsub("^R[FE]/", "")
-		local lower = string.lower(stripped)
-		if kind == "fuse" then
-			if lower:find("fuse") or lower:find("combine") or lower:find("merge") or lower:find("craft") or lower:find("evolv") then
-				addName(stripped)
-			end
-		else
-			if lower:find("sell") and not lower:find("food") and not lower:find("balut") then
-				addName(stripped)
-			end
-		end
-	end
-
-	_remoteCache[kind] = { names = candidates, at = os.clock() }
-	return candidates
-end
 
 function Fn.countRemainingPetIds(ids)
 	local lookup = {}
@@ -3869,174 +3693,6 @@ function Fn.countRemainingPetIds(ids)
 	return remaining
 end
 
-function Fn.tryApproachPetStation(kind)
-	if Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy then
-		return false
-	end
-	local stationPart = Fn.findStationTarget(kind)
-	if not stationPart then
-		return false
-	end
-	local character = LocalPlayer.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not (humanoid and root and humanoid.Health > 0) then
-		return false
-	end
-
-	local requiredRange = if kind == "fuse" then Data.FUSE_STATION_RANGE else Data.SELL_STATION_RANGE
-	local sendRange = if kind == "sell"
-		then math.max(requiredRange, (Data.SELL_MAX_DISTANCE or 30) - 3)
-		else requiredRange
-
-	local function distance()
-		character = LocalPlayer.Character
-		humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		root = character and character:FindFirstChild("HumanoidRootPart")
-		if not (humanoid and root and humanoid.Health > 0) then
-			return nil
-		end
-		return (root.Position - stationPart.Position).Magnitude
-	end
-
-	local d = distance()
-	if d and d <= requiredRange then
-		return true
-	end
-
-	State.petStationBusy = true
-	Fn.updatePetStatus(if kind == "fuse" then "Walking to Fuse station..." else "Walking to Sell booth...")
-
-	if OnPullUpBar.Value and Mod.StopTraining then
-		Mod.StopTraining:FireServer()
-		task.wait(0.45)
-	end
-
-	local startDist = d or 160
-	local walkBudget = math.clamp(startDist / 10 + 12, 16, 45)
-	local labelPrefix = if kind == "fuse" then "Walking to Fuse station" else "Walking to Sell booth"
-
-	Fn.walkToPositionBlocking(
-		stationPart.Position,
-		requiredRange,
-		walkBudget,
-		function()
-			return Fn.isThrowPhaseActive() or Fn.isLiveEventOverrideActive() or State.christmasBusy
-		end,
-		function(remDist)
-			Fn.updatePetStatus(string.format("%s (%d studs)...", labelPrefix, math.floor(remDist)))
-		end
-	)
-
-	d = distance()
-	State.petStationBusy = false
-	return d ~= nil and d <= sendRange
-end
-
-function Fn.executePetBatchAction(kind, batch, allowSingleFallback)
-	if #batch == 0 then
-		return false, 0
-	end
-
-	local cacheKey = if kind == "fuse" then "resolvedFuseMethod" else "resolvedSellMethod"
-	local cached = State[cacheKey]
-
-	local function buildSetMap(ids)
-		local map = {}
-		for _, id in ipairs(ids) do
-			map[id] = true
-		end
-		return map
-	end
-
-	local function trySend(remoteName, mode, targetIds)
-		local beforeCount = Fn.countRemainingPetIds(targetIds)
-		if beforeCount == 0 then
-			return false, 0
-		end
-
-		local ok, res
-		if mode == "array" then
-			ok, res = Fn.invokeRemoteByName(remoteName, table.clone(targetIds))
-		elseif mode == "unpack" then
-			ok, res = Fn.invokeRemoteByName(remoteName, table.unpack(targetIds))
-		elseif mode == "set_map" then
-			ok, res = Fn.invokeRemoteByName(remoteName, buildSetMap(targetIds))
-		elseif mode == "dict_animals" then
-			ok, res = Fn.invokeRemoteByName(remoteName, { AnimalIds = table.clone(targetIds) })
-		elseif mode == "dict_ids" then
-			ok, res = Fn.invokeRemoteByName(remoteName, { ids = table.clone(targetIds) })
-		elseif mode == "single" then
-			for _, singleId in ipairs(targetIds) do
-				Fn.invokeRemoteByName(remoteName, singleId)
-				task.wait(0.06)
-			end
-			ok = true
-		else
-			return false, 0
-		end
-
-		if not ok or res == false then
-			return false, 0
-		end
-
-		task.wait(0.2)
-		local afterCount = Fn.countRemainingPetIds(targetIds)
-		local removed = beforeCount - afterCount
-		if removed > 0 then
-			return true, removed
-		end
-		return false, 0
-	end
-
-	if cached then
-		local ok, count = trySend(cached.remoteName, cached.mode, batch)
-		if ok and count > 0 then
-			return true, count
-		end
-		State[cacheKey] = nil
-	end
-
-	local remotes = Fn.findCandidateRemotes(kind)
-	if #remotes == 0 then
-		return false, 0
-	end
-
-	local modes = { "array", "unpack", "set_map", "dict_animals", "dict_ids" }
-	if allowSingleFallback then
-		table.insert(modes, "single")
-	end
-
-	for attempt = 1, 2 do
-		if attempt == 2 then
-			if not Fn.tryApproachPetStation(kind) then
-				break
-			end
-		end
-
-		for _, remoteName in ipairs(remotes) do
-			for _, mode in ipairs(modes) do
-				local probeBatch = if mode == "single" then { batch[1] } else batch
-				local ok, count = trySend(remoteName, mode, probeBatch)
-				if ok and count > 0 then
-					State[cacheKey] = {
-						remoteName = remoteName,
-						mode = mode,
-					}
-					if mode == "single" and #batch > 1 then
-						local rest = table.move(batch, 2, #batch, 1, {})
-						local _, restCount = trySend(remoteName, "single", rest)
-						return true, count + restCount
-					end
-					return true, count
-				end
-			end
-		end
-	end
-
-	return false, 0
-end
-
 function Fn.fireEquipBestPets(force)
 	if not force and not State.petsDirty then
 		return
@@ -4046,198 +3702,6 @@ function Fn.fireEquipBestPets(force)
 	local remoteName = (typeof(equipBestDef) == "table" and safeGet(equipBestDef, "Name")) or "EquipBestAnimals"
 	if Fn.fireRemoteByName(remoteName) then
 		State.petsDirty = false
-	end
-end
-
-function Fn.autoFuseDuplicatePets()
-	local pets = Fn.collectPlayerPets()
-	if #pets < Data.FUSE_REQUIRED_COUNT then
-		Fn.updatePetStatus(string.format("Fuse: %d/%d pets in bag", #pets, Data.FUSE_REQUIRED_COUNT))
-		return
-	end
-
-	local maxRank = Fn.getPetRarityRank(State.maxFuseRarity)
-	local groups = {}
-	local eligibleCount = 0
-
-	for _, pet in ipairs(pets) do
-		if pet.equipped or pet.favorite then
-			continue
-		end
-		if State.protectMutatedPets and pet.mutation ~= "" then
-			continue
-		end
-		if pet.rarityRank > maxRank then
-			continue
-		end
-
-		eligibleCount += 1
-		if not groups[pet.name] then
-			groups[pet.name] = { name = pet.name, ids = {} }
-		end
-		table.insert(groups[pet.name].ids, pet.id)
-	end
-
-	local bestGroupCount = 0
-	local hasReadySet = false
-	for _, group in pairs(groups) do
-		if #group.ids > bestGroupCount then
-			bestGroupCount = #group.ids
-		end
-		if #group.ids >= Data.FUSE_REQUIRED_COUNT then
-			hasReadySet = true
-		end
-	end
-
-	if not hasReadySet then
-		Fn.updatePetStatus(string.format("Fuse: %d/%d same pet (%d/%d elig)", bestGroupCount, Data.FUSE_REQUIRED_COUNT, eligibleCount, #pets))
-		return
-	end
-
-	if not Fn.tryApproachPetStation("fuse") then
-		Fn.updatePetStatus("Fuse: walking to station...")
-		return
-	end
-
-	local fusedAny = false
-	for _, group in pairs(groups) do
-		while #group.ids >= Data.FUSE_REQUIRED_COUNT and isAlive() and State.autoFusePetsEnabled do
-			local batch = {}
-			for _ = 1, Data.FUSE_REQUIRED_COUNT do
-				table.insert(batch, table.remove(group.ids))
-			end
-			local ok, count = Fn.executePetBatchAction("fuse", batch, false)
-			if ok and count > 0 then
-				fusedAny = true
-				Counts.fusedPets += count
-				State.petsDirty = true
-				Fn.updatePetStatus("Fused " .. group.name .. "!")
-				task.wait(0.25)
-			else
-				Fn.updatePetStatus("Fuse failed")
-				return
-			end
-		end
-	end
-
-	if fusedAny and State.autoEquipBestPetsEnabled then
-		Fn.fireEquipBestPets(true)
-	end
-end
-
-function Fn.getPetIncomePerSec(pet)
-	local seconds = math.max(1, (typeof(Mod.SellConfig) == "table" and safeGet(Mod.SellConfig, "PET_SECONDS_OF_INCOME")) or 60)
-	return (pet.sellValue or 0) / seconds
-end
-
-function Fn.sellLowValuePets()
-	local pets = Fn.collectPlayerPets()
-	if #pets == 0 then
-		Fn.updatePetStatus("Sell: 0 pets in bag")
-		return
-	end
-
-	local keepRank = if State.minPetKeepRarity == "None (Sell All Below $)"
-		then nil
-		else Fn.getPetRarityRank(State.minPetKeepRarity)
-
-	local fuseReservedIds = {}
-	if State.autoFusePetsEnabled then
-		local maxFuseRank = Fn.getPetRarityRank(State.maxFuseRarity)
-		local fuseGroups = {}
-		for _, pet in ipairs(pets) do
-			if not pet.equipped and not pet.favorite and (not State.protectMutatedPets or pet.mutation == "") and pet.rarityRank <= maxFuseRank then
-				if not fuseGroups[pet.name] then
-					fuseGroups[pet.name] = {}
-				end
-				table.insert(fuseGroups[pet.name], pet.id)
-			end
-		end
-		for _, idList in pairs(fuseGroups) do
-			local setsCount = math.floor(#idList / Data.FUSE_REQUIRED_COUNT) * Data.FUSE_REQUIRED_COUNT
-			for i = 1, setsCount do
-				fuseReservedIds[idList[i]] = true
-			end
-		end
-	end
-
-	local candidates = {}
-	for _, pet in ipairs(pets) do
-		if not pet.equipped
-			and not pet.favorite
-			and not fuseReservedIds[pet.id]
-			and not (State.protectMutatedPets and pet.mutation ~= "")
-			and not (keepRank and pet.rarityRank >= keepRank) then
-			table.insert(candidates, pet)
-		end
-	end
-
-	local idsToSell = {}
-	local percent = Fn.getSellPercent()
-	if percent then
-		local bestIncome = 0
-		for _, pet in ipairs(pets) do
-			local inc = Fn.getPetIncomePerSec(pet)
-			if inc > bestIncome then
-				bestIncome = inc
-			end
-		end
-		local limit = bestIncome * percent / 100
-		for _, pet in ipairs(candidates) do
-			if Fn.getPetIncomePerSec(pet) <= limit then
-				table.insert(idsToSell, pet.id)
-			end
-		end
-	else
-		for _, pet in ipairs(candidates) do
-			if Fn.getPetIncomePerSec(pet) <= State.maxPetSellValue then
-				table.insert(idsToSell, pet.id)
-			end
-		end
-	end
-
-	if #idsToSell == 0 then
-		Fn.updatePetStatus("Sell: 0 eligible pets")
-		return
-	end
-
-	if not Fn.tryApproachPetStation("sell") then
-		Fn.updatePetStatus("Sell: walking to booth...")
-		return
-	end
-
-	local sellRemoteName = "SellSelected"
-	local invCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "Inventory")
-	local ssDef = typeof(invCfg) == "table" and safeGet(invCfg, "SellSelected")
-	if typeof(ssDef) == "table" and typeof(safeGet(ssDef, "Name")) == "string" then
-		sellRemoteName = safeGet(ssDef, "Name")
-	end
-
-	for i = 1, #idsToSell, Data.SELL_BATCH_SIZE do
-		if not isAlive() or not State.autoSellPetsEnabled then
-			break
-		end
-		local batch = table.move(idsToSell, i, math.min(i + Data.SELL_BATCH_SIZE - 1, #idsToSell), 1, {})
-		local before = Fn.countRemainingPetIds(batch)
-
-		local ok = Fn.invokeRemoteByName(sellRemoteName, table.clone(batch))
-		task.wait(0.25)
-		local after = Fn.countRemainingPetIds(batch)
-		local soldCount = before - after
-
-		if soldCount <= 0 then
-			ok, soldCount = Fn.executePetBatchAction("sell", batch, true)
-		end
-
-		if ok and soldCount and soldCount > 0 then
-			Counts.soldPets += soldCount
-			State.petsDirty = true
-			Fn.updatePetStatus(string.format("Sold %d pet(s)!", soldCount))
-			task.wait(0.2)
-		else
-			Fn.updatePetStatus("Sell failed")
-			break
-		end
 	end
 end
 
@@ -4389,8 +3853,6 @@ local function cleanup()
 	State.autoRebirthEnabled = false
 	State.noLevelUpShakeEnabled = false
 	State.autoEquipBestPetsEnabled = false
-	State.autoSellPetsEnabled = false
-	State.autoFusePetsEnabled = false
 	State.appliedSkipActive = false
 
 	Fn.clearNav()
@@ -4847,104 +4309,6 @@ do
 		Callback = function(val)
 			State.autoEquipInterval = val
 			Fn.updatePetStatus()
-		end,
-	})
-
-	Tabs.pets:CreateSection("Auto Fuse (Pet Rarity)")
-
-	UI.dropdowns.maxFuseRarityDropdown = Tabs.pets:CreateDropdown({
-	Name = "Max Pet Rarity to Fuse",
-	Options = Data.MAX_FUSE_PET_OPTIONS,
-	CurrentOption = { "Legendary" },
-	MultipleOptions = false,
-	Flag = "MaxFuseRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.maxFuseRarity = selected
-		end
-	end,
-    })
-
-	UI.controls.autoFusePetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Fuse Duplicate Pets",
-		CurrentValue = false,
-		Flag = "AutoFusePets",
-		Callback = function(enabled)
-			State.autoFusePetsEnabled = enabled
-			Timers.fusePets = 0
-			Fn.updatePetStatus(if enabled then "Scanning fuse..." else "Idle")
-		end,
-	})
-
-	Tabs.pets:CreateSection("Auto Sell & Pet Safeguards")
-
-	UI.controls.maxPetSellInput = Tabs.pets:CreateInput({
-		Name = "Max $/s to Sell (5K / 10M / 500Sp) or % (25%)",
-		CurrentValue = "5000",
-		PlaceholderText = "e.g. 5K, 10M, 500Sp or 25%",
-		RemoveTextAfterFocusLost = false,
-		Flag = "MaxPetSellValue",
-		Callback = function(text)
-			State.maxPetSellText = text
-			local parsed = Fn.parseSuffixNumber(text)
-			if parsed and parsed >= 0 then
-				State.maxPetSellValue = parsed
-			end
-			Fn.updatePetStatus()
-		end,
-	})
-
-	UI.controls.protectMutatedToggle = Tabs.pets:CreateToggle({
-		Name = "Protect Mutated Pets",
-		CurrentValue = true,
-		Flag = "ProtectMutatedPets",
-		Callback = function(enabled)
-			State.protectMutatedPets = enabled
-		end,
-	})
-
-	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
-	Name = "Minimum Pet Rarity to Keep",
-	Options = Data.KEEP_PET_OPTIONS,
-	CurrentOption = { "Mythic" },
-	MultipleOptions = false,
-	Flag = "MinPetKeepRarity",
-	Callback = function(opt)
-		local selected = if typeof(opt) == "table" then opt[1] else opt
-		if typeof(selected) == "string" then
-			State.minPetKeepRarity = selected
-		end
-	end,
-    })
-
-	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
-		Name = "Auto Sell Pets <= Max $/s",
-		CurrentValue = false,
-		Flag = "AutoSellPets",
-		Callback = function(enabled)
-			State.autoSellPetsEnabled = enabled
-			Timers.sellPets = 0
-			Fn.updatePetStatus(if enabled then "Scanning sell..." else "Idle")
-		end,
-	})
-
-	Tabs.pets:CreateButton({
-		Name = "Run Fuse & Sell Now",
-		Callback = function()
-			task.spawn(function()
-				restoreExecutorIdentity()
-				if State.autoFusePetsEnabled then
-					Fn.autoFuseDuplicatePets()
-				end
-				if State.autoSellPetsEnabled then
-					Fn.sellLowValuePets()
-				end
-				if not State.autoFusePetsEnabled and not State.autoSellPetsEnabled then
-					local pets = Fn.collectPlayerPets()
-					Fn.updatePetStatus(string.format("Found %d pet(s) (enable Fuse/Sell)", #pets))
-				end
-			end)
 		end,
 	})
 
@@ -5446,14 +4810,6 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		if State.autoFusePetsEnabled and os.clock() - Timers.fusePets >= 1.8 then
-			Timers.fusePets = os.clock()
-			Fn.autoFuseDuplicatePets()
-		end
-		if State.autoSellPetsEnabled and os.clock() - Timers.sellPets >= 2.2 then
-			Timers.sellPets = os.clock()
-			Fn.sellLowValuePets()
-		end
 		if State.autoEquipBestPetsEnabled and os.clock() - Timers.equipBest >= State.autoEquipInterval then
 			Timers.equipBest = os.clock()
 			Fn.fireEquipBestPets(false)
