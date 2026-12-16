@@ -84,13 +84,14 @@ local State = {
 	running = true,
 	fullAfkEnabled = false,
 	afkPhase = "Idle",
+	afkPhaseEnd = 0,
 	afkBenchSeconds = 45,
 	afkBuySeconds = 20,
 	afkThrowSeconds = 30,
 	antiAfkEnabled = true,
 	autoEquipPetsEnabled = false,
 	autoThrowEnabled = false,
-	dayMinRarity = "Common",
+	dayMaxRarity = "Common",
 	autoGoBackEnabled = true,
 	skipThrowEnabled = false,
 	appliedSkipActive = false,
@@ -102,7 +103,6 @@ local State = {
 	autoVendorsEnabled = false,
 	autoNightVendorEnabled = false,
 	vendorMinRarity = "Rare",
-	vendorTargetItem = "All Affordable",
 	vendorBusy = false,
 	vendorNightDone = false,
 	vendorSessionKey = "",
@@ -113,8 +113,6 @@ local State = {
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
-	walkSpeed = 16,
-	jumpPower = 50,
 	currentAction = "Idle",
 	hookedButton = nil,
 }
@@ -260,15 +258,12 @@ local Data = {
 	BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
 	BALUT_RARITY_RANK = {},
 	BALUT_RARITY_RANK_LOWER = {},
-	VENDOR_TARGET_OPTIONS = { "All Affordable", "Admin Balut" },
 	foodScoreMap = {},
 	foodScoreMapLower = {},
 	foodRarityMap = {},
 	foodRarityMapLower = {},
 	foodPriceMap = {},
 	foodPriceMapLower = {},
-	buyableBalutNames = { "Balut" },
-	vendorBalutNames = { "Admin Balut" },
 }
 
 local function rebuildBalutRarityTables()
@@ -301,26 +296,7 @@ local function rebuildBalutRarityTables()
 	end
 end
 
-local function rebuildTargetOptions()
-	table.clear(Data.VENDOR_TARGET_OPTIONS)
-	table.insert(Data.VENDOR_TARGET_OPTIONS, "All Affordable")
-	local seen = {}
-	for _, name in ipairs(Data.vendorBalutNames) do
-		if not seen[name] then
-			seen[name] = true
-			table.insert(Data.VENDOR_TARGET_OPTIONS, name)
-		end
-	end
-	for _, name in ipairs(Data.buyableBalutNames) do
-		if not seen[name] then
-			seen[name] = true
-			table.insert(Data.VENDOR_TARGET_OPTIONS, name)
-		end
-	end
-end
-
 rebuildBalutRarityTables()
-rebuildTargetOptions()
 
 local function registerBalutRarity(name)
 	if typeof(name) ~= "string" or name == "" then
@@ -375,18 +351,6 @@ local function isChristmasKeyword(text)
 		or lower:find("holiday") ~= nil
 end
 
-local function addUniqueString(list, val)
-	if typeof(val) ~= "string" or val == "" then
-		return
-	end
-	for _, existing in ipairs(list) do
-		if existing == val then
-			return
-		end
-	end
-	table.insert(list, val)
-end
-
 local function parseConfigTable(modName, cfg)
 	if typeof(cfg) ~= "table" or isSignalLike(cfg) then
 		return
@@ -403,8 +367,6 @@ local function parseConfigTable(modName, cfg)
 
 		local foods = safeGet(cfg, "Foods") or safeGet(cfg, "FoodList") or safeGet(cfg, "Items") or cfg
 		if typeof(foods) == "table" and not isSignalLike(foods) then
-			local newBuyable = {}
-			local seenBuyable = {}
 			for key, food in pairs(foods) do
 				if typeof(food) == "table" and not isSignalLike(food) then
 					local fname = safeGet(food, "Name") or safeGet(food, "DisplayName") or (typeof(key) == "string" and key or nil)
@@ -425,39 +387,8 @@ local function parseConfigTable(modName, cfg)
 						if typeof(dispName) == "string" and dispName ~= "" and dispName ~= fname then
 							recordFoodMetadata(dispName, rStr, score, fprice)
 						end
-						if not safeGet(food, "EventOnly") and not safeGet(food, "CreatorOnly") and not safeGet(food, "Hidden") and (typeof(fprice) == "number" and fprice > 0) then
-							if not seenBuyable[fname] then
-								seenBuyable[fname] = true
-								table.insert(newBuyable, fname)
-							end
-						end
 					end
 				end
-			end
-			if #newBuyable > 0 then
-				table.sort(newBuyable)
-				Data.buyableBalutNames = newBuyable
-			end
-		end
-	end
-
-	if lower:find("nightmarket") or lower:find("vendor") or lower:find("merchant") or lower:find("shop") then
-		local items = safeGet(cfg, "Items") or safeGet(cfg, "Stock") or safeGet(cfg, "Catalog")
-		if typeof(items) == "table" then
-			local newVendor = {}
-			for key, item in pairs(items) do
-				if typeof(item) == "table" and not isSignalLike(item) then
-					local iname = safeGet(item, "Name") or (typeof(key) == "string" and key or nil)
-					local iprice = safeGet(item, "Price") or safeGet(item, "Cost")
-					if typeof(iname) == "string" and iname ~= "" then
-						if not safeGet(item, "Hidden") and (typeof(iprice) == "number" and iprice > 0) then
-							addUniqueString(newVendor, iname)
-						end
-					end
-				end
-			end
-			if #newVendor > 0 then
-				Data.vendorBalutNames = newVendor
 			end
 		end
 	end
@@ -489,23 +420,19 @@ local function parseConfigTable(modName, cfg)
 	end
 
 	rebuildBalutRarityTables()
-	rebuildTargetOptions()
 end
 
 local function refreshDropdownOptions()
 	restoreExecutorIdentity()
 	pcall(function()
-		if UI.dropdowns.dayMinRarity and typeof(UI.dropdowns.dayMinRarity.Refresh) == "function" then
-			UI.dropdowns.dayMinRarity:Refresh(Data.BALUT_RARITY_ORDER)
+		if UI.dropdowns.dayMaxRarity and typeof(UI.dropdowns.dayMaxRarity.Refresh) == "function" then
+			UI.dropdowns.dayMaxRarity:Refresh(Data.BALUT_RARITY_ORDER)
 		end
 		if UI.dropdowns.buyMinRarity and typeof(UI.dropdowns.buyMinRarity.Refresh) == "function" then
 			UI.dropdowns.buyMinRarity:Refresh(Data.BALUT_RARITY_ORDER)
 		end
 		if UI.dropdowns.vendorMinRarity and typeof(UI.dropdowns.vendorMinRarity.Refresh) == "function" then
 			UI.dropdowns.vendorMinRarity:Refresh(Data.BALUT_RARITY_ORDER)
-		end
-		if UI.dropdowns.vendorTargetItem and typeof(UI.dropdowns.vendorTargetItem.Refresh) == "function" then
-			UI.dropdowns.vendorTargetItem:Refresh(Data.VENDOR_TARGET_OPTIONS)
 		end
 	end)
 end
@@ -583,8 +510,27 @@ function Fn.updateStatusReadout(actionOverride)
 	end
 	local isNight = Fn.isNightActive()
 	local timeLabel = if isNight then "Night" else "Day"
-	local targetLabel = if isNight then "Best Available" else tostring(State.dayMinRarity)
-	setLiveStatus(string.format("Time: %s | Target: %s | Action: %s", timeLabel, targetLabel, tostring(State.currentAction)))
+	local targetLabel = if isNight then "Best Available" else (tostring(State.dayMaxRarity) .. " -> Common")
+	local actionText = tostring(State.currentAction)
+
+	if State.fullAfkEnabled and State.afkPhaseEnd > 0 and (State.afkPhase == "Bench" or State.afkPhase == "Buy" or State.afkPhase == "Throw") then
+		local secsLeft = math.max(0, math.ceil(State.afkPhaseEnd - os.clock()))
+		local phaseLabel = if State.afkPhase == "Buy" then "Roll/Buy" else State.afkPhase
+		if actionText:find("Full AFK")
+			or actionText == "Auto Bench"
+			or actionText == "Auto Buy Baluts"
+			or actionText == "Auto Throw"
+			or actionText:find("Throwing")
+			or actionText:find("Walking")
+			or actionText:find("Equipping")
+			or actionText:find("Waiting") then
+			actionText = string.format("AFK %s (%ds left)", phaseLabel, secsLeft)
+		else
+			actionText = string.format("%s | %s (%ds left)", actionText, phaseLabel, secsLeft)
+		end
+	end
+
+	setLiveStatus(string.format("Time: %s | Target: %s | Action: %s", timeLabel, targetLabel, actionText))
 end
 
 function Fn.invokeRemoteByName(remoteName, ...)
@@ -1023,24 +969,8 @@ function Fn.bindCharacterWatchers(character)
 	task.defer(function()
 		if isAlive() then
 			Fn.enforceBenchShiftUnlock(character)
-			Fn.applyPlayerMovementStats(character)
 		end
 	end)
-end
-
-function Fn.applyPlayerMovementStats(charOverride)
-	local character = charOverride or LocalPlayer.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not humanoid then
-		return
-	end
-	if State.walkSpeed > 16 then
-		humanoid.WalkSpeed = State.walkSpeed
-	end
-	if State.jumpPower > 50 then
-		humanoid.UseJumpPower = true
-		humanoid.JumpPower = State.jumpPower
-	end
 end
 
 function Fn.getX2Button()
@@ -1207,11 +1137,8 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 	if fname and State.vendorSoldOutItems[fname] then
 		return false
 	end
-	if State.vendorTargetItem ~= "All Affordable" then
-		return fname == State.vendorTargetItem
-	end
 	local minRank = Fn.getBalutRarityRank(State.vendorMinRarity)
-	local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier"))
+	local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity"))
 	return foodRank >= minRank
 end
 
@@ -1475,8 +1402,8 @@ function Fn.isBalutToolAllowed(tool)
 		return false
 	end
 	if not Fn.isNightActive() then
-		local minRank = Fn.getBalutRarityRank(State.dayMinRarity)
-		if info.rank < minRank then
+		local maxRank = Fn.getBalutRarityRank(State.dayMaxRarity)
+		if info.rank > maxRank then
 			return false
 		end
 	end
@@ -1488,15 +1415,15 @@ function Fn.pickBestBalutTool()
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local bestInfo = nil
 	local isNight = Fn.isNightActive()
-	local minRank = if not isNight then Fn.getBalutRarityRank(State.dayMinRarity) else nil
+	local maxRank = if not isNight then Fn.getBalutRarityRank(State.dayMaxRarity) else nil
 
 	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
 				local info = Fn.getBalutToolInfo(child)
 				if info then
-					local passesMin = (not minRank) or (info.rank >= minRank)
-					if passesMin then
+					local passesLimit = (not maxRank) or (info.rank <= maxRank)
+					if passesLimit then
 						if not bestInfo
 							or info.rank > bestInfo.rank
 							or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
@@ -2589,6 +2516,7 @@ local function cleanup()
 	restoreExecutorIdentity()
 	State.running = false
 	State.fullAfkEnabled = false
+	State.afkPhaseEnd = 0
 	State.autoEquipPetsEnabled = false
 	State.autoThrowEnabled = false
 	State.autoGoBackEnabled = false
@@ -2662,6 +2590,7 @@ do
 		Callback = function(enabled)
 			State.fullAfkEnabled = enabled
 			State.afkPhase = if enabled then "Bench" else "Idle"
+			State.afkPhaseEnd = 0
 			if enabled then
 				State.antiAfkEnabled = true
 				pcall(function()
@@ -2671,15 +2600,6 @@ do
 				end)
 			end
 			Fn.updateStatusReadout(if enabled then "Full AFK: Bench" else "Idle")
-		end,
-	})
-
-	UI.controls.antiAfkToggle = Tabs.main:CreateToggle({
-		Name = "Anti-AFK",
-		CurrentValue = true,
-		Flag = "AntiAfk",
-		Callback = function(enabled)
-			State.antiAfkEnabled = enabled
 		end,
 	})
 
@@ -2749,16 +2669,16 @@ do
 		end,
 	})
 
-	UI.dropdowns.dayMinRarity = Tabs.farm:CreateDropdown({
-		Name = "Day Min Rarity",
+	UI.dropdowns.dayMaxRarity = Tabs.farm:CreateDropdown({
+		Name = "Day Max Rarity",
 		Options = Data.BALUT_RARITY_ORDER,
 		CurrentOption = { "Common" },
 		MultipleOptions = false,
-		Flag = "DayMinRarity",
+		Flag = "DayMaxRarity",
 		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" and selected ~= "" then
-				State.dayMinRarity = selected
+				State.dayMaxRarity = selected
 				Fn.updateStatusReadout()
 			end
 		end,
@@ -2858,7 +2778,7 @@ do
 	})
 
 	UI.dropdowns.vendorMinRarity = Tabs.shop:CreateDropdown({
-		Name = "Vendor Min Rarity",
+		Name = "Night Min Rarity",
 		Options = Data.BALUT_RARITY_ORDER,
 		CurrentOption = { "Rare" },
 		MultipleOptions = false,
@@ -2867,20 +2787,6 @@ do
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" and selected ~= "" then
 				State.vendorMinRarity = selected
-			end
-		end,
-	})
-
-	UI.dropdowns.vendorTargetItem = Tabs.shop:CreateDropdown({
-		Name = "Vendor Target Item",
-		Options = Data.VENDOR_TARGET_OPTIONS,
-		CurrentOption = { "All Affordable" },
-		MultipleOptions = false,
-		Flag = "VendorTargetItem",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" and selected ~= "" then
-				State.vendorTargetItem = selected
 			end
 		end,
 	})
@@ -2911,40 +2817,14 @@ do
 		end,
 	})
 
-	Tabs.settings:CreateSection("Player & UI")
+	Tabs.settings:CreateSection("System")
 
-	UI.controls.walkSpeedSlider = Tabs.settings:CreateSlider({
-		Name = "Walk Speed",
-		Range = { 16, 120 },
-		Increment = 2,
-		Suffix = " ws",
-		CurrentValue = 16,
-		Flag = "WalkSpeed",
-		Callback = function(val)
-			State.walkSpeed = val
-			local character = LocalPlayer.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			if humanoid then
-				humanoid.WalkSpeed = val
-			end
-		end,
-	})
-
-	UI.controls.jumpPowerSlider = Tabs.settings:CreateSlider({
-		Name = "Jump Power",
-		Range = { 50, 200 },
-		Increment = 5,
-		Suffix = " jp",
-		CurrentValue = 50,
-		Flag = "JumpPower",
-		Callback = function(val)
-			State.jumpPower = val
-			local character = LocalPlayer.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			if humanoid then
-				humanoid.UseJumpPower = true
-				humanoid.JumpPower = val
-			end
+	UI.controls.antiAfkToggle = Tabs.settings:CreateToggle({
+		Name = "Anti-AFK",
+		CurrentValue = true,
+		Flag = "AntiAfk",
+		Callback = function(enabled)
+			State.antiAfkEnabled = enabled
 		end,
 	})
 
@@ -3019,7 +2899,6 @@ do
 		end)
 		Fn.enforceBenchShiftUnlock()
 		Fn.syncSkipSetting()
-		Fn.applyPlayerMovementStats()
 		notify("Balut Hub", "Loaded successfully", 2)
 	end)
 
@@ -3057,11 +2936,13 @@ task.spawn(function()
 				continue
 			end
 
+			local phaseDur = getPhaseDuration(currentPhase)
+			local phaseStart = os.clock()
 			State.afkPhase = currentPhase
+			State.afkPhaseEnd = phaseStart + phaseDur
 			Fn.updateStatusReadout("Full AFK: " .. currentPhase)
 
-			local phaseStart = os.clock()
-			while isAlive() and State.fullAfkEnabled and (os.clock() - phaseStart) < getPhaseDuration(currentPhase) do
+			while isAlive() and State.fullAfkEnabled and (os.clock() - phaseStart) < phaseDur do
 				if Fn.isUlanActive() or State.christmasBusy or (Fn.isNightVendorActive() and State.vendorBusy) then
 					break
 				end
@@ -3086,6 +2967,7 @@ task.spawn(function()
 			end
 		else
 			State.afkPhase = "Idle"
+			State.afkPhaseEnd = 0
 			task.wait(0.35)
 		end
 	end
@@ -3094,7 +2976,6 @@ end)
 task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
-		Fn.applyPlayerMovementStats()
 		if State.autoEquipPetsEnabled and (os.clock() - Timers.equipBest >= 30) then
 			Timers.equipBest = os.clock()
 			Fn.fireEquipBestPets()
@@ -3104,7 +2985,7 @@ task.spawn(function()
 			Fn.tryClickX2()
 		end
 		Fn.updateStatusReadout()
-		task.wait(0.45)
+		task.wait(0.3)
 	end
 end)
 
@@ -3329,7 +3210,11 @@ task.spawn(function()
 								continue
 							end
 
-							local food = Fn.lookupFoodInfo(itemName) or { Name = itemName, Rarity = "Common", Price = tonumber(entry.Price) or 0 }
+							local entryRarity = entry.Rarity or entry.Tier or entry.FoodRarity
+							local food = Fn.lookupFoodInfo(itemName) or { Name = itemName, Rarity = entryRarity or "Common", Price = tonumber(entry.Price) or 0 }
+							if typeof(entryRarity) == "string" and entryRarity ~= "" and safeGet(food, "Rarity") == nil then
+								food.Rarity = entryRarity
+							end
 							local price = tonumber(entry.Price) or tonumber(safeGet(food, "Price")) or 0
 							if Fn.shouldBuyVendorFood(food, itemName) and price > 0 then
 								while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoNightVendorEnabled and Fn.isNightActive() do
@@ -3421,7 +3306,11 @@ task.spawn(function()
 						if okInfo and typeof(vInfo) == "table" and typeof(vInfo.Items) == "table" then
 							for _, entry in ipairs(vInfo.Items) do
 								if typeof(entry) == "table" and typeof(entry.Name) == "string" and not entry.SoldOut then
-									local food = Fn.lookupFoodInfo(entry.Name) or { Name = entry.Name, Rarity = "Common", Price = tonumber(entry.Price) or 0 }
+									local entryRarity = entry.Rarity or entry.Tier or entry.FoodRarity
+									local food = Fn.lookupFoodInfo(entry.Name) or { Name = entry.Name, Rarity = entryRarity or "Common", Price = tonumber(entry.Price) or 0 }
+									if typeof(entryRarity) == "string" and entryRarity ~= "" and safeGet(food, "Rarity") == nil then
+										food.Rarity = entryRarity
+									end
 									local price = tonumber(entry.Price) or tonumber(safeGet(food, "Price")) or 0
 									if Fn.shouldBuyVendorFood(food, entry.Name) and price > 0 and Fn.getCash() >= price then
 										Fn.invokeRemoteByName(pair.buy, entry.Name)
@@ -3495,7 +3384,7 @@ task.spawn(function()
 					if pad and Fn.isOnPad(pad, root.Position) then
 						State.rearmingThrowPad = true
 						isWalkingStep = true
-						Fn.updateStatusReadout("Waiting for Min Rarity")
+						Fn.updateStatusReadout("Waiting for Day Balut")
 						Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 					else
 						State.rearmingThrowPad = false
