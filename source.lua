@@ -14,18 +14,41 @@ end
 
 restoreExecutorIdentity()
 
-local Rayfield = (typeof(getgenv) == "function" and getgenv().Rayfield) or _G.Rayfield
-if typeof(Rayfield) ~= "table" then
-local ok, lib = pcall(function()
-return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
-end)
-if ok and typeof(lib) == "table" then
-Rayfield = lib
-end
+local Rayfield
+do
+	local loader = loadstring or load
+	local urls = {
+		"https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+		"https://sirius.menu/rayfield",
+	}
+	if typeof(loader) == "function" then
+		for _, url in ipairs(urls) do
+			local okHttp, src = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if okHttp and typeof(src) == "string" and src ~= "" then
+				local chunk, compileErr = loader(src)
+				if typeof(chunk) == "function" then
+					local okRun, lib = pcall(chunk)
+					if okRun and typeof(lib) == "table" then
+						Rayfield = lib
+						break
+					else
+						warn("Rayfield runtime error:", tostring(lib))
+					end
+				else
+					warn("Rayfield compile error:", tostring(compileErr))
+				end
+			else
+				warn("Rayfield fetch failed:", url, tostring(src))
+			end
+		end
+	end
 end
 
-if typeof(Rayfield) ~= "table" then
-return { loaded = false }
+if not Rayfield then
+	warn("Rayfield failed to load")
+	return
 end
 
 local Players = game:GetService("Players")
