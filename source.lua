@@ -22,7 +22,10 @@ local function safeHttpGet(url)
 	local ok, res = pcall(function()
 		return game:HttpGet(url)
 	end)
-	return ok and res or nil
+	if ok and typeof(res) == "string" and #res > 0 then
+		return res
+	end
+	return nil
 end
 
 local Rayfield
@@ -35,19 +38,19 @@ do
 	for _, url in ipairs(sources) do
 		local src = safeHttpGet(url)
 		if src then
-			local ok, lib = pcall(function()
-				return loadstring(src)()
-			end)
-			if ok and typeof(lib) == "table" and lib.CreateWindow then
-				Rayfield = lib
-				break
+			local chunk = loadstring(src)
+			if typeof(chunk) == "function" then
+				local ok, lib = pcall(chunk)
+				if ok and typeof(lib) == "table" and typeof(lib.CreateWindow) == "function" then
+					Rayfield = lib
+					break
+				end
 			end
 		end
 	end
 end
 
 if not Rayfield then
-	warn("[BalutHub] Rayfield failed to load - check executor HTTP permissions")
 	return
 end
 
@@ -63,11 +66,27 @@ while not LocalPlayer do
 	LocalPlayer = Players.LocalPlayer
 end
 
-local Shared = ReplicatedStorage:FindFirstChild("Shared")
-local NetFolder = Shared and Shared:FindFirstChild("Packages") and Shared.Packages:FindFirstChild("Net")
-local PlayerData = LocalPlayer:FindFirstChild("PlayerData")
-local OnPullUpBar = PlayerData and PlayerData:FindFirstChild("OnPullUpBar")
-local PullUpBarX2 = PlayerData and PlayerData:FindFirstChild("PullUpBarX2Active")
+local function getNetFolder()
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	local packages = shared and shared:FindFirstChild("Packages")
+	return packages and packages:FindFirstChild("Net")
+end
+
+local function getPlayerData()
+	return LocalPlayer:FindFirstChild("PlayerData")
+end
+
+local function isOnPullUpBar()
+	local pd = getPlayerData()
+	local v = pd and pd:FindFirstChild("OnPullUpBar")
+	return v and v:IsA("BoolValue") and v.Value or false
+end
+
+local function isPullUpBarX2()
+	local pd = getPlayerData()
+	local v = pd and pd:FindFirstChild("PullUpBarX2Active")
+	return v and v:IsA("BoolValue") and v.Value or false
+end
 
 local Window = Rayfield:CreateWindow({
 	Name = "Balut Hub",
@@ -111,6 +130,7 @@ local State = {
 	walkSpeed = 16,
 	jumpPower = 50,
 	vendorDone = false,
+	moveOwner = nil,
 	statusTime = "Day",
 	statusTarget = "Common",
 	statusAction = "Idle",
@@ -118,7 +138,7 @@ local State = {
 
 local RARITIES = {"Common","UnCommon","Rare","Epic","Legendary","Mythic","Divine","Cosmic","Secret","Eternal","Admin","Event","Limited"}
 local RANK = {}
-for i,r in ipairs(RARITIES) do
+for i, r in ipairs(RARITIES) do
 	RANK[r] = i
 	RANK[string.lower(r)] = i
 end
@@ -143,8 +163,9 @@ local function notify(title, text, dur)
 end
 
 local function fireRE(name, ...)
-	if not NetFolder then return false end
-	local re = NetFolder:FindFirstChild("RE/" .. name) or NetFolder:FindFirstChild(name)
+	local net = getNetFolder()
+	if not net then return false end
+	local re = net:FindFirstChild("RE/" .. name) or net:FindFirstChild(name)
 	if re and re:IsA("RemoteEvent") then
 		return pcall(function() re:FireServer(...) end)
 	end
@@ -152,8 +173,9 @@ local function fireRE(name, ...)
 end
 
 local function invokeRF(name, ...)
-	if not NetFolder then return false, nil end
-	local rf = NetFolder:FindFirstChild("RF/" .. name) or NetFolder:FindFirstChild(name)
+	local net = getNetFolder()
+	if not net then return false, nil end
+	local rf = net:FindFirstChild("RF/" .. name) or net:FindFirstChild(name)
 	if rf and rf:IsA("RemoteFunction") then
 		return pcall(function() return rf:InvokeServer(...) end)
 	end
@@ -166,23 +188,37 @@ local function getChar()
 	return c, c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
 end
 
-local function walkTo(pos, range, timeout)
+local function stopWalk()
+	State.moveOwner = nil
+	local _, h, root = getChar()
+	if h and root then
+		pcall(function() h:MoveTo(root.Position) end)
+	end
+end
+
+local function walkTo(pos, range, timeout, owner)
 	range = range or 4
 	timeout = timeout or 10
+	owner = owner or "default"
+	State.moveOwner = owner
 	local _, hum, root = getChar()
 	if not (hum and root and hum.Health > 0) then return false end
 	local start = os.clock()
 	local lastPos = root.Position
 	local lastCheck = start
 	pcall(function() hum:MoveTo(pos) end)
-	while State.running and (root.Position - pos).Magnitude > range do
-		if os.clock() - start > timeout then return false end
+	while State.running and State.moveOwner == owner and (root.Position - pos).Magnitude > range do
+		if os.clock() - start > timeout then
+			return false
+		end
 		if os.clock() - lastCheck > 1.1 then
 			if (root.Position - lastPos).Magnitude < 1.2 then
 				pcall(function()
 					hum.Jump = true
 					task.wait(0.25)
-					hum:MoveTo(pos)
+					if State.running and State.moveOwner == owner then
+						hum:MoveTo(pos)
+					end
 				end)
 			end
 			lastPos = root.Position
@@ -190,7 +226,7 @@ local function walkTo(pos, range, timeout)
 		end
 		task.wait(0.12)
 	end
-	return (root.Position - pos).Magnitude <= range
+	return State.moveOwner == owner and (root.Position - pos).Magnitude <= range
 end
 
 local Cache = {}
@@ -318,7 +354,6 @@ local function updateStatus()
 	end
 end
 
--- UI
 Tabs.Main:CreateSection("Status")
 StatusLabel = Tabs.Main:CreateParagraph({
 	Title = "Status",
@@ -338,7 +373,11 @@ Tabs.Main:CreateToggle({
 		State.autoBuy = v
 		State.autoNightVendor = v
 		State.antiAfk = true
-		if v then notify("AFK", "Full AFK ON") else stopWalk() end
+		if v then
+			notify("AFK", "Full AFK ON")
+		else
+			stopWalk()
+		end
 		updateStatus()
 	end,
 })
@@ -370,7 +409,11 @@ Tabs.Farm:CreateToggle({
 	Name = "Auto Throw",
 	CurrentValue = false,
 	Flag = "AutoThrow",
-	Callback = function(v) State.autoThrow = v updateStatus() end,
+	Callback = function(v)
+		State.autoThrow = v
+		if not v and State.moveOwner == "throw" then stopWalk() end
+		updateStatus()
+	end,
 })
 Tabs.Farm:CreateDropdown({
 	Name = "Day Min Rarity",
@@ -402,13 +445,21 @@ Tabs.Farm:CreateToggle({
 	Name = "Auto Roll",
 	CurrentValue = false,
 	Flag = "AutoRoll",
-	Callback = function(v) State.autoRoll = v updateStatus() end,
+	Callback = function(v)
+		State.autoRoll = v
+		if not v and State.moveOwner == "roll" then stopWalk() end
+		updateStatus()
+	end,
 })
 Tabs.Farm:CreateToggle({
 	Name = "Auto Bench",
 	CurrentValue = false,
 	Flag = "AutoBench",
-	Callback = function(v) State.autoBench = v updateStatus() end,
+	Callback = function(v)
+		State.autoBench = v
+		if not v and State.moveOwner == "bench" then stopWalk() end
+		updateStatus()
+	end,
 })
 
 Tabs.Shop:CreateSection("Balut Shop")
@@ -506,18 +557,11 @@ Tabs.Settings:CreateButton({
 	Name = "Destroy UI",
 	Callback = function()
 		State.running = false
+		stopWalk()
 		pcall(function() Rayfield:Destroy() end)
 	end,
 })
 
-local function stopWalk()
-	local _, h = getChar()
-	if h and h.RootPart then
-		pcall(function() h:MoveTo(h.RootPart.Position) end)
-	end
-end
-
--- Anti AFK
 LocalPlayer.Idled:Connect(function()
 	if State.antiAfk and State.running then
 		pcall(function()
@@ -538,7 +582,18 @@ LocalPlayer.CharacterAdded:Connect(function(c)
 	end
 end)
 
--- Loops
+local function needVendor()
+	return (State.autoNightVendor or State.autoVendors or State.fullAfk) and isNight() and not State.vendorDone and findVendor() ~= nil
+end
+
+local function needThrow()
+	return (State.autoThrow or State.fullAfk) and pickBalut() ~= nil and getPad() ~= nil
+end
+
+local function needRoll()
+	return (State.autoRoll or State.fullAfk) and not needThrow() and getRollPos() ~= nil
+end
+
 task.spawn(function()
 	while State.running do
 		updateStatus()
@@ -548,16 +603,18 @@ end)
 
 task.spawn(function()
 	while State.running do
-		if State.autoBench or State.fullAfk then
+		if (State.autoBench or State.fullAfk) and not needVendor() and not needThrow() and not needRoll() then
 			local _, hum, root = getChar()
 			if hum and root and hum.Health > 0 then
-				if OnPullUpBar and OnPullUpBar.Value then
-					if PullUpBarX2 and not PullUpBarX2.Value then
+				if isOnPullUpBar() then
+					if not isPullUpBarX2() then
 						fireRE("RequestPullUpBarX2Boost")
 					end
 				else
 					local pos = getBenchPos()
-					if pos then walkTo(pos, 3.5, 8) end
+					if pos then
+						walkTo(pos, 3.5, 8, "bench")
+					end
 				end
 			end
 		end
@@ -567,12 +624,16 @@ end)
 
 task.spawn(function()
 	while State.running do
-		if State.autoRoll or State.fullAfk then
+		if (State.autoRoll or State.fullAfk) and not needVendor() and not needThrow() then
 			local pos = getRollPos()
 			local _, hum, root = getChar()
 			if pos and hum and root and hum.Health > 0 then
+				if isOnPullUpBar() then
+					fireRE("RequestPullUpBarStopTraining")
+					task.wait(0.35)
+				end
 				if (root.Position - pos).Magnitude > 9 then
-					walkTo(pos, 7, 9)
+					walkTo(pos, 7, 9, "roll")
 				else
 					local ok, res = invokeRF("RollFood")
 					if ok and typeof(res) == "table" and res.Results then
@@ -597,42 +658,42 @@ end)
 
 task.spawn(function()
 	while State.running do
-		if State.autoThrow or State.fullAfk then
+		if (State.autoThrow or State.fullAfk) and not needVendor() then
 			local char, hum, root = getChar()
 			if hum and root and hum.Health > 0 then
-				if OnPullUpBar and OnPullUpBar.Value then
-					fireRE("RequestPullUpBarStopTraining")
-					task.wait(0.35)
-				end
 				local tool = pickBalut()
-				if tool then
+				local pad = getPad()
+				if tool and pad then
+					if isOnPullUpBar() then
+						fireRE("RequestPullUpBarStopTraining")
+						task.wait(0.35)
+					end
 					if tool.Parent ~= char then
 						pcall(function() hum:EquipTool(tool) end)
 						task.wait(0.2)
 					end
-					local pad = getPad()
-					if pad then
-						if (root.Position - pad.Position).Magnitude > 2.8 then
-							walkTo(pad.Position, 2.2, 7)
-						else
-							if State.skipAnim then
-								for _, tr in ipairs(hum:GetPlayingAnimationTracks()) do
-									local n = string.lower(tr.Name or "")
-									if n:find("throw") or n:find("stance") or n:find("wind") then
-										pcall(function() tr:Stop(0) end)
-									end
+					if (root.Position - pad.Position).Magnitude > 2.8 then
+						walkTo(pad.Position, 2.2, 7, "throw")
+					else
+						if State.skipAnim then
+							for _, tr in ipairs(hum:GetPlayingAnimationTracks()) do
+								local n = string.lower(tr.Name or "")
+								if n:find("throw") or n:find("stance") or n:find("wind") then
+									pcall(function() tr:Stop(0) end)
 								end
 							end
-							if State.autoGoBack then
-								task.wait(0.7)
-								local b = getBenchPos()
-								if b then walkTo(b, 4, 5) end
+						end
+						pcall(function()
+							if tool.Parent == char then
+								tool:Activate()
 							end
+						end)
+						task.wait(0.55)
+						if State.autoGoBack and not pickBalut() then
+							local b = getBenchPos()
+							if b then walkTo(b, 4, 5, "throw") end
 						end
 					end
-				elseif State.autoBench or State.fullAfk then
-					local b = getBenchPos()
-					if b then walkTo(b, 3.5, 6) end
 				end
 			end
 		end
@@ -646,12 +707,12 @@ task.spawn(function()
 			local v = findVendor()
 			local _, hum, root = getChar()
 			if v and hum and root and hum.Health > 0 then
-				if OnPullUpBar and OnPullUpBar.Value then
+				if isOnPullUpBar() then
 					fireRE("RequestPullUpBarStopTraining")
 					task.wait(0.35)
 				end
 				if (root.Position - v.Position).Magnitude > 11 then
-					walkTo(v.Position, 9, 11)
+					walkTo(v.Position, 9, 11, "vendor")
 				else
 					local ok, info = invokeRF("VendorInfo")
 					if ok and typeof(info) == "table" and info.Active and typeof(info.Items) == "table" then
@@ -675,6 +736,7 @@ task.spawn(function()
 	while State.running do
 		if State.autoSantaPresents or State.autoSantaGifts or State.fullAfk then
 			for _, o in ipairs(Workspace:GetDescendants()) do
+				if not State.running then break end
 				if o:IsA("ProximityPrompt") and o.Enabled then
 					local n = string.lower(o.Name .. (o.Parent and o.Parent.Name or ""))
 					if n:find("present") or n:find("gift") or n:find("santa") or n:find("pasko") then
@@ -682,7 +744,7 @@ task.spawn(function()
 						if part then
 							local _, _, root = getChar()
 							if root and (root.Position - part.Position).Magnitude < 35 then
-								walkTo(part.Position, 5, 5)
+								walkTo(part.Position, 5, 5, "event")
 								pcall(function()
 									if typeof(fireproximityprompt) == "function" then
 										fireproximityprompt(o)
@@ -709,10 +771,11 @@ task.spawn(function()
 			local ae = ReplicatedStorage:FindFirstChild("ActiveEvents")
 			if ae and ae:FindFirstChild("UlanNgBalut") then
 				for _, o in ipairs(Workspace:GetDescendants()) do
+					if not State.running then break end
 					if o:IsA("BasePart") and string.lower(o.Name):find("balut") then
 						local _, _, root = getChar()
 						if root and (root.Position - o.Position).Magnitude < 45 then
-							walkTo(o.Position, 3.5, 4)
+							walkTo(o.Position, 3.5, 4, "event")
 						end
 					end
 				end
