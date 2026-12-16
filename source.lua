@@ -44,6 +44,7 @@ local VirtualUser = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local GuiService = game:GetService("GuiService")
 local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
 
@@ -103,7 +104,6 @@ local State = {
 	autoBenchEnabled = false,
 	autoBuyBalutsEnabled = false,
 	buyMinRarity = "Rare",
-	autoVendorsEnabled = false,
 	autoNightVendorEnabled = false,
 	vendorMinRarity = "Rare",
 	vendorBusy = false,
@@ -112,7 +112,6 @@ local State = {
 	vendorPurchasedCounts = {},
 	vendorInitialStock = {},
 	vendorSoldOutItems = {},
-	regularVendorCooldowns = {},
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
@@ -130,7 +129,6 @@ local Timers = {
 	onPadIdleSince = 0,
 	revealClick = 0,
 	nightVendorCheck = 0,
-	regularVendorCheck = 0,
 	santaWorld = 0,
 	ulanPoll = 0,
 }
@@ -267,6 +265,7 @@ local Data = {
 	BALUT_RARITY_RANK_LOWER = {},
 	BALUT_RARITY_BY_LOWER = {},
 	rarityKeywordsDesc = {},
+	knownFoodKeysDesc = {},
 	foodScoreMap = {},
 	foodScoreMapLower = {},
 	foodRarityMap = {},
@@ -356,6 +355,22 @@ local function resolveRarityLabel(raw)
 	return Data.BALUT_RARITY_BY_LOWER[low] or trimmed
 end
 
+local function rebuildKnownFoodKeys()
+	table.clear(Data.knownFoodKeysDesc)
+	for lowKey, rarityName in pairs(Data.foodRarityMapLower) do
+		if #lowKey >= 3 then
+			table.insert(Data.knownFoodKeysDesc, {
+				lower = lowKey,
+				rarity = rarityName,
+				score = Data.foodScoreMapLower[lowKey] or 0,
+			})
+		end
+	end
+	table.sort(Data.knownFoodKeysDesc, function(a, b)
+		return #a.lower > #b.lower
+	end)
+end
+
 local function recordFoodMetadata(keyName, rStr, score, price)
 	if typeof(keyName) ~= "string" or keyName == "" then
 		return
@@ -363,11 +378,15 @@ local function recordFoodMetadata(keyName, rStr, score, price)
 	local norm = normalizeFoodKey(keyName)
 	local lowKey = string.lower(keyName)
 	local lowNorm = string.lower(norm)
+	local addedNew = Data.foodRarityMapLower[lowKey] == nil
 	Data.foodRarityMap[keyName] = rStr
 	Data.foodRarityMapLower[lowKey] = rStr
 	Data.foodScoreMap[keyName] = score
 	Data.foodScoreMapLower[lowKey] = score
 	if norm ~= "" then
+		if Data.foodRarityMapLower[lowNorm] == nil then
+			addedNew = true
+		end
 		Data.foodRarityMap[norm] = rStr
 		Data.foodRarityMapLower[lowNorm] = rStr
 		Data.foodScoreMap[norm] = score
@@ -380,6 +399,9 @@ local function recordFoodMetadata(keyName, rStr, score, price)
 			Data.foodPriceMap[norm] = price
 			Data.foodPriceMapLower[lowNorm] = price
 		end
+	end
+	if addedNew then
+		rebuildKnownFoodKeys()
 	end
 end
 
@@ -401,7 +423,21 @@ local function isThrowTimerKey(keyStr)
 		return false
 	end
 	local u = string.upper(keyStr)
-	if u == "TIMING_SECTIONS" or u == "PAD_NAME" or u == "MAX_DISTANCE" or u == "MIN_DISTANCE" or u == "GRAVITY" or u == "FOV" then
+	if u == "TIMING_SECTIONS"
+		or u == "PAD_NAME"
+		or u == "MAX_DISTANCE"
+		or u == "MIN_DISTANCE"
+		or u == "GRAVITY"
+		or u == "FOV"
+		or u == "POWER"
+		or u == "FORCE"
+		or u == "RADIUS"
+		or u == "OFFSET"
+		or u == "HEIGHT"
+		or u == "SCALE"
+		or u == "MULTIPLIER"
+		or u == "CHANCE"
+		or u == "ODDS" then
 		return false
 	end
 	return u:find("TIME") ~= nil
@@ -420,10 +456,14 @@ local function isThrowTimerKey(keyStr)
 		or u:find("SETTLE") ~= nil
 		or u:find("EAT") ~= nil
 		or u:find("TRANSITION") ~= nil
+		or u:find("INTERVAL") ~= nil
+		or u:find("LENGTH") ~= nil
+		or u:find("SPAN") ~= nil
+		or u:find("PERIOD") ~= nil
 end
 
 local function snapshotThrowConfigTimers(cfg, depth, seen)
-	if typeof(cfg) ~= "table" or isSignalLike(cfg) or depth > 3 or seen[cfg] then
+	if typeof(cfg) ~= "table" or isSignalLike(cfg) or depth > 4 or seen[cfg] then
 		return
 	end
 	seen[cfg] = true
@@ -431,7 +471,7 @@ local function snapshotThrowConfigTimers(cfg, depth, seen)
 		if typeof(k) == "string" then
 			if typeof(v) == "number" and isThrowTimerKey(k) then
 				table.insert(Mod.throwConfigSnapshots, { tbl = cfg, key = k, val = v })
-			elseif typeof(v) == "table" and not isSignalLike(v) and (isThrowTimerKey(k) or depth == 0) then
+			elseif typeof(v) == "table" and not isSignalLike(v) then
 				snapshotThrowConfigTimers(v, depth + 1, seen)
 			end
 		end
@@ -439,7 +479,7 @@ local function snapshotThrowConfigTimers(cfg, depth, seen)
 end
 
 local function extractFoodEntriesFromTable(tbl, depth, seen)
-	if typeof(tbl) ~= "table" or isSignalLike(tbl) or depth > 3 or seen[tbl] then
+	if typeof(tbl) ~= "table" or isSignalLike(tbl) or depth > 4 or seen[tbl] then
 		return
 	end
 	seen[tbl] = true
@@ -489,7 +529,7 @@ local function parseConfigTable(modName, cfg)
 	end
 	local lower = string.lower(modName)
 
-	if lower:find("food") and not lower:find("roll") then
+	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") then
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
 			local order = safeGet(cfg, orderKey)
 			if typeof(order) == "table" and not isSignalLike(order) then
@@ -682,29 +722,6 @@ function Fn.fireRemoteByName(remoteName, ...)
 		end
 	end
 	return false
-end
-
-function Fn.fireProximityPrompt(prompt)
-	if not prompt or not prompt.Parent then
-		return
-	end
-	local hold = 0.45
-	pcall(function()
-		prompt.Enabled = true
-		prompt.RequiresLineOfSight = false
-		hold = math.max(0.4, (prompt.HoldDuration or 0.4) + 0.05)
-	end)
-	if typeof(fireproximityprompt) == "function" then
-		pcall(fireproximityprompt, prompt, hold)
-		return
-	end
-	pcall(function()
-		prompt:InputHoldBegin()
-	end)
-	task.wait(hold)
-	pcall(function()
-		prompt:InputHoldEnd()
-	end)
 end
 
 local Nav = {
@@ -1183,6 +1200,18 @@ function Fn.lookupFoodInfo(foodName)
 			Price = Data.foodPriceMap[foodName] or Data.foodPriceMapLower[low] or Data.foodPriceMap[norm] or 0,
 		}
 	end
+
+	for _, known in ipairs(Data.knownFoodKeysDesc) do
+		if low:find(known.lower, 1, true) or (lowNorm ~= "" and lowNorm:find(known.lower, 1, true)) then
+			recordFoodMetadata(foodName, known.rarity, known.score, Data.foodPriceMapLower[known.lower])
+			return {
+				Name = if norm ~= "" then norm else foodName,
+				Rarity = known.rarity,
+				Price = Data.foodPriceMapLower[known.lower] or 0,
+			}
+		end
+	end
+
 	return nil
 end
 
@@ -1290,8 +1319,15 @@ function Fn.stopThrowAnimations()
 	end
 	for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
 		local nameLower = string.lower(track.Name or "")
-		if nameLower:find("throw") or nameLower:find("windup") or nameLower:find("stance") or nameLower:find("release") or nameLower:find("attract") or nameLower:find("reveal") then
+		if nameLower:find("throw")
+			or nameLower:find("windup")
+			or nameLower:find("stance")
+			or nameLower:find("release")
+			or nameLower:find("attract")
+			or nameLower:find("reveal")
+			or nameLower:find("hatch") then
 			pcall(function()
+				track:AdjustSpeed(100)
 				track:Stop(0)
 			end)
 		end
@@ -1393,6 +1429,10 @@ function Fn.isBalutTool(tool)
 	if typeof(catAttr) == "string" and seedsCat ~= nil and tool:GetAttribute(catAttr) == seedsCat then
 		return true
 	end
+	local lowName = string.lower(tool.Name or "")
+	if lowName:find("balut") or lowName:find("penoy") or lowName:find("abnoy") or lowName:find("kwek") or lowName:find("tokneneng") then
+		return true
+	end
 	return false
 end
 
@@ -1403,6 +1443,7 @@ function Fn.getBalutToolInfo(tool)
 	local rawAttrName = tool:GetAttribute("FoodName")
 		or tool:GetAttribute("ItemName")
 		or tool:GetAttribute("SeedName")
+		or tool:GetAttribute("Id")
 		or tool:GetAttribute("Name")
 	local foodName = if typeof(rawAttrName) == "string" and rawAttrName ~= ""
 		then rawAttrName
@@ -1424,6 +1465,13 @@ function Fn.getBalutToolInfo(tool)
 		local info = Fn.lookupFoodInfo(foodName)
 		if typeof(info) == "table" then
 			rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
+		end
+	end
+
+	if not rarity and normName ~= "" and normName ~= foodName then
+		local infoNorm = Fn.lookupFoodInfo(normName)
+		if typeof(infoNorm) == "table" then
+			rarity = resolveRarityLabel(safeGet(infoNorm, "Rarity") or safeGet(infoNorm, "Tier") or safeGet(infoNorm, "FoodRarity") or safeGet(infoNorm, "Grade"))
 		end
 	end
 
@@ -1449,7 +1497,7 @@ function Fn.getBalutToolInfo(tool)
 	end
 
 	if not rarity then
-		for _, child in ipairs(tool:GetChildren()) do
+		for _, child in ipairs(tool:GetDescendants()) do
 			if child:IsA("StringValue") then
 				local cl = string.lower(child.Name)
 				if cl:find("rarity") or cl:find("tier") or cl:find("grade") or Data.BALUT_RARITY_BY_LOWER[string.lower(child.Value)] then
@@ -1459,12 +1507,23 @@ function Fn.getBalutToolInfo(tool)
 						break
 					end
 				end
+			elseif child:IsA("TextLabel") and child.Text ~= "" then
+				local cleanText = string.lower(child.Text:gsub("<[^>]+>", ""))
+				for _, kw in ipairs(Data.rarityKeywordsDesc) do
+					if cleanText:find(kw.lower, 1, true) then
+						rarity = kw.name
+						break
+					end
+				end
+				if rarity then
+					break
+				end
 			end
 		end
 	end
 
 	if not rarity then
-		local searchStr = string.lower(foodName .. " " .. tool.Name)
+		local searchStr = string.lower(foodName .. " " .. tool.Name .. " " .. (tool.ToolTip or ""))
 		for _, kw in ipairs(Data.rarityKeywordsDesc) do
 			if searchStr:find(kw.lower, 1, true) then
 				rarity = kw.name
@@ -1583,23 +1642,31 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 		return
 	end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if not humanoid then
-		return
-	end
-	local heldTool = character:FindFirstChildWhichIsA("Tool")
-	if not (heldTool and Fn.isBalutTool(heldTool)) then
-		return
-	end
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local bestTool = Fn.pickBestBalutTool()
-	if not Fn.isBalutToolAllowed(heldTool) or (bestTool ~= nil and heldTool ~= bestTool) then
-		pcall(function()
-			humanoid:UnequipTools()
-		end)
-		if bestTool and bestTool.Parent == LocalPlayer:FindFirstChildOfClass("Backpack") then
-			pcall(function()
-				humanoid:EquipTool(bestTool)
-			end)
+
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("Tool") and Fn.isBalutTool(child) then
+			if not Fn.isBalutToolAllowed(child) or (bestTool ~= nil and child ~= bestTool) then
+				if humanoid then
+					pcall(function()
+						humanoid:UnequipTools()
+					end)
+				end
+				if backpack and child.Parent == character then
+					pcall(function()
+						child.Parent = backpack
+					end)
+				end
+			end
 		end
+	end
+
+	local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
+	if throwPhase == "Idle" and humanoid and bestTool and backpack and bestTool.Parent == backpack then
+		pcall(function()
+			humanoid:EquipTool(bestTool)
+		end)
 	end
 end
 
@@ -1612,7 +1679,8 @@ function Fn.bindCharacterWatchers(character)
 		end)
 	end)
 	trackConnection(character.ChildAdded, function(child)
-		if child:IsA("Tool") then
+		if child:IsA("Tool") and isAlive() then
+			Fn.enforceAllowedEquippedBalut(character)
 			task.defer(function()
 				if isAlive() then
 					Fn.enforceAllowedEquippedBalut(character)
@@ -1644,7 +1712,7 @@ end
 
 function Fn.handleRevealChoicesUi()
 	local now = os.clock()
-	local minClickGap = if State.skipThrowEnabled then 0.03 else 0.25
+	local minClickGap = if State.skipThrowEnabled then 0.016 else 0.25
 	if now - Timers.revealClick < minClickGap then
 		return
 	end
@@ -1778,74 +1846,6 @@ function Fn.findNightVendorRoot()
 		end
 	end
 	return nil, nil
-end
-
-function Fn.findRegularVendors()
-	return cacheGet("regularVendors", 4.0, function()
-		local results = {}
-		local rawNightPrompt = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "PROMPT_NAME")
-		local nightPromptName = if typeof(rawNightPrompt) == "string" and rawNightPrompt ~= "" then rawNightPrompt else "VendorPrompt"
-		local scanRoots = { Workspace:FindFirstChild("Functional"), Workspace }
-		local seen = {}
-
-		for _, root in ipairs(scanRoots) do
-			if root then
-				for _, obj in ipairs(root:GetDescendants()) do
-					pcall(function()
-						if obj:IsA("ProximityPrompt") and obj.Enabled then
-							local pName = obj.Name
-							local parentName = obj.Parent and obj.Parent.Name or ""
-							local grandName = (obj.Parent and obj.Parent.Parent and obj.Parent.Parent.Name) or ""
-							local combined = string.lower(pName .. " " .. parentName .. " " .. grandName)
-							if (combined:find("vendor") or combined:find("merchant") or combined:find("shop") or combined:find("market"))
-								and not combined:find("night")
-								and not combined:find("roll")
-								and pName ~= nightPromptName then
-								local targetPart = if obj.Parent and obj.Parent:IsA("BasePart")
-									then obj.Parent
-									elseif obj.Parent and obj.Parent:IsA("Model") then (obj.Parent.PrimaryPart or obj.Parent:FindFirstChild("HumanoidRootPart") or obj.Parent:FindFirstChildWhichIsA("BasePart"))
-									else nil
-								if targetPart and not seen[targetPart] then
-									seen[targetPart] = true
-									table.insert(results, {
-										id = tostring(obj:GetFullName()),
-										part = targetPart,
-										prompt = obj,
-										name = parentName ~= "" and parentName or pName,
-									})
-								end
-							end
-						end
-					end)
-				end
-			end
-		end
-		return results
-	end)
-end
-
-function Fn.discoverRegularVendorRemotes()
-	return cacheGet("regularVendorRemotes", 15.0, function()
-		local pairsList = {}
-		local rc = typeof(Mod.RemoteConfig) == "table" and Mod.RemoteConfig or nil
-		if rc then
-			for key, val in pairs(rc) do
-				if typeof(key) == "string" and typeof(val) == "table" and not isSignalLike(val) then
-					local kl = string.lower(key)
-					if (kl:find("vendor") or kl:find("merchant") or kl:find("shop")) and not kl:find("night") then
-						local infoDef = safeGet(val, "GetInfo") or safeGet(val, "Info") or safeGet(val, "GetStock")
-						local buyDef = safeGet(val, "Buy") or safeGet(val, "Purchase")
-						local infoName = typeof(infoDef) == "table" and safeGet(infoDef, "Name")
-						local buyName = typeof(buyDef) == "table" and safeGet(buyDef, "Name")
-						if typeof(infoName) == "string" and typeof(buyName) == "string" then
-							table.insert(pairsList, { info = infoName, buy = buyName })
-						end
-					end
-				end
-			end
-		end
-		return pairsList
-	end)
 end
 
 function Fn.fireEquipBestPets()
@@ -2479,6 +2479,14 @@ function Fn.installGameHooks()
 		installedHooks.ThrowInput = true
 		Mod.origWaitForPress = Mod.ThrowInput.WaitForPress
 		Mod.ThrowInput.WaitForPress = function(...)
+			if isAlive() and Fn.isThrowWorkActive() then
+				local character = LocalPlayer.Character
+				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
+				if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
+					Fn.enforceAllowedEquippedBalut(character)
+					return Mod.origWaitForPress(...)
+				end
+			end
 			if isAlive() and State.skipThrowEnabled then
 				return true
 			end
@@ -2493,8 +2501,17 @@ function Fn.installGameHooks()
 
 	if typeof(Mod.SkipSetting) == "table" and not installedHooks.SkipSetting then
 		installedHooks.SkipSetting = true
+		Mod.origSkipIsEnabled = Mod.SkipSetting.IsEnabled
 		Mod.origSkipPressed = Mod.SkipSetting.Pressed
 		Mod.origSkipScale = Mod.SkipSetting.Scale
+		if typeof(Mod.SkipSetting.IsEnabled) == "function" then
+			Mod.SkipSetting.IsEnabled = function()
+				if isAlive() and State.skipThrowEnabled then
+					return true
+				end
+				return Mod.origSkipIsEnabled()
+			end
+		end
 		Mod.SkipSetting.Pressed = function()
 			if isAlive() and State.skipThrowEnabled then
 				return true
@@ -2506,7 +2523,7 @@ function Fn.installGameHooks()
 		end
 		Mod.SkipSetting.Scale = function()
 			if isAlive() and State.skipThrowEnabled then
-				return 1000
+				return 10000
 			end
 			if typeof(Mod.origSkipScale) == "function" then
 				return Mod.origSkipScale()
@@ -2599,7 +2616,6 @@ function Fn.resetConfigToDefaults()
 	State.autoBenchEnabled = false
 	State.autoBuyBalutsEnabled = false
 	State.buyMinRarity = "Rare"
-	State.autoVendorsEnabled = false
 	State.autoNightVendorEnabled = false
 	State.vendorMinRarity = "Rare"
 	State.vendorBusy = false
@@ -2622,7 +2638,6 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.skipThrowToggle, val = false },
 		{ ctrl = UI.controls.autoBenchToggle, val = false },
 		{ ctrl = UI.controls.autoBuyBalutsToggle, val = false },
-		{ ctrl = UI.controls.autoVendorsToggle, val = false },
 		{ ctrl = UI.controls.autoNightVendorToggle, val = false },
 		{ ctrl = UI.controls.autoPresentToggle, val = false },
 		{ ctrl = UI.controls.autoBalutRainToggle, val = false },
@@ -2650,6 +2665,10 @@ function Fn.resetConfigToDefaults()
 			end)
 		end
 	end
+
+	pcall(function()
+		Rayfield:SaveConfiguration()
+	end)
 
 	Fn.updateStatusReadout("Idle")
 	notify("Config Reset", "All settings and saved configuration have been restored to defaults.", 3)
@@ -2707,15 +2726,30 @@ local function syncGameData()
 			{ key = "FoodConfig", name = "FoodConfig" },
 			{ key = "FoodRollConfig", name = "FoodRollConfig" },
 			{ key = "NightMarketConfig", name = "NightMarketConfig" },
+			{ key = "InventoryConfig", name = "InventoryConfig" },
+			{ key = "ThrowConfig", name = "ThrowConfig" },
 		}
 
 		for _, item in ipairs(priorityTargets) do
-			local inst = configsFolder:FindFirstChild(item.name)
+			local inst = configsFolder:FindFirstChild(item.name, true)
 			if inst and inst:IsA("ModuleScript") then
 				local ok, res = pcall(dynRequire, inst)
 				if ok and typeof(res) == "table" then
 					Mod[item.key] = res
 					pcall(parseConfigTable, item.name, res)
+				end
+			end
+		end
+
+		for _, child in ipairs(configsFolder:GetDescendants()) do
+			if child:IsA("ModuleScript") then
+				local cl = string.lower(child.Name)
+				if (cl:find("food") or cl:find("balut") or cl:find("seed")) and not cl:find("roll") and Mod[child.Name] == nil then
+					local ok, res = pcall(dynRequire, child)
+					if ok and typeof(res) == "table" then
+						Mod[child.Name] = res
+						pcall(parseConfigTable, child.Name, res)
+					end
 				end
 			end
 		end
@@ -2735,8 +2769,6 @@ local function syncGameData()
 		end
 
 		local asyncTargets = {
-			{ key = "InventoryConfig", name = "InventoryConfig" },
-			{ key = "ThrowConfig", name = "ThrowConfig" },
 			{ key = "AFKConfig", name = "AFKConfig" },
 			{ key = "PlaytimeRewardsConfig", name = "PlaytimeRewardsConfig" },
 		}
@@ -2833,7 +2865,6 @@ local function cleanup()
 	State.appliedSkipActive = false
 	State.autoBenchEnabled = false
 	State.autoBuyBalutsEnabled = false
-	State.autoVendorsEnabled = false
 	State.autoNightVendorEnabled = false
 	State.vendorBusy = false
 	State.autoPresentEnabled = false
@@ -2859,6 +2890,9 @@ local function cleanup()
 		end
 	end
 	if typeof(Mod.SkipSetting) == "table" then
+		if Mod.origSkipIsEnabled then
+			Mod.SkipSetting.IsEnabled = Mod.origSkipIsEnabled
+		end
 		if Mod.origSkipPressed then
 			Mod.SkipSetting.Pressed = Mod.origSkipPressed
 		end
@@ -3063,19 +3097,7 @@ do
 		end,
 	})
 
-	Tabs.shop:CreateSection("Vendors")
-
-	UI.controls.autoVendorsToggle = Tabs.shop:CreateToggle({
-		Name = "Auto Vendors",
-		CurrentValue = false,
-		Flag = "AutoVendors",
-		Callback = function(enabled)
-			State.autoVendorsEnabled = enabled
-			if not enabled then
-				Fn.stopWalk("RegularVendor")
-			end
-		end,
-	})
+	Tabs.shop:CreateSection("Night Vendor")
 
 	UI.controls.autoNightVendorToggle = Tabs.shop:CreateToggle({
 		Name = "Auto Night Vendor",
@@ -3160,6 +3182,21 @@ do
 	restoreExecutorIdentity()
 	Fn.setupUlanListeners()
 	syncGameData()
+
+	trackConnection(RunService.Heartbeat, function()
+		if not isAlive() then
+			return
+		end
+		if Fn.isThrowWorkActive() then
+			Fn.enforceAllowedEquippedBalut()
+		end
+		if State.skipThrowEnabled then
+			Fn.syncThrowSkipTimers(true)
+			Fn.stopThrowAnimations()
+			pcall(Fn.pressEggHatchContinue)
+			Fn.handleRevealChoicesUi()
+		end
+	end)
 
 	trackConnection(LocalPlayer.Idled, function()
 		if isAlive() and State.antiAfkEnabled then
@@ -3595,79 +3632,7 @@ task.spawn(function()
 			Fn.stopWalk("NightVendor")
 		end
 
-		if State.autoVendorsEnabled and not State.vendorBusy and not State.christmasBusy and not Fn.isUlanActive() then
-			if os.clock() - Timers.regularVendorCheck >= 2.5 then
-				Timers.regularVendorCheck = os.clock()
-				local remotePairs = Fn.discoverRegularVendorRemotes()
-				local vendors = Fn.findRegularVendors()
-				local character = LocalPlayer.Character
-				local root = character and character:FindFirstChild("HumanoidRootPart")
-
-				if root and (#vendors > 0 or #remotePairs > 0) then
-					for _, v in ipairs(vendors) do
-						if not isAlive() or not State.autoVendorsEnabled then
-							break
-						end
-						local cd = State.regularVendorCooldowns[v.id] or 0
-						if os.clock() - cd >= 12 and v.part and v.part.Parent then
-							local dist = (root.Position - v.part.Position).Magnitude
-							if dist > 8 then
-								Fn.updateStatusReadout("Regular Vendor")
-								Fn.stepWalkTo(v.part.Position, 7, "RegularVendor", 78)
-							else
-								Fn.stopWalk("RegularVendor")
-								State.regularVendorCooldowns[v.id] = os.clock()
-								if v.prompt and v.prompt.Parent then
-									Fn.fireProximityPrompt(v.prompt)
-								end
-							end
-							break
-						end
-					end
-
-					for _, pair in ipairs(remotePairs) do
-						local okInfo, vInfo = Fn.invokeRemoteByName(pair.info)
-						if okInfo and typeof(vInfo) == "table" and typeof(vInfo.Items) == "table" then
-							for _, entry in ipairs(vInfo.Items) do
-								if typeof(entry) == "table" and typeof(entry.Name) == "string" and not entry.SoldOut then
-									local entryRarity = entry.Rarity or entry.Tier or entry.FoodRarity
-									local food = Fn.lookupFoodInfo(entry.Name) or { Name = entry.Name, Rarity = entryRarity or "Common", Price = tonumber(entry.Price) or 0 }
-									if typeof(entryRarity) == "string" and entryRarity ~= "" and safeGet(food, "Rarity") == nil then
-										food.Rarity = entryRarity
-									end
-									local price = tonumber(entry.Price) or tonumber(safeGet(food, "Price")) or 0
-									if Fn.shouldBuyVendorFood(food, entry.Name) and price > 0 and Fn.getCash() >= price then
-										Fn.invokeRemoteByName(pair.buy, entry.Name)
-										task.wait(0.12)
-									end
-								end
-							end
-						end
-					end
-				else
-					Fn.stopWalk("RegularVendor")
-				end
-			end
-		else
-			Fn.stopWalk("RegularVendor")
-		end
-
 		task.wait(0.3)
-	end
-end)
-
-task.spawn(function()
-	restoreExecutorIdentity()
-	while isAlive() do
-		if State.skipThrowEnabled then
-			Fn.syncThrowSkipTimers(true)
-			pcall(Fn.pressEggHatchContinue)
-			Fn.stopThrowAnimations()
-			Fn.handleRevealChoicesUi()
-			task.wait(0.03)
-		else
-			task.wait(0.35)
-		end
 	end
 end)
 
@@ -3696,16 +3661,8 @@ task.spawn(function()
 
 			if throwPhase == "Idle" then
 				local balutTool, balutInfo = Fn.pickBestBalutTool()
-				local heldTool = character:FindFirstChildWhichIsA("Tool")
-
-				if heldTool and Fn.isBalutTool(heldTool) then
-					if not Fn.isBalutToolAllowed(heldTool) or (balutTool ~= nil and heldTool ~= balutTool) then
-						humanoid:UnequipTools()
-						heldTool = nil
-					end
-				end
-
 				local pad = Fn.getThrowPad()
+
 				if not balutTool then
 					Timers.onPadIdleSince = 0
 					Fn.stopWalk("Throw")
@@ -3754,7 +3711,8 @@ task.spawn(function()
 							if Timers.onPadIdleSince == 0 then
 								Timers.onPadIdleSince = os.clock()
 							end
-							if os.clock() - Timers.onPadIdleSince >= 1.2 or State.rearmingThrowPad then
+							local rearmDelay = if State.skipThrowEnabled then 0.15 else 1.2
+							if os.clock() - Timers.onPadIdleSince >= rearmDelay or State.rearmingThrowPad then
 								State.rearmingThrowPad = true
 								isWalkingStep = true
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
@@ -3783,7 +3741,7 @@ task.spawn(function()
 		end
 
 		local waitStep = if State.skipThrowEnabled and Fn.isThrowWorkActive()
-			then 0.04
+			then 0.02
 			elseif isWalkingStep then 0.12
 			elseif Fn.isThrowWorkActive() then 0.15
 			else 0.3
