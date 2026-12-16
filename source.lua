@@ -513,16 +513,8 @@ end
 rebuildBalutRarityTables()
 rebuildPetRarityTables()
 
-local function isNoneOption(val)
-	if typeof(val) ~= "string" then
-		return true
-	end
-	local lower = string.lower(val)
-	return lower == "" or lower == "none" or lower:sub(1, 5) == "none "
-end
-
 local function registerBalutRarity(name)
-	if isNoneOption(name) then
+	if typeof(name) ~= "string" or name == "" then
 		return false
 	end
 	local key = string.lower(name)
@@ -535,7 +527,7 @@ local function registerBalutRarity(name)
 end
 
 local function registerPetRarity(name)
-	if isNoneOption(name) then
+	if typeof(name) ~= "string" or name == "" then
 		return false
 	end
 	local key = string.lower(name)
@@ -1018,7 +1010,7 @@ local function syncGameData()
 end
 
 function Fn.getBalutRarityRank(rarityName)
-	if isNoneOption(rarityName) then
+	if typeof(rarityName) ~= "string" or rarityName == "" then
 		return 1
 	end
 	local rank = Data.BALUT_RARITY_RANK[rarityName] or Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)]
@@ -1032,7 +1024,7 @@ function Fn.getBalutRarityRank(rarityName)
 end
 
 function Fn.getPetRarityRank(rarityName)
-	if isNoneOption(rarityName) then
+	if typeof(rarityName) ~= "string" or rarityName == "" then
 		return 1
 	end
 	local rank = Data.PET_RARITY_RANK[rarityName] or Data.PET_RARITY_RANK_LOWER[string.lower(rarityName)]
@@ -1261,13 +1253,11 @@ function Fn.getAnimalConfigEntry(animalName)
 	if typeof(Mod.AnimalsConfig) ~= "table" or typeof(animalName) ~= "string" or animalName == "" then
 		return nil
 	end
-	for _, colName in ipairs({ "Pets", "Animals", "List" }) do
-		local col = safeGet(Mod.AnimalsConfig, colName)
-		if typeof(col) == "table" then
-			local entry = safeGet(col, animalName)
-			if typeof(entry) == "table" and not isSignalLike(entry) then
-				return entry
-			end
+	local pets = safeGet(Mod.AnimalsConfig, "Pets")
+	if typeof(pets) == "table" then
+		local entry = safeGet(pets, animalName)
+		if typeof(entry) == "table" and not isSignalLike(entry) then
+			return entry
 		end
 	end
 	local getFn = safeGet(Mod.AnimalsConfig, "Get")
@@ -1284,6 +1274,23 @@ function Fn.getAnimalConfigEntry(animalName)
 	return nil
 end
 
+function Fn.getPetRarity(tool, baseName)
+	for _, attrName in ipairs({ "Rarity", "Tier", "PetRarity", "AnimalRarity" }) do
+		local attrRarity = tool:GetAttribute(attrName)
+		if typeof(attrRarity) == "string" and attrRarity ~= "" then
+			return attrRarity
+		end
+	end
+	local info = Fn.getAnimalConfigEntry(baseName)
+	if typeof(info) == "table" then
+		local r = safeGet(info, "Rarity") or safeGet(info, "rarity") or safeGet(info, "Tier")
+		if typeof(r) == "string" and r ~= "" then
+			return r
+		end
+	end
+	return "Common"
+end
+
 function Fn.getPetMutation(tool, baseName)
 	for _, attrName in ipairs({ "Mutation", "MutationName", "Variant", "Modifier", "Trait" }) do
 		local val = tool:GetAttribute(attrName)
@@ -1294,25 +1301,12 @@ function Fn.getPetMutation(tool, baseName)
 			end
 		end
 	end
-	for _, boolAttr in ipairs({ "Mutated", "IsMutated", "Shiny", "Golden", "Rainbow", "Diamond", "Emerald", "Ruby", "Toxic", "Galactic" }) do
+	for _, boolAttr in ipairs({ "Mutated", "IsMutated", "Shiny", "Golden", "Rainbow", "Diamond", "Toxic", "Galactic" }) do
 		if tool:GetAttribute(boolAttr) == true then
 			return boolAttr
 		end
 	end
 	if typeof(baseName) == "string" and baseName ~= "" then
-		if typeof(Mod.MutationsConfig) == "table" and typeof(Mod.MutationsConfig.Split) == "function" then
-			local ok, _, splitMut = pcall(Mod.MutationsConfig.Split, baseName)
-			if ok and typeof(splitMut) == "string" and splitMut ~= "" and string.lower(splitMut) ~= "none" and string.lower(splitMut) ~= "normal" then
-				return splitMut
-			end
-		end
-		for _, mut in ipairs(Data.MUTATION_ORDER) do
-			if string.lower(mut) ~= "none" and string.lower(mut) ~= "normal" then
-				if string.sub(baseName, 1, #mut + 1) == mut .. " " then
-					return mut
-				end
-			end
-		end
 		local info = Fn.getAnimalConfigEntry(baseName)
 		if typeof(info) == "table" then
 			local mut = safeGet(info, "Mutation")
@@ -1377,18 +1371,7 @@ function Fn.collectPlayerPets()
 
 	local catAttr = typeof(Mod.InventoryConfig) == "table" and safeGet(Mod.InventoryConfig, "CATEGORY_ATTRIBUTE") or nil
 	local cats = typeof(Mod.InventoryConfig) == "table" and safeGet(Mod.InventoryConfig, "Categories") or nil
-	local validCategories = {}
-	if typeof(cats) == "table" then
-		local petsCat = safeGet(cats, "Pets")
-		local animalsCat = safeGet(cats, "Animals")
-		if petsCat ~= nil then
-			validCategories[petsCat] = true
-		end
-		if animalsCat ~= nil then
-			validCategories[animalsCat] = true
-		end
-	end
-	local hasCategoryFilter = next(validCategories) ~= nil
+	local petsCategory = typeof(cats) == "table" and safeGet(cats, "Pets") or nil
 
 	local function scanContainer(container, isHeld)
 		if not container then
@@ -1399,9 +1382,9 @@ function Fn.collectPlayerPets()
 				local petId = item:GetAttribute("AnimalId")
 				local rawName = item:GetAttribute("AnimalName")
 				if typeof(petId) == "string" and petId ~= "" and typeof(rawName) == "string" and rawName ~= "" then
-					if typeof(catAttr) == "string" and hasCategoryFilter then
+					if typeof(catAttr) == "string" and petsCategory ~= nil then
 						local itemCat = item:GetAttribute(catAttr)
-						if itemCat ~= nil and not validCategories[itemCat] then
+						if itemCat ~= nil and itemCat ~= petsCategory then
 							continue
 						end
 					end
@@ -2029,17 +2012,13 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 	local now = Workspace:GetServerTimeNow()
 
 	for _, child in ipairs(santaFolder:GetChildren()) do
-		local part = if child:IsA("BasePart")
-			then child
-			elseif child:IsA("Model") then (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart", true))
-			else nil
-		if part and (not sessionSkipped or not sessionSkipped[part]) and not Fn.isSantaGiftOpened(part) then
-			local landTime = Fn.getSantaGiftLandTime(part)
+		if child:IsA("BasePart") and (not sessionSkipped or not sessionSkipped[child]) and not Fn.isSantaGiftOpened(child) then
+			local landTime = Fn.getSantaGiftLandTime(child)
 			if landTime == 0 or now < landTime + lifetime + 2 then
 				local prompt = child:FindFirstChildOfClass("ProximityPrompt") or child:FindFirstChildWhichIsA("ProximityPrompt", true)
 				table.insert(targets, {
 					obj = child,
-					part = part,
+					part = child,
 					prompt = prompt,
 					landTime = landTime,
 					kind = "present",
@@ -2325,8 +2304,8 @@ end
 function Fn.discoverChristmasRemotes()
 	return cacheGet("christmasRemotes", 15.0, function()
 		local info = {
-			simbangStatus = "SimbangStatus",
-			simbangClaim = "SimbangClaim",
+			simbangStatus = "SimbangGabiStatus",
+			simbangClaim = "SimbangGabiClaim",
 			aguinaldoClaim = {},
 			carolerRemotes = {},
 			genericClaims = {},
@@ -2334,10 +2313,10 @@ function Fn.discoverChristmasRemotes()
 
 		local rc = typeof(Mod.RemoteConfig) == "table" and Mod.RemoteConfig or nil
 		if rc then
-			local sg = safeGet(rc, "Pasko") or safeGet(rc, "SimbangGabi")
+			local sg = safeGet(rc, "SimbangGabi")
 			if typeof(sg) == "table" then
-				local st = safeGet(sg, "SimbangStatus") or safeGet(sg, "GetStatus") or safeGet(sg, "Status")
-				local cl = safeGet(sg, "SimbangClaim") or safeGet(sg, "Claim") or safeGet(sg, "ClaimDay")
+				local st = safeGet(sg, "GetStatus") or safeGet(sg, "Status")
+				local cl = safeGet(sg, "Claim") or safeGet(sg, "ClaimDay")
 				if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
 					info.simbangStatus = safeGet(st, "Name")
 				end
@@ -2380,36 +2359,24 @@ function Fn.claimAllChristmasRewards()
 
 	local okStatus, status = Fn.invokeRemoteByName(info.simbangStatus)
 	if okStatus and typeof(status) == "table" then
-		if status.CanClaim == true and status.Claimed ~= true then
-			local dayArg = status.Day or status.CurrentDay or status.Index
-			local okClaim, resClaim = if dayArg ~= nil
-				then Fn.invokeRemoteByName(info.simbangClaim, dayArg)
-				else Fn.invokeRemoteByName(info.simbangClaim)
-			if okClaim and resClaim ~= false then
-				claimedAny = true
-				Counts.christmasRewards += 1
-				task.wait(0.2)
-			end
-		else
-			local days = safeGet(status, "Days") or safeGet(status, "Tiers") or safeGet(status, "Rewards")
-			if typeof(days) == "table" then
-				for key, entry in pairs(days) do
-					local canClaim = false
-					local arg = key
-					if typeof(entry) == "table" then
-						canClaim = (entry.CanClaim == true or entry.Ready == true or entry.Claimable == true or entry.Unlocked == true)
-							and entry.Claimed ~= true
-						arg = entry.Day or entry.Index or entry.Id or key
-					elseif typeof(entry) == "boolean" then
-						canClaim = entry
-					end
-					if canClaim then
-						local okClaim, resClaim = Fn.invokeRemoteByName(info.simbangClaim, arg)
-						if okClaim and resClaim ~= false then
-							claimedAny = true
-							Counts.christmasRewards += 1
-							task.wait(0.2)
-						end
+		local days = safeGet(status, "Days") or safeGet(status, "Tiers") or safeGet(status, "Rewards") or status
+		if typeof(days) == "table" then
+			for key, entry in pairs(days) do
+				local canClaim = false
+				local arg = key
+				if typeof(entry) == "table" then
+					canClaim = (entry.CanClaim == true or entry.Ready == true or entry.Claimable == true or entry.Unlocked == true)
+						and entry.Claimed ~= true
+					arg = entry.Day or entry.Index or entry.Id or key
+				elseif typeof(entry) == "boolean" then
+					canClaim = entry
+				end
+				if canClaim then
+					local okClaim, resClaim = Fn.invokeRemoteByName(info.simbangClaim, arg)
+					if okClaim and resClaim ~= false then
+						claimedAny = true
+						Counts.christmasRewards += 1
+						task.wait(0.2)
 					end
 				end
 			end
@@ -2723,21 +2690,7 @@ function Fn.claimFreeGiftsReady()
 end
 
 function Fn.claimDailyReward()
-	local statusName = "GetDailyRewardsStatus"
-	local claimName = "ClaimDailyReward"
-	local dr = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "DailyRewards")
-	if typeof(dr) == "table" then
-		local st = safeGet(dr, "GetStatus")
-		local cl = safeGet(dr, "Claim") or safeGet(dr, "ClaimReward")
-		if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
-			statusName = safeGet(st, "Name")
-		end
-		if typeof(cl) == "table" and typeof(safeGet(cl, "Name")) == "string" then
-			claimName = safeGet(cl, "Name")
-		end
-	end
-
-	local ok, status = Fn.invokeRemoteByName(statusName)
+	local ok, status = Fn.invokeRemoteByName("GetDailyRewardsStatus")
 	if not ok or typeof(status) ~= "table" then
 		return false
 	end
@@ -2749,71 +2702,35 @@ function Fn.claimDailyReward()
 		can = true
 	end
 	if can then
-		local dayArg = status.Day or status.CurrentDay or status.Index
-		local ok2, res2 = if dayArg ~= nil
-			then Fn.invokeRemoteByName(claimName, dayArg)
-			else Fn.invokeRemoteByName(claimName)
-		return ok2 and res2 ~= false
+		local ok2 = Fn.invokeRemoteByName("ClaimDailyReward")
+		return ok2
 	end
 	return false
 end
 
 function Fn.claimOfflineEarnings()
-	local statusName = "GetOfflineEarningsStatus"
-	local claimName = "ClaimOfflineEarnings"
-	local oe = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "OfflineEarnings")
-	if typeof(oe) == "table" then
-		local st = safeGet(oe, "GetStatus")
-		local cl = safeGet(oe, "Claim")
-		if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
-			statusName = safeGet(st, "Name")
-		end
-		if typeof(cl) == "table" and typeof(safeGet(cl, "Name")) == "string" then
-			claimName = safeGet(cl, "Name")
-		end
-	end
-
-	local ok, status = Fn.invokeRemoteByName(statusName)
+	local ok, status = Fn.invokeRemoteByName("GetOfflineEarningsStatus")
 	if not ok or typeof(status) ~= "table" then
+		return false
+	end
+	local amount = status.Amount or status.Cash or status.Earnings or status.Value
+	if amount and typeof(amount) == "number" and amount <= 0 then
 		return false
 	end
 	if status.CanClaim == false then
 		return false
 	end
-	local amount = status.Cash or status.Amount or status.Earnings or status.Value
-	if status.CanClaim ~= true and (typeof(amount) ~= "number" or amount <= 0) then
-		return false
-	end
-	local ok2, res2 = Fn.invokeRemoteByName(claimName)
-	return ok2 and res2 ~= false
+	local ok2 = Fn.invokeRemoteByName("ClaimOfflineEarnings")
+	return ok2
 end
 
 function Fn.claimAnimalIndex()
-	local statusName = "GetIndexStatus"
-	local claimAllName = "ClaimAllAnimalRewards"
-	local claimName = "ClaimAnimalReward"
-	local ai = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "AnimalIndex")
-	if typeof(ai) == "table" then
-		local st = safeGet(ai, "GetStatus")
-		local ca = safeGet(ai, "ClaimAll")
-		local cl = safeGet(ai, "Claim") or safeGet(ai, "ClaimReward")
-		if typeof(st) == "table" and typeof(safeGet(st, "Name")) == "string" then
-			statusName = safeGet(st, "Name")
-		end
-		if typeof(ca) == "table" and typeof(safeGet(ca, "Name")) == "string" then
-			claimAllName = safeGet(ca, "Name")
-		end
-		if typeof(cl) == "table" and typeof(safeGet(cl, "Name")) == "string" then
-			claimName = safeGet(cl, "Name")
-		end
-	end
-
 	local claimed = 0
-	local okAll, resAll = Fn.invokeRemoteByName(claimAllName)
-	if okAll and resAll ~= false and resAll ~= nil then
+	local okAll, resAll = Fn.invokeRemoteByName("ClaimAllAnimalRewards")
+	if okAll and resAll ~= false then
 		claimed += 1
 	end
-	local okSt, status = Fn.invokeRemoteByName(statusName)
+	local okSt, status = Fn.invokeRemoteByName("GetIndexStatus")
 	if okSt and typeof(status) == "table" then
 		local list = status.Claimable or status.Ready or status.Animals or status.Rewards or status
 		if typeof(list) == "table" then
@@ -2830,8 +2747,8 @@ function Fn.claimAnimalIndex()
 					id = entry.Id or entry.Name or entry.Animal or key
 				end
 				if can then
-					local ok, res = Fn.invokeRemoteByName(claimName, id)
-					if ok and res ~= false then
+					local ok = Fn.invokeRemoteByName("ClaimAnimalReward", id)
+					if ok then
 						claimed += 1
 						task.wait(0.15)
 					end
@@ -3177,23 +3094,6 @@ function Fn.getDiscountedBalutPrice(basePrice)
 	return basePrice
 end
 
-local function normalizeFoodEntry(food, fallbackName)
-	if typeof(food) ~= "table" then
-		return nil
-	end
-	local r = safeGet(food, "Rarity") or safeGet(food, "Tier")
-	if typeof(r) == "string" and r ~= "" then
-		Data.foodRarityMap[fallbackName] = r
-		registerBalutRarity(r)
-	end
-	if safeGet(food, "Name") == nil then
-		local copy = table.clone(food)
-		copy.Name = fallbackName
-		return copy
-	end
-	return food
-end
-
 function Fn.lookupFoodInfo(foodName)
 	if typeof(foodName) ~= "string" or foodName == "" then
 		return nil
@@ -3203,14 +3103,24 @@ function Fn.lookupFoodInfo(foodName)
 		if typeof(getFn) == "function" then
 			local ok, food = pcall(getFn, foodName)
 			if ok and typeof(food) == "table" and not isSignalLike(food) then
-				return normalizeFoodEntry(food, foodName)
+				local r = safeGet(food, "Rarity") or safeGet(food, "Tier")
+				if typeof(r) == "string" and r ~= "" then
+					Data.foodRarityMap[foodName] = r
+					registerBalutRarity(r)
+				end
+				return food
 			end
 		end
 		local foods = safeGet(Mod.FoodConfig, "Foods")
 		if typeof(foods) == "table" then
 			local direct = safeGet(foods, foodName)
 			if typeof(direct) == "table" and not isSignalLike(direct) then
-				return normalizeFoodEntry(direct, foodName)
+				local r = safeGet(direct, "Rarity") or safeGet(direct, "Tier")
+				if typeof(r) == "string" and r ~= "" then
+					Data.foodRarityMap[foodName] = r
+					registerBalutRarity(r)
+				end
+				return direct
 			end
 		end
 	end
@@ -3224,7 +3134,7 @@ function Fn.lookupFoodInfo(foodName)
 	return nil
 end
 
-function Fn.shouldBuyFood(food, fallbackName)
+function Fn.shouldBuyFood(food)
 	if typeof(food) ~= "table" then
 		return false
 	end
@@ -3235,18 +3145,17 @@ function Fn.shouldBuyFood(food, fallbackName)
 	if price <= 0 then
 		return false
 	end
-	local fname = safeGet(food, "Name") or fallbackName
 	local mode = State.rollBuyMode
 	local isSpecific = (mode == "Specific Balut")
 	local starterFood = typeof(Mod.FoodConfig) == "table" and safeGet(Mod.FoodConfig, "STARTER_FOOD")
-	if fname == starterFood and not isSpecific then
+	if safeGet(food, "Name") == starterFood and not isSpecific then
 		return false
 	end
 
 	if mode == "All Affordable" then
 		return true
 	elseif mode == "Specific Balut" then
-		return fname == State.targetBalutName
+		return safeGet(food, "Name") == State.targetBalutName
 	else
 		local minRank = Fn.getBalutRarityRank(State.minBuyRarity)
 		local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier"))
@@ -3254,7 +3163,7 @@ function Fn.shouldBuyFood(food, fallbackName)
 	end
 end
 
-function Fn.shouldBuyVendorFood(food, fallbackName)
+function Fn.shouldBuyVendorFood(food)
 	if typeof(food) ~= "table" then
 		return false
 	end
@@ -3265,7 +3174,7 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 	if price <= 0 then
 		return false
 	end
-	local fname = safeGet(food, "Name") or fallbackName
+	local fname = safeGet(food, "Name")
 	if fname and State.vendorSoldOutItems[fname] then
 		return false
 	end
@@ -3410,12 +3319,9 @@ function Fn.fireGuiButton(obj)
 			end
 			if typeof(getconnections) == "function" then
 				for _, sig in ipairs({ candidate.Activated, candidate.MouseButton1Click, candidate.MouseButton1Down, candidate.MouseButton1Up }) do
-					local ok, conns = pcall(getconnections, sig)
-					if ok and typeof(conns) == "table" then
-						for _, conn in ipairs(conns) do
-							if conn.Function then
-								pcall(task.spawn, conn.Function)
-							end
+					for _, conn in ipairs(getconnections(sig)) do
+						if conn.Function then
+							task.spawn(conn.Function)
 						end
 					end
 				end
@@ -3517,7 +3423,7 @@ function Fn.isBalutToolAllowed(tool)
 			return false
 		end
 	end
-	if not isNoneOption(State.reserveBalutRarity) then
+	if State.reserveBalutRarity ~= "None (Throw All)" then
 		local reserveRank = Fn.getBalutRarityRank(State.reserveBalutRarity)
 		if info.rank >= reserveRank then
 			return false
@@ -3536,7 +3442,7 @@ function Fn.pickBestBalutTool()
 	local minRank = if enforceMin
 		then Fn.getBalutRarityRank(State.minDayThrowRarity)
 		else nil
-	local reserveRank = if isNoneOption(State.reserveBalutRarity)
+	local reserveRank = if State.reserveBalutRarity == "None (Throw All)"
 		then nil
 		else Fn.getBalutRarityRank(State.reserveBalutRarity)
 
@@ -4335,28 +4241,15 @@ function Fn.sellLowValuePets()
 	end
 end
 
-local HookedBackpacks = setmetatable({}, { __mode = "k" })
-
-local function bindBackpack(backpack)
-	if not backpack or not backpack:IsA("Backpack") or HookedBackpacks[backpack] then
-		return
-	end
-	HookedBackpacks[backpack] = true
-	trackConnection(backpack.ChildAdded, function(child)
-		if child:IsA("Tool") and not child:GetAttribute("SeedTool") then
-			State.petsDirty = true
-		end
-	end)
-end
-
 function Fn.hookBackpackDirty()
-	bindBackpack(LocalPlayer:FindFirstChildOfClass("Backpack"))
-	trackConnection(LocalPlayer.ChildAdded, function(child)
-		if child:IsA("Backpack") then
-			bindBackpack(child)
-			State.petsDirty = true
-		end
-	end)
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if backpack then
+		trackConnection(backpack.ChildAdded, function(child)
+			if child:IsA("Tool") and not child:GetAttribute("SeedTool") then
+				State.petsDirty = true
+			end
+		end)
+	end
 end
 
 local installedHooks = {}
@@ -4904,18 +4797,18 @@ do
 	Tabs.throw:CreateSection("Balut Safeguards")
 
 	UI.dropdowns.reserveBalutDropdown = Tabs.throw:CreateDropdown({
-		Name = "Reserve Balut Rarity & Above",
-		Options = Data.RESERVE_BALUT_OPTIONS,
-		CurrentOption = { "None (Throw All)" },
-		MultipleOptions = false,
-		Flag = "ReserveBalutRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.reserveBalutRarity = if isNoneOption(selected) then "None (Throw All)" else selected
-			end
-		end,
-	})
+	Name = "Reserve Balut Rarity & Above",
+	Options = Data.RESERVE_BALUT_OPTIONS,
+	CurrentOption = { "None (Throw All)" },
+	MultipleOptions = false,
+	Flag = "ReserveBalutRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.reserveBalutRarity = selected
+		end
+	end,
+    })
 
 	UI.controls.fallbackBenchToggle = Tabs.throw:CreateToggle({
 		Name = "Train on Bench When Out of Balut",
@@ -5012,18 +4905,18 @@ do
 	})
 
 	UI.dropdowns.minPetKeepRarityDropdown = Tabs.pets:CreateDropdown({
-		Name = "Minimum Pet Rarity to Keep",
-		Options = Data.KEEP_PET_OPTIONS,
-		CurrentOption = { "Mythic" },
-		MultipleOptions = false,
-		Flag = "MinPetKeepRarity",
-		Callback = function(opt)
-			local selected = if typeof(opt) == "table" then opt[1] else opt
-			if typeof(selected) == "string" then
-				State.minPetKeepRarity = if isNoneOption(selected) then "None (Sell All Below $)" else selected
-			end
-		end,
-	})
+	Name = "Minimum Pet Rarity to Keep",
+	Options = Data.KEEP_PET_OPTIONS,
+	CurrentOption = { "Mythic" },
+	MultipleOptions = false,
+	Flag = "MinPetKeepRarity",
+	Callback = function(opt)
+		local selected = if typeof(opt) == "table" then opt[1] else opt
+		if typeof(selected) == "string" then
+			State.minPetKeepRarity = selected
+		end
+	end,
+    })
 
 	UI.controls.autoSellPetsToggle = Tabs.pets:CreateToggle({
 		Name = "Auto Sell Pets <= Max $/s",
@@ -5195,11 +5088,8 @@ do
 			if code == "" then
 				return
 			end
-			task.spawn(function()
-				restoreExecutorIdentity()
-				local ok = Fn.redeemCode(code)
-				notify("Code", if ok then ("Redeemed: " .. code) else ("Failed: " .. code), 3)
-			end)
+			local ok = Fn.redeemCode(code)
+			notify("Code", if ok then ("Redeemed: " .. code) else ("Failed: " .. code), 3)
 		end,
 	})
 
@@ -5280,7 +5170,8 @@ do
 		table.clear(Cache)
 		Fn.clearNav()
 		Fn.bindCharacterBenchWatcher(newChar)
-		bindBackpack(LocalPlayer:FindFirstChildOfClass("Backpack"))
+		task.wait(0.5)
+		Fn.hookBackpackDirty()
 		State.petsDirty = true
 		Timers.onPadIdleSince = 0
 		Timers.noBalutSince = 0
@@ -5477,22 +5368,8 @@ task.spawn(function()
 										else nil
 									if part then
 										local dist = (root.Position - part.Position).Magnitude
-					for _, obj in ipairs(Workspace:GetDescendants()) do
-						pcall(function()
-							local lower = string.lower(obj.Name)
-							if lower:find("ufo") or lower:find("disco") or lower:find("event") then
-								if obj:IsA("ProximityPrompt") and obj.Enabled then
-									local parent = obj.Parent
-									local part = if parent and parent:IsA("BasePart")
-										then parent
-										elseif parent and parent:IsA("Model") then (parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart"))
-										else nil
-									if part then
-										local dist = (root.Position - part.Position).Magnitude
 										if dist <= (obj.MaxActivationDistance or 12) and typeof(fireproximityprompt) == "function" then
 											pcall(fireproximityprompt, obj)
-											bestDist = 0
-											targetPos = part.Position
 										elseif dist < bestDist then
 											bestDist = dist
 											targetPos = part.Position
@@ -6150,7 +6027,6 @@ task.spawn(function()
 							Fn.updateThrowStatus(string.format("Equipping %s [%s]...", balutInfo.name, balutInfo.rarity))
 							humanoid:EquipTool(balutTool)
 							if Fn.isOnPad(pad, root.Position) then
-								State.rearmingThrowPad = true
 								isWalkingStep = true
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 							end
