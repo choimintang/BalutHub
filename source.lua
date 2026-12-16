@@ -59,6 +59,9 @@ local PlayerData = LocalPlayer:WaitForChild("PlayerData")
 local OnPullUpBar = PlayerData:WaitForChild("OnPullUpBar")
 local PullUpBarX2Active = PlayerData:WaitForChild("PullUpBarX2Active")
 
+local CONFIG_FOLDER = "BalutHub"
+local CONFIG_FILE = "BalutHub_Config"
+
 local Window = Rayfield:CreateWindow({
 	Name = "Balut Hub",
 	LoadingTitle = "Balut Hub",
@@ -67,8 +70,8 @@ local Window = Rayfield:CreateWindow({
 	ToggleUIKeybind = "K",
 	ConfigurationSaving = {
 		Enabled = true,
-		FolderName = "BalutHub",
-		FileName = "BalutHub_Config",
+		FolderName = CONFIG_FOLDER,
+		FileName = CONFIG_FILE,
 	},
 })
 
@@ -115,6 +118,8 @@ local State = {
 	autoBalutRainEnabled = false,
 	currentAction = "Idle",
 	hookedButton = nil,
+	resetConfigConfirming = false,
+	resetConfigToken = 0,
 }
 
 local Timers = {
@@ -217,10 +222,11 @@ local function normalizeFoodKey(name)
 	if typeof(name) ~= "string" then
 		return ""
 	end
-	local cleaned = name:gsub("%s*%[x?%d+%]", "")
-	cleaned = cleaned:gsub("%s*%(x?%d+%)", "")
-	cleaned = cleaned:gsub("^x%d+%s+", "")
-	cleaned = cleaned:gsub("%s+x%d+$", "")
+	local cleaned = name:gsub("<[^>]+>", "")
+	cleaned = cleaned:gsub("%s*%[x?%d+x?%]", "")
+	cleaned = cleaned:gsub("%s*%(x?%d+x?%)", "")
+	cleaned = cleaned:gsub("^x?%d+x?%s+", "")
+	cleaned = cleaned:gsub("%s+x?%d+x?$", "")
 	cleaned = cleaned:match("^%s*(.-)%s*$") or ""
 	return cleaned
 end
@@ -231,6 +237,7 @@ local Mod = {
 	RollFood = NetFolder:FindFirstChild("RF/RollFood"),
 	BuyRolledFood = NetFolder:FindFirstChild("RF/BuyRolledFood"),
 	ChristmasConfigs = {},
+	throwConfigSnapshots = {},
 }
 
 local BALUT_CANONICAL_RARITIES = {
@@ -258,6 +265,8 @@ local Data = {
 	BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
 	BALUT_RARITY_RANK = {},
 	BALUT_RARITY_RANK_LOWER = {},
+	BALUT_RARITY_BY_LOWER = {},
+	rarityKeywordsDesc = {},
 	foodScoreMap = {},
 	foodScoreMapLower = {},
 	foodRarityMap = {},
@@ -289,11 +298,27 @@ local function rebuildBalutRarityTables()
 
 	table.clear(Data.BALUT_RARITY_RANK)
 	table.clear(Data.BALUT_RARITY_RANK_LOWER)
+	table.clear(Data.BALUT_RARITY_BY_LOWER)
+	table.clear(Data.rarityKeywordsDesc)
 
 	for idx, rarityName in ipairs(Data.BALUT_RARITY_ORDER) do
+		local low = string.lower(rarityName)
 		Data.BALUT_RARITY_RANK[rarityName] = idx
-		Data.BALUT_RARITY_RANK_LOWER[string.lower(rarityName)] = idx
+		Data.BALUT_RARITY_RANK_LOWER[low] = idx
+		Data.BALUT_RARITY_BY_LOWER[low] = rarityName
+		table.insert(Data.rarityKeywordsDesc, {
+			name = rarityName,
+			lower = low,
+			rank = idx,
+		})
 	end
+
+	table.sort(Data.rarityKeywordsDesc, function(a, b)
+		if #a.lower ~= #b.lower then
+			return #a.lower > #b.lower
+		end
+		return a.rank > b.rank
+	end)
 end
 
 rebuildBalutRarityTables()
@@ -309,6 +334,26 @@ local function registerBalutRarity(name)
 		return true
 	end
 	return false
+end
+
+local function resolveRarityLabel(raw)
+	if typeof(raw) == "number" then
+		local idx = math.floor(raw)
+		return Data.BALUT_RARITY_ORDER[idx]
+	end
+	if typeof(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local trimmed = raw:match("^%s*(.-)%s*$") or ""
+	if trimmed == "" then
+		return nil
+	end
+	local low = string.lower(trimmed)
+	if Data.BALUT_RARITY_BY_LOWER[low] then
+		return Data.BALUT_RARITY_BY_LOWER[low]
+	end
+	registerBalutRarity(trimmed)
+	return Data.BALUT_RARITY_BY_LOWER[low] or trimmed
 end
 
 local function recordFoodMetadata(keyName, rStr, score, price)
@@ -351,6 +396,93 @@ local function isChristmasKeyword(text)
 		or lower:find("holiday") ~= nil
 end
 
+local function isThrowTimerKey(keyStr)
+	if typeof(keyStr) ~= "string" then
+		return false
+	end
+	local u = string.upper(keyStr)
+	if u == "TIMING_SECTIONS" or u == "PAD_NAME" or u == "MAX_DISTANCE" or u == "MIN_DISTANCE" or u == "GRAVITY" or u == "FOV" then
+		return false
+	end
+	return u:find("TIME") ~= nil
+		or u:find("DURATION") ~= nil
+		or u:find("PAUSE") ~= nil
+		or u:find("HOLD") ~= nil
+		or u:find("DELAY") ~= nil
+		or u:find("STAGGER") ~= nil
+		or u:find("WAIT") ~= nil
+		or u:find("COOLDOWN") ~= nil
+		or u:find("FADE") ~= nil
+		or u:find("TWEEN") ~= nil
+		or u:find("BLEND") ~= nil
+		or u:find("CROUCH") ~= nil
+		or u:find("HOP") ~= nil
+		or u:find("SETTLE") ~= nil
+		or u:find("EAT") ~= nil
+		or u:find("TRANSITION") ~= nil
+end
+
+local function snapshotThrowConfigTimers(cfg, depth, seen)
+	if typeof(cfg) ~= "table" or isSignalLike(cfg) or depth > 3 or seen[cfg] then
+		return
+	end
+	seen[cfg] = true
+	for k, v in pairs(cfg) do
+		if typeof(k) == "string" then
+			if typeof(v) == "number" and isThrowTimerKey(k) then
+				table.insert(Mod.throwConfigSnapshots, { tbl = cfg, key = k, val = v })
+			elseif typeof(v) == "table" and not isSignalLike(v) and (isThrowTimerKey(k) or depth == 0) then
+				snapshotThrowConfigTimers(v, depth + 1, seen)
+			end
+		end
+	end
+end
+
+local function extractFoodEntriesFromTable(tbl, depth, seen)
+	if typeof(tbl) ~= "table" or isSignalLike(tbl) or depth > 3 or seen[tbl] then
+		return
+	end
+	seen[tbl] = true
+
+	for key, entry in pairs(tbl) do
+		if typeof(entry) == "table" and not isSignalLike(entry) then
+			local rawRarity = safeGet(entry, "Rarity")
+				or safeGet(entry, "Tier")
+				or safeGet(entry, "FoodRarity")
+				or safeGet(entry, "Grade")
+				or safeGet(entry, "Category")
+				or safeGet(entry, "Class")
+			local fname = safeGet(entry, "Name")
+				or safeGet(entry, "DisplayName")
+				or safeGet(entry, "Title")
+				or safeGet(entry, "FoodName")
+				or safeGet(entry, "Id")
+				or (typeof(key) == "string" and key or nil)
+			local fpower = safeGet(entry, "AttractionPower") or safeGet(entry, "Power")
+			local fodds = safeGet(entry, "Odds") or safeGet(entry, "Chance")
+			local fprice = safeGet(entry, "Price") or safeGet(entry, "Cost")
+
+			if typeof(fname) == "string" and fname ~= "" and (rawRarity ~= nil or fprice ~= nil or fpower ~= nil) then
+				local rStr = resolveRarityLabel(rawRarity) or "Common"
+				local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
+				local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
+				recordFoodMetadata(fname, rStr, score, fprice)
+				if typeof(key) == "string" and key ~= "" and key ~= fname then
+					recordFoodMetadata(key, rStr, score, fprice)
+				end
+				for _, altKey in ipairs({ "Name", "DisplayName", "Title", "FoodName", "Id" }) do
+					local altVal = safeGet(entry, altKey)
+					if typeof(altVal) == "string" and altVal ~= "" and altVal ~= fname then
+						recordFoodMetadata(altVal, rStr, score, fprice)
+					end
+				end
+			else
+				extractFoodEntriesFromTable(entry, depth + 1, seen)
+			end
+		end
+	end
+end
+
 local function parseConfigTable(modName, cfg)
 	if typeof(cfg) ~= "table" or isSignalLike(cfg) then
 		return
@@ -358,39 +490,20 @@ local function parseConfigTable(modName, cfg)
 	local lower = string.lower(modName)
 
 	if lower:find("food") and not lower:find("roll") then
-		local order = safeGet(cfg, "RarityOrder") or safeGet(cfg, "Rarities") or safeGet(cfg, "RARITIES") or safeGet(cfg, "RarityList")
-		if typeof(order) == "table" then
-			for _, r in pairs(order) do
-				registerBalutRarity(r)
-			end
-		end
-
-		local foods = safeGet(cfg, "Foods") or safeGet(cfg, "FoodList") or safeGet(cfg, "Items") or cfg
-		if typeof(foods) == "table" and not isSignalLike(foods) then
-			for key, food in pairs(foods) do
-				if typeof(food) == "table" and not isSignalLike(food) then
-					local fname = safeGet(food, "Name") or safeGet(food, "DisplayName") or (typeof(key) == "string" and key or nil)
-					local frarity = safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity") or safeGet(food, "Grade")
-					local fpower = safeGet(food, "AttractionPower") or safeGet(food, "Power")
-					local fodds = safeGet(food, "Odds") or safeGet(food, "Chance")
-					local fprice = safeGet(food, "Price") or safeGet(food, "Cost")
-					if typeof(fname) == "string" and fname ~= "" and (frarity ~= nil or fprice ~= nil or fpower ~= nil) then
-						local rStr = if typeof(frarity) == "string" and frarity ~= "" then frarity else "Common"
-						registerBalutRarity(rStr)
-						local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
-						local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
-						recordFoodMetadata(fname, rStr, score, fprice)
-						if typeof(key) == "string" and key ~= "" and key ~= fname then
-							recordFoodMetadata(key, rStr, score, fprice)
-						end
-						local dispName = safeGet(food, "DisplayName")
-						if typeof(dispName) == "string" and dispName ~= "" and dispName ~= fname then
-							recordFoodMetadata(dispName, rStr, score, fprice)
-						end
+		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
+			local order = safeGet(cfg, orderKey)
+			if typeof(order) == "table" and not isSignalLike(order) then
+				for k, v in pairs(order) do
+					if typeof(v) == "string" then
+						registerBalutRarity(v)
+					elseif typeof(k) == "string" and typeof(v) == "number" then
+						registerBalutRarity(k)
 					end
 				end
 			end
 		end
+
+		extractFoodEntriesFromTable(cfg, 0, {})
 	end
 
 	if isChristmasKeyword(modName) then
@@ -402,21 +515,8 @@ local function parseConfigTable(modName, cfg)
 		if typeof(sections) == "table" and #sections > 0 then
 			Data.PERFECT_SECTION = #sections
 		end
-		local stTrans = safeGet(cfg, "STANCE_TRANSITION")
-		local atTrans = safeGet(cfg, "ATTRACT_TRANSITION")
-		local rvTrans = safeGet(cfg, "REVEAL_TRANSITION")
-		Mod.origThrowSkipTimers = {
-			STANCE_HOLD = (typeof(stTrans) == "table" and safeGet(stTrans, "Hold")) or 0.25,
-			ATTRACT_HOLD = (typeof(atTrans) == "table" and safeGet(atTrans, "Hold")) or 0.15,
-			REVEAL_HOLD = (typeof(rvTrans) == "table" and safeGet(rvTrans, "Hold")) or 0.15,
-			LANDED_PAUSE = safeGet(cfg, "LANDED_PAUSE"),
-			REVEAL_EAT_TIME = safeGet(cfg, "REVEAL_EAT_TIME"),
-			REVEAL_HOP_CROUCH_TIME = safeGet(cfg, "REVEAL_HOP_CROUCH_TIME"),
-			REVEAL_HOP_TIME = safeGet(cfg, "REVEAL_HOP_TIME"),
-			REVEAL_HOP_SETTLE_TIME = safeGet(cfg, "REVEAL_HOP_SETTLE_TIME"),
-			REVEAL_DETAIL_STAGGER = safeGet(cfg, "REVEAL_DETAIL_STAGGER"),
-			REVEAL_INCOME_COUNT_TIME = safeGet(cfg, "REVEAL_INCOME_COUNT_TIME"),
-		}
+		table.clear(Mod.throwConfigSnapshots)
+		snapshotThrowConfigTimers(cfg, 0, {})
 	end
 
 	rebuildBalutRarityTables()
@@ -496,9 +596,11 @@ function Fn.getCash()
 end
 
 function Fn.isNightActive()
-	local attr = Workspace:GetAttribute("IsNight")
-	if typeof(attr) == "boolean" then
-		return attr
+	for _, holder in ipairs({ Workspace, ReplicatedStorage, Lighting }) do
+		local attr = holder:GetAttribute("IsNight")
+		if typeof(attr) == "boolean" then
+			return attr
+		end
 	end
 	local clock = Lighting.ClockTime
 	return clock >= 18 or clock < 6
@@ -958,21 +1060,6 @@ function Fn.enforceBenchShiftUnlock(charOverride)
 	end
 end
 
-function Fn.bindCharacterWatchers(character)
-	trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
-		task.defer(function()
-			if isAlive() then
-				Fn.enforceBenchShiftUnlock(character)
-			end
-		end)
-	end)
-	task.defer(function()
-		if isAlive() then
-			Fn.enforceBenchShiftUnlock(character)
-		end
-	end)
-end
-
 function Fn.getX2Button()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	local main = playerGui and playerGui:FindFirstChild("Main")
@@ -1038,31 +1125,31 @@ function Fn.lookupFoodInfo(foodName)
 	local lowNorm = string.lower(norm)
 
 	if typeof(Mod.FoodConfig) == "table" then
-		local getFn = safeGet(Mod.FoodConfig, "Get")
-		if typeof(getFn) == "function" then
-			for _, candidate in ipairs({ foodName, norm }) do
-				if candidate ~= "" then
-					local ok, food = pcall(getFn, candidate)
-					if ok and typeof(food) == "table" and not isSignalLike(food) then
-						local r = safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity")
-						if typeof(r) == "string" and r ~= "" then
-							registerBalutRarity(r)
-							local rank = Fn.getBalutRarityRank(r)
-							recordFoodMetadata(candidate, r, rank * 100000000, safeGet(food, "Price"))
+		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find" }) do
+			local getFn = safeGet(Mod.FoodConfig, fnName)
+			if typeof(getFn) == "function" then
+				for _, candidate in ipairs({ foodName, norm }) do
+					if candidate ~= "" then
+						local ok, food = pcall(getFn, candidate)
+						if ok and typeof(food) == "table" and not isSignalLike(food) then
+							local r = resolveRarityLabel(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity") or safeGet(food, "Grade"))
+							if r then
+								local rank = Fn.getBalutRarityRank(r)
+								recordFoodMetadata(candidate, r, rank * 100000000, safeGet(food, "Price"))
+							end
+							return food
 						end
-						return food
 					end
 				end
 			end
 		end
 
-		local foods = safeGet(Mod.FoodConfig, "Foods") or Mod.FoodConfig
+		local foods = safeGet(Mod.FoodConfig, "Foods") or safeGet(Mod.FoodConfig, "Items") or safeGet(Mod.FoodConfig, "List") or Mod.FoodConfig
 		if typeof(foods) == "table" and not isSignalLike(foods) then
 			local direct = safeGet(foods, foodName) or (norm ~= "" and safeGet(foods, norm))
 			if typeof(direct) == "table" and not isSignalLike(direct) then
-				local r = safeGet(direct, "Rarity") or safeGet(direct, "Tier") or safeGet(direct, "FoodRarity")
-				if typeof(r) == "string" and r ~= "" then
-					registerBalutRarity(r)
+				local r = resolveRarityLabel(safeGet(direct, "Rarity") or safeGet(direct, "Tier") or safeGet(direct, "FoodRarity") or safeGet(direct, "Grade"))
+				if r then
 					local rank = Fn.getBalutRarityRank(r)
 					recordFoodMetadata(foodName, r, rank * 100000000, safeGet(direct, "Price"))
 				end
@@ -1070,11 +1157,10 @@ function Fn.lookupFoodInfo(foodName)
 			end
 			for k, v in pairs(foods) do
 				if typeof(v) == "table" and not isSignalLike(v) then
-					local vName = safeGet(v, "Name") or (typeof(k) == "string" and k or nil)
+					local vName = safeGet(v, "Name") or safeGet(v, "DisplayName") or safeGet(v, "Title") or (typeof(k) == "string" and k or nil)
 					if typeof(vName) == "string" and (string.lower(vName) == low or (lowNorm ~= "" and string.lower(normalizeFoodKey(vName)) == lowNorm)) then
-						local r = safeGet(v, "Rarity") or safeGet(v, "Tier") or safeGet(v, "FoodRarity")
-						if typeof(r) == "string" and r ~= "" then
-							registerBalutRarity(r)
+						local r = resolveRarityLabel(safeGet(v, "Rarity") or safeGet(v, "Tier") or safeGet(v, "FoodRarity") or safeGet(v, "Grade"))
+						if r then
 							local rank = Fn.getBalutRarityRank(r)
 							recordFoodMetadata(foodName, r, rank * 100000000, safeGet(v, "Price"))
 						end
@@ -1151,46 +1237,15 @@ function Fn.resetVendorSession(sessionKey)
 end
 
 function Fn.syncThrowSkipTimers(shouldSkip)
-	if typeof(Mod.ThrowConfig) ~= "table" or typeof(Mod.origThrowSkipTimers) ~= "table" then
-		return
+	if #Mod.throwConfigSnapshots == 0 and typeof(Mod.ThrowConfig) == "table" then
+		snapshotThrowConfigTimers(Mod.ThrowConfig, 0, {})
 	end
-	local stTrans = safeGet(Mod.ThrowConfig, "STANCE_TRANSITION")
-	local atTrans = safeGet(Mod.ThrowConfig, "ATTRACT_TRANSITION")
-	local rvTrans = safeGet(Mod.ThrowConfig, "REVEAL_TRANSITION")
-	if shouldSkip then
-		if typeof(stTrans) == "table" then
-			stTrans.Hold = 0
+	for _, entry in ipairs(Mod.throwConfigSnapshots) do
+		if typeof(entry.tbl) == "table" then
+			pcall(function()
+				entry.tbl[entry.key] = if shouldSkip then 0 else entry.val
+			end)
 		end
-		if typeof(atTrans) == "table" then
-			atTrans.Hold = 0
-		end
-		if typeof(rvTrans) == "table" then
-			rvTrans.Hold = 0
-		end
-		Mod.ThrowConfig.LANDED_PAUSE = 0
-		Mod.ThrowConfig.REVEAL_EAT_TIME = 0
-		Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME = 0
-		Mod.ThrowConfig.REVEAL_HOP_TIME = 0
-		Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME = 0
-		Mod.ThrowConfig.REVEAL_DETAIL_STAGGER = 0
-		Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME = 0
-	else
-		if typeof(stTrans) == "table" then
-			stTrans.Hold = Mod.origThrowSkipTimers.STANCE_HOLD
-		end
-		if typeof(atTrans) == "table" then
-			atTrans.Hold = Mod.origThrowSkipTimers.ATTRACT_HOLD
-		end
-		if typeof(rvTrans) == "table" then
-			rvTrans.Hold = Mod.origThrowSkipTimers.REVEAL_HOLD
-		end
-		Mod.ThrowConfig.LANDED_PAUSE = Mod.origThrowSkipTimers.LANDED_PAUSE
-		Mod.ThrowConfig.REVEAL_EAT_TIME = Mod.origThrowSkipTimers.REVEAL_EAT_TIME
-		Mod.ThrowConfig.REVEAL_HOP_CROUCH_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_CROUCH_TIME
-		Mod.ThrowConfig.REVEAL_HOP_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_TIME
-		Mod.ThrowConfig.REVEAL_HOP_SETTLE_TIME = Mod.origThrowSkipTimers.REVEAL_HOP_SETTLE_TIME
-		Mod.ThrowConfig.REVEAL_DETAIL_STAGGER = Mod.origThrowSkipTimers.REVEAL_DETAIL_STAGGER
-		Mod.ThrowConfig.REVEAL_INCOME_COUNT_TIME = Mod.origThrowSkipTimers.REVEAL_INCOME_COUNT_TIME
 	end
 end
 
@@ -1216,10 +1271,14 @@ function Fn.syncSkipSetting()
 					end
 				end
 			end)
+		elseif shouldSkip then
+			Fn.syncThrowSkipTimers(true)
 		end
 	elseif shouldSkip ~= State.appliedSkipActive then
 		State.appliedSkipActive = shouldSkip
 		Fn.syncThrowSkipTimers(shouldSkip)
+	elseif shouldSkip then
+		Fn.syncThrowSkipTimers(true)
 	end
 end
 
@@ -1231,7 +1290,7 @@ function Fn.stopThrowAnimations()
 	end
 	for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
 		local nameLower = string.lower(track.Name or "")
-		if nameLower:find("throw") or nameLower:find("windup") or nameLower:find("stance") or nameLower:find("release") then
+		if nameLower:find("throw") or nameLower:find("windup") or nameLower:find("stance") or nameLower:find("release") or nameLower:find("attract") or nameLower:find("reveal") then
 			pcall(function()
 				track:Stop(0)
 			end)
@@ -1284,7 +1343,9 @@ function Fn.fireGuiButton(obj)
 		local cy = pos.Y + size.Y * 0.5 + inset.Y
 		pcall(function()
 			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-			task.wait(0.03)
+			if not State.skipThrowEnabled then
+				task.wait(0.03)
+			end
 			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
 		end)
 	end
@@ -1362,37 +1423,80 @@ function Fn.getBalutToolInfo(tool)
 	if not rarity then
 		local info = Fn.lookupFoodInfo(foodName)
 		if typeof(info) == "table" then
-			rarity = safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity")
+			rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
 		end
 	end
 
 	if not rarity then
-		for _, attrName in ipairs({ "Rarity", "FoodRarity", "Tier", "SeedRarity", "ItemRarity" }) do
-			local attrVal = tool:GetAttribute(attrName)
-			if typeof(attrVal) == "string" and attrVal ~= "" then
-				rarity = attrVal
-				registerBalutRarity(attrVal)
-				local rRank = Fn.getBalutRarityRank(attrVal)
-				recordFoodMetadata(foodName, attrVal, rRank * 100000000, nil)
+		local okAttrs, attrs = pcall(function()
+			return tool:GetAttributes()
+		end)
+		if okAttrs and typeof(attrs) == "table" then
+			for attrKey, attrVal in pairs(attrs) do
+				local kl = string.lower(tostring(attrKey))
+				if kl:find("rarity") or kl:find("tier") or kl:find("grade") then
+					local resolved = resolveRarityLabel(attrVal)
+					if resolved then
+						rarity = resolved
+						break
+					end
+				elseif typeof(attrVal) == "string" and Data.BALUT_RARITY_BY_LOWER[string.lower(attrVal)] then
+					rarity = Data.BALUT_RARITY_BY_LOWER[string.lower(attrVal)]
+					break
+				end
+			end
+		end
+	end
+
+	if not rarity then
+		for _, child in ipairs(tool:GetChildren()) do
+			if child:IsA("StringValue") then
+				local cl = string.lower(child.Name)
+				if cl:find("rarity") or cl:find("tier") or cl:find("grade") or Data.BALUT_RARITY_BY_LOWER[string.lower(child.Value)] then
+					local resolved = resolveRarityLabel(child.Value)
+					if resolved then
+						rarity = resolved
+						break
+					end
+				end
+			end
+		end
+	end
+
+	if not rarity then
+		local searchStr = string.lower(foodName .. " " .. tool.Name)
+		for _, kw in ipairs(Data.rarityKeywordsDesc) do
+			if searchStr:find(kw.lower, 1, true) then
+				rarity = kw.name
 				break
 			end
 		end
 	end
 
-	rarity = rarity or "Common"
-	local rank = Fn.getBalutRarityRank(rarity)
-	local score = Data.foodScoreMap[foodName]
-		or Data.foodScoreMapLower[lowName]
-		or (normName ~= "" and Data.foodScoreMap[normName])
-		or (lowNorm ~= "" and Data.foodScoreMapLower[lowNorm])
-		or (rank * 100000000)
+	if rarity then
+		local rRank = Fn.getBalutRarityRank(rarity)
+		recordFoodMetadata(foodName, rarity, rRank * 100000000, nil)
+		local score = Data.foodScoreMap[foodName]
+			or Data.foodScoreMapLower[lowName]
+			or (normName ~= "" and Data.foodScoreMap[normName])
+			or (lowNorm ~= "" and Data.foodScoreMapLower[lowNorm])
+			or (rRank * 100000000)
+
+		return {
+			tool = tool,
+			name = foodName,
+			rarity = rarity,
+			rank = rRank,
+			score = score,
+		}
+	end
 
 	return {
 		tool = tool,
 		name = foodName,
-		rarity = rarity,
-		rank = rank,
-		score = score,
+		rarity = nil,
+		rank = math.huge,
+		score = 0,
 	}
 end
 
@@ -1402,6 +1506,9 @@ function Fn.isBalutToolAllowed(tool)
 		return false
 	end
 	if not Fn.isNightActive() then
+		if info.rarity == nil then
+			return false
+		end
 		local maxRank = Fn.getBalutRarityRank(State.dayMaxRarity)
 		if info.rank > maxRank then
 			return false
@@ -1422,12 +1529,34 @@ function Fn.pickBestBalutTool()
 			for _, child in ipairs(container:GetChildren()) do
 				local info = Fn.getBalutToolInfo(child)
 				if info then
-					local passesLimit = (not maxRank) or (info.rank <= maxRank)
-					if passesLimit then
+					if isNight then
+						local effRank = if info.rarity ~= nil then info.rank else 0
 						if not bestInfo
-							or info.rank > bestInfo.rank
-							or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
-							bestInfo = info
+							or effRank > bestInfo.effRank
+							or (effRank == bestInfo.effRank and info.score > bestInfo.score) then
+							bestInfo = {
+								tool = info.tool,
+								name = info.name,
+								rarity = info.rarity or "Unknown",
+								rank = info.rank,
+								effRank = effRank,
+								score = info.score,
+							}
+						end
+					else
+						if info.rarity ~= nil and info.rank <= maxRank then
+							if not bestInfo
+								or info.rank > bestInfo.rank
+								or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
+								bestInfo = {
+									tool = info.tool,
+									name = info.name,
+									rarity = info.rarity,
+									rank = info.rank,
+									effRank = info.rank,
+									score = info.score,
+								}
+							end
 						end
 					end
 				end
@@ -1443,6 +1572,60 @@ function Fn.isThrowWorkActive()
 		return State.afkPhase == "Throw"
 	end
 	return State.autoThrowEnabled
+end
+
+function Fn.enforceAllowedEquippedBalut(charOverride)
+	if not Fn.isThrowWorkActive() then
+		return
+	end
+	local character = charOverride or LocalPlayer.Character
+	if not character then
+		return
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	local heldTool = character:FindFirstChildWhichIsA("Tool")
+	if not (heldTool and Fn.isBalutTool(heldTool)) then
+		return
+	end
+	local bestTool = Fn.pickBestBalutTool()
+	if not Fn.isBalutToolAllowed(heldTool) or (bestTool ~= nil and heldTool ~= bestTool) then
+		pcall(function()
+			humanoid:UnequipTools()
+		end)
+		if bestTool and bestTool.Parent == LocalPlayer:FindFirstChildOfClass("Backpack") then
+			pcall(function()
+				humanoid:EquipTool(bestTool)
+			end)
+		end
+	end
+end
+
+function Fn.bindCharacterWatchers(character)
+	trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
+		task.defer(function()
+			if isAlive() then
+				Fn.enforceBenchShiftUnlock(character)
+			end
+		end)
+	end)
+	trackConnection(character.ChildAdded, function(child)
+		if child:IsA("Tool") then
+			task.defer(function()
+				if isAlive() then
+					Fn.enforceAllowedEquippedBalut(character)
+				end
+			end)
+		end
+	end)
+	task.defer(function()
+		if isAlive() then
+			Fn.enforceBenchShiftUnlock(character)
+			Fn.enforceAllowedEquippedBalut(character)
+		end
+	end)
 end
 
 function Fn.isBuyBalutsWorkActive()
@@ -1461,7 +1644,8 @@ end
 
 function Fn.handleRevealChoicesUi()
 	local now = os.clock()
-	if now - Timers.revealClick < 0.25 then
+	local minClickGap = if State.skipThrowEnabled then 0.03 else 0.25
+	if now - Timers.revealClick < minClickGap then
 		return
 	end
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
@@ -2295,15 +2479,12 @@ function Fn.installGameHooks()
 		installedHooks.ThrowInput = true
 		Mod.origWaitForPress = Mod.ThrowInput.WaitForPress
 		Mod.ThrowInput.WaitForPress = function(...)
-			local skipNow = State.skipThrowEnabled == true
-			local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or nil
-			if isAlive() and Fn.isThrowWorkActive() and phase == "Aiming" then
-				if not skipNow then
-					task.wait(0.1)
-				end
+			if isAlive() and State.skipThrowEnabled then
 				return true
 			end
-			if isAlive() and skipNow and (phase == "Reveal" or phase == "Landing") then
+			local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or nil
+			if isAlive() and Fn.isThrowWorkActive() and phase == "Aiming" then
+				task.wait(0.1)
 				return true
 			end
 			return Mod.origWaitForPress(...)
@@ -2325,7 +2506,7 @@ function Fn.installGameHooks()
 		end
 		Mod.SkipSetting.Scale = function()
 			if isAlive() and State.skipThrowEnabled then
-				return 100
+				return 1000
 			end
 			if typeof(Mod.origSkipScale) == "function" then
 				return Mod.origSkipScale()
@@ -2370,11 +2551,139 @@ function Fn.installGameHooks()
 					if bestTool and bestInfo then
 						return bestInfo.name
 					end
+					return nil
 				end
 				return Mod.origNextFood(currentFoodName)
 			end
 		end
 	end
+end
+
+function Fn.resetConfigToDefaults()
+	restoreExecutorIdentity()
+	State.resetConfigConfirming = false
+	State.resetConfigToken += 1
+
+	pcall(function()
+		if UI.controls.resetConfigButton and typeof(UI.controls.resetConfigButton.Set) == "function" then
+			UI.controls.resetConfigButton:Set("Reset Config")
+		end
+	end)
+
+	if typeof(isfile) == "function" then
+		for _, ext in ipairs({ ".rfld", ".json", "" }) do
+			local path = CONFIG_FOLDER .. "/" .. CONFIG_FILE .. ext
+			local existsOk, exists = pcall(isfile, path)
+			if existsOk and exists then
+				if typeof(delfile) == "function" then
+					pcall(delfile, path)
+				elseif typeof(writefile) == "function" then
+					pcall(writefile, path, "{}")
+				end
+			end
+		end
+	end
+
+	State.fullAfkEnabled = false
+	State.afkPhase = "Idle"
+	State.afkPhaseEnd = 0
+	State.afkBenchSeconds = 45
+	State.afkBuySeconds = 20
+	State.afkThrowSeconds = 30
+	State.antiAfkEnabled = true
+	State.autoEquipPetsEnabled = false
+	State.autoThrowEnabled = false
+	State.dayMaxRarity = "Common"
+	State.autoGoBackEnabled = true
+	State.skipThrowEnabled = false
+	State.autoBenchEnabled = false
+	State.autoBuyBalutsEnabled = false
+	State.buyMinRarity = "Rare"
+	State.autoVendorsEnabled = false
+	State.autoNightVendorEnabled = false
+	State.vendorMinRarity = "Rare"
+	State.vendorBusy = false
+	State.autoPresentEnabled = false
+	State.christmasBusy = false
+	State.autoBalutRainEnabled = false
+	State.rearmingThrowPad = false
+
+	Fn.clearNav()
+	Fn.syncSkipSetting()
+
+	local controlDefaults = {
+		{ ctrl = UI.controls.fullAfkToggle, val = false },
+		{ ctrl = UI.controls.afkBenchSecondsSlider, val = 45 },
+		{ ctrl = UI.controls.afkBuySecondsSlider, val = 20 },
+		{ ctrl = UI.controls.afkThrowSecondsSlider, val = 30 },
+		{ ctrl = UI.controls.autoEquipPetsToggle, val = false },
+		{ ctrl = UI.controls.autoThrowToggle, val = false },
+		{ ctrl = UI.controls.autoGoBackToggle, val = true },
+		{ ctrl = UI.controls.skipThrowToggle, val = false },
+		{ ctrl = UI.controls.autoBenchToggle, val = false },
+		{ ctrl = UI.controls.autoBuyBalutsToggle, val = false },
+		{ ctrl = UI.controls.autoVendorsToggle, val = false },
+		{ ctrl = UI.controls.autoNightVendorToggle, val = false },
+		{ ctrl = UI.controls.autoPresentToggle, val = false },
+		{ ctrl = UI.controls.autoBalutRainToggle, val = false },
+		{ ctrl = UI.controls.antiAfkToggle, val = true },
+	}
+
+	for _, item in ipairs(controlDefaults) do
+		if item.ctrl and typeof(item.ctrl.Set) == "function" then
+			pcall(function()
+				item.ctrl:Set(item.val)
+			end)
+		end
+	end
+
+	local dropdownDefaults = {
+		{ dd = UI.dropdowns.dayMaxRarity, val = { "Common" } },
+		{ dd = UI.dropdowns.buyMinRarity, val = { "Rare" } },
+		{ dd = UI.dropdowns.vendorMinRarity, val = { "Rare" } },
+	}
+
+	for _, item in ipairs(dropdownDefaults) do
+		if item.dd and typeof(item.dd.Set) == "function" then
+			pcall(function()
+				item.dd:Set(item.val)
+			end)
+		end
+	end
+
+	Fn.updateStatusReadout("Idle")
+	notify("Config Reset", "All settings and saved configuration have been restored to defaults.", 3)
+end
+
+function Fn.handleResetConfigClick()
+	if not State.resetConfigConfirming then
+		State.resetConfigConfirming = true
+		State.resetConfigToken += 1
+		local myToken = State.resetConfigToken
+
+		pcall(function()
+			if UI.controls.resetConfigButton and typeof(UI.controls.resetConfigButton.Set) == "function" then
+				UI.controls.resetConfigButton:Set("WARNING: Click Again to Confirm Reset")
+			end
+		end)
+
+		notify("Warning: Reset Config", "This will wipe all saved settings and restore defaults. Click the button again within 8 seconds to confirm.", 6)
+
+		task.delay(8, function()
+			if isAlive() and State.resetConfigConfirming and State.resetConfigToken == myToken then
+				State.resetConfigConfirming = false
+				restoreExecutorIdentity()
+				pcall(function()
+					if UI.controls.resetConfigButton and typeof(UI.controls.resetConfigButton.Set) == "function" then
+						UI.controls.resetConfigButton:Set("Reset Config")
+					end
+				end)
+			end
+		end)
+		return
+	end
+
+	Fn.resetConfigToDefaults()
 end
 
 local function syncGameData()
@@ -2665,6 +2974,9 @@ do
 		Callback = function(enabled)
 			State.autoThrowEnabled = enabled
 			Timers.onPadIdleSince = 0
+			if enabled then
+				Fn.enforceAllowedEquippedBalut()
+			end
 			Fn.updateStatusReadout(if enabled then "Auto Throw" else "Idle")
 		end,
 	})
@@ -2679,6 +2991,7 @@ do
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" and selected ~= "" then
 				State.dayMaxRarity = selected
+				Fn.enforceAllowedEquippedBalut()
 				Fn.updateStatusReadout()
 			end
 		end,
@@ -2694,7 +3007,7 @@ do
 	})
 
 	UI.controls.skipThrowToggle = Tabs.farm:CreateToggle({
-		Name = "True Skip Animation",
+		Name = "Instant Skip Animation",
 		CurrentValue = false,
 		Flag = "TrueSkipAnim",
 		Callback = function(enabled)
@@ -2702,6 +3015,8 @@ do
 			Fn.syncSkipSetting()
 			if enabled then
 				Fn.stopThrowAnimations()
+				pcall(Fn.pressEggHatchContinue)
+				Fn.handleRevealChoicesUi()
 			end
 		end,
 	})
@@ -2828,6 +3143,13 @@ do
 		end,
 	})
 
+	UI.controls.resetConfigButton = Tabs.settings:CreateButton({
+		Name = "Reset Config",
+		Callback = function()
+			Fn.handleResetConfigClick()
+		end,
+	})
+
 	Tabs.settings:CreateButton({
 		Name = "Destroy UI",
 		Callback = cleanup,
@@ -2873,6 +3195,7 @@ do
 			table.clear(State.vendorInitialStock)
 			table.clear(State.vendorSoldOutItems)
 			Fn.stopWalk("NightVendor")
+			Fn.enforceAllowedEquippedBalut()
 		end
 		Fn.updateStatusReadout()
 	end)
@@ -2898,6 +3221,7 @@ do
 			Rayfield:LoadConfiguration()
 		end)
 		Fn.enforceBenchShiftUnlock()
+		Fn.enforceAllowedEquippedBalut()
 		Fn.syncSkipSetting()
 		notify("Balut Hub", "Loaded successfully", 2)
 	end)
@@ -3336,11 +3660,13 @@ task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		if State.skipThrowEnabled then
+			Fn.syncThrowSkipTimers(true)
 			pcall(Fn.pressEggHatchContinue)
 			Fn.stopThrowAnimations()
-			task.wait(0.12)
+			Fn.handleRevealChoicesUi()
+			task.wait(0.03)
 		else
-			task.wait(0.45)
+			task.wait(0.35)
 		end
 	end
 end)
@@ -3366,6 +3692,8 @@ task.spawn(function()
 		local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
 
 		if Fn.isThrowWorkActive() and humanoid and root and humanoid.Health > 0 then
+			Fn.enforceAllowedEquippedBalut(character)
+
 			if throwPhase == "Idle" then
 				local balutTool, balutInfo = Fn.pickBestBalutTool()
 				local heldTool = character:FindFirstChildWhichIsA("Tool")
@@ -3454,7 +3782,12 @@ task.spawn(function()
 			Fn.stopWalk("ThrowRearm")
 		end
 
-		task.wait(if isWalkingStep then 0.12 elseif Fn.isThrowWorkActive() then 0.18 else 0.3)
+		local waitStep = if State.skipThrowEnabled and Fn.isThrowWorkActive()
+			then 0.04
+			elseif isWalkingStep then 0.12
+			elseif Fn.isThrowWorkActive() then 0.15
+			else 0.3
+		task.wait(waitStep)
 	end
 end)
 
