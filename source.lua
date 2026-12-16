@@ -41,8 +41,6 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ContextActionService = game:GetService("ContextActionService")
 local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local GuiService = game:GetService("GuiService")
 local PathfindingService = game:GetService("PathfindingService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
@@ -96,6 +94,7 @@ local State = {
 	autoEquipPetsEnabled = false,
 	autoThrowEnabled = false,
 	dayMaxRarity = "Common",
+	nightUseBestBalut = true,
 	autoGoBackEnabled = true,
 	skipThrowEnabled = false,
 	appliedSkipActive = false,
@@ -127,7 +126,9 @@ local Timers = {
 	afkPing = 0,
 	afkClaim = 0,
 	onPadIdleSince = 0,
-	revealClick = 0,
+	lastAgainAt = 0,
+	lastThrowActiveAt = 0,
+	revealChoice = 0,
 	nightVendorCheck = 0,
 	santaWorld = 0,
 	ulanPoll = 0,
@@ -234,8 +235,7 @@ local Mod = {
 	StopTraining = NetFolder:FindFirstChild("RE/RequestPullUpBarStopTraining"),
 	RollFood = NetFolder:FindFirstChild("RF/RollFood"),
 	BuyRolledFood = NetFolder:FindFirstChild("RF/BuyRolledFood"),
-	ChristmasConfigs = {},
-	throwConfigSnapshots = {},
+	throwTimerSnapshots = {},
 }
 
 local BALUT_CANONICAL_RARITIES = {
@@ -405,74 +405,68 @@ local function recordFoodMetadata(keyName, rStr, score, price)
 	end
 end
 
-local function isChristmasKeyword(text)
-	if typeof(text) ~= "string" then
-		return false
-	end
-	local lower = string.lower(text)
-	return lower:find("santa") ~= nil
-		or lower:find("christmas") ~= nil
-		or lower:find("xmas") ~= nil
-		or lower:find("pasko") ~= nil
-		or lower:find("present") ~= nil
-		or lower:find("holiday") ~= nil
-end
+local SKIP_SAFE_DURATION_KEYS = {
+	STANCE_CAMERA_TWEEN_TIME = true,
+	BAR_SHOW_TIME = true,
+	BAR_HIDE_TIME = true,
+	RESULT_POP_TIME = true,
+	RESULT_HOLD_TIME = true,
+	PLUS_POP_TIME = true,
+	PLUS_FLOAT_TIME = true,
+	FLIGHT_TIME_BASE = true,
+	FLIGHT_TIME_MAX = true,
+	BOUNCE_TIME = true,
+	SETTLE_SQUASH_TIME = true,
+	ROLLOUT_TIME_MAX = true,
+	NEST_POP_TIME = true,
+	LANDED_PAUSE = true,
+	APPROACH_TIME = true,
+	REVEAL_ZOOM_TIME = true,
+	REVEAL_FLASH_TIME = true,
+	REVEAL_EAT_TIME = true,
+	REVEAL_HOP_CROUCH_TIME = true,
+	REVEAL_HOP_TIME = true,
+	REVEAL_HOP_SETTLE_TIME = true,
+	REVEAL_DETAIL_STAGGER = true,
+	REVEAL_INCOME_POP_TIME = true,
+	REVEAL_INCOME_COUNT_TIME = true,
+	REVEAL_BADGE_TIME = true,
+	REVEAL_CONTINUE_FADE_TIME = true,
+	BANNER_IN_TIME = true,
+	BANNER_HOLD_TIME = true,
+	BANNER_OUT_TIME = true,
+	LUCK_POP_TIME = true,
+	LUCK_SHOW_TIME = true,
+}
 
-local function isThrowTimerKey(keyStr)
-	if typeof(keyStr) ~= "string" then
-		return false
-	end
-	local u = string.upper(keyStr)
-	if u == "TIMING_SECTIONS"
-		or u == "PAD_NAME"
-		or u == "MAX_DISTANCE"
-		or u == "MIN_DISTANCE"
-		or u == "GRAVITY"
-		or u == "FOV"
-		or u == "POWER"
-		or u == "FORCE"
-		or u == "RADIUS"
-		or u == "OFFSET"
-		or u == "HEIGHT"
-		or u == "SCALE"
-		or u == "MULTIPLIER"
-		or u == "CHANCE"
-		or u == "ODDS" then
-		return false
-	end
-	return u:find("TIME") ~= nil
-		or u:find("DURATION") ~= nil
-		or u:find("PAUSE") ~= nil
-		or u:find("HOLD") ~= nil
-		or u:find("DELAY") ~= nil
-		or u:find("STAGGER") ~= nil
-		or u:find("WAIT") ~= nil
-		or u:find("COOLDOWN") ~= nil
-		or u:find("FADE") ~= nil
-		or u:find("TWEEN") ~= nil
-		or u:find("BLEND") ~= nil
-		or u:find("CROUCH") ~= nil
-		or u:find("HOP") ~= nil
-		or u:find("SETTLE") ~= nil
-		or u:find("EAT") ~= nil
-		or u:find("TRANSITION") ~= nil
-		or u:find("INTERVAL") ~= nil
-		or u:find("LENGTH") ~= nil
-		or u:find("SPAN") ~= nil
-		or u:find("PERIOD") ~= nil
-end
-
-local function snapshotThrowConfigTimers(cfg, depth, seen)
-	if typeof(cfg) ~= "table" or isSignalLike(cfg) or depth > 4 or seen[cfg] then
+local function captureThrowTimerSnapshots(cfg)
+	if typeof(cfg) ~= "table" or isSignalLike(cfg) then
 		return
 	end
-	seen[cfg] = true
 	for k, v in pairs(cfg) do
-		if typeof(k) == "string" then
-			if typeof(v) == "number" and isThrowTimerKey(k) then
-				table.insert(Mod.throwConfigSnapshots, { tbl = cfg, key = k, val = v })
-			elseif typeof(v) == "table" and not isSignalLike(v) then
-				snapshotThrowConfigTimers(v, depth + 1, seen)
+		if typeof(k) == "string" and typeof(v) == "number" and SKIP_SAFE_DURATION_KEYS[k] and v > 0 then
+			table.insert(Mod.throwTimerSnapshots, { tbl = cfg, key = k, val = v })
+		end
+	end
+	for _, subKey in ipairs({ "STANCE_TRANSITION", "ATTRACT_TRANSITION", "REVEAL_TRANSITION" }) do
+		local sub = safeGet(cfg, subKey)
+		if typeof(sub) == "table" and not isSignalLike(sub) then
+			for _, field in ipairs({ "Time", "Hold" }) do
+				local val = safeGet(sub, field)
+				if typeof(val) == "number" and val > 0 then
+					table.insert(Mod.throwTimerSnapshots, { tbl = sub, key = field, val = val })
+				end
+			end
+		end
+	end
+	local hype = safeGet(cfg, "REVEAL_HYPE")
+	if typeof(hype) == "table" and not isSignalLike(hype) then
+		for _, entry in pairs(hype) do
+			if typeof(entry) == "table" and not isSignalLike(entry) then
+				local zt = safeGet(entry, "ZoomTime")
+				if typeof(zt) == "number" and zt > 0 then
+					table.insert(Mod.throwTimerSnapshots, { tbl = entry, key = "ZoomTime", val = zt })
+				end
 			end
 		end
 	end
@@ -546,17 +540,13 @@ local function parseConfigTable(modName, cfg)
 		extractFoodEntriesFromTable(cfg, 0, {})
 	end
 
-	if isChristmasKeyword(modName) then
-		Mod.ChristmasConfigs[modName] = cfg
-	end
-
 	if lower:find("throwconfig") then
 		local sections = safeGet(cfg, "TIMING_SECTIONS")
 		if typeof(sections) == "table" and #sections > 0 then
 			Data.PERFECT_SECTION = #sections
 		end
-		table.clear(Mod.throwConfigSnapshots)
-		snapshotThrowConfigTimers(cfg, 0, {})
+		table.clear(Mod.throwTimerSnapshots)
+		captureThrowTimerSnapshots(cfg)
 	end
 
 	rebuildBalutRarityTables()
@@ -646,13 +636,17 @@ function Fn.isNightActive()
 	return clock >= 18 or clock < 6
 end
 
+function Fn.shouldUseNightBestBalut()
+	return Fn.isNightActive() and State.nightUseBestBalut == true
+end
+
 function Fn.updateStatusReadout(actionOverride)
 	if actionOverride then
 		State.currentAction = actionOverride
 	end
 	local isNight = Fn.isNightActive()
 	local timeLabel = if isNight then "Night" else "Day"
-	local targetLabel = if isNight then "Best Available" else (tostring(State.dayMaxRarity) .. " -> Common")
+	local targetLabel = if Fn.shouldUseNightBestBalut() then "Best Available" else (tostring(State.dayMaxRarity) .. " -> Common")
 	local actionText = tostring(State.currentAction)
 
 	if State.fullAfkEnabled and State.afkPhaseEnd > 0 and (State.afkPhase == "Bench" or State.afkPhase == "Buy" or State.afkPhase == "Throw") then
@@ -1215,7 +1209,7 @@ function Fn.lookupFoodInfo(foodName)
 	return nil
 end
 
-function Fn.shouldBuyRolledFood(food, fallbackName, slotResult)
+function Fn.shouldBuyRolledFood(food, slotResult)
 	if typeof(food) ~= "table" then
 		return false
 	end
@@ -1240,7 +1234,7 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 	if typeof(food) ~= "table" then
 		return false
 	end
-	if safeGet(food, "Hidden") then
+	if safeGet(food, "Hidden") or safeGet(food, "RobuxOnly") then
 		return false
 	end
 	local rawPrice = safeGet(food, "Price") or safeGet(food, "Cost")
@@ -1265,14 +1259,14 @@ function Fn.resetVendorSession(sessionKey)
 	State.vendorSessionKey = sessionKey or ""
 end
 
-function Fn.syncThrowSkipTimers(shouldSkip)
-	if #Mod.throwConfigSnapshots == 0 and typeof(Mod.ThrowConfig) == "table" then
-		snapshotThrowConfigTimers(Mod.ThrowConfig, 0, {})
+function Fn.applyThrowSkipDurations(enable)
+	if #Mod.throwTimerSnapshots == 0 and typeof(Mod.ThrowConfig) == "table" then
+		captureThrowTimerSnapshots(Mod.ThrowConfig)
 	end
-	for _, entry in ipairs(Mod.throwConfigSnapshots) do
+	for _, entry in ipairs(Mod.throwTimerSnapshots) do
 		if typeof(entry.tbl) == "table" then
 			pcall(function()
-				entry.tbl[entry.key] = if shouldSkip then 0 else entry.val
+				entry.tbl[entry.key] = if enable then 0.03 else entry.val
 			end)
 		end
 	end
@@ -1290,7 +1284,7 @@ function Fn.syncSkipSetting()
 		end
 		if shouldSkip ~= State.appliedSkipActive then
 			State.appliedSkipActive = shouldSkip
-			Fn.syncThrowSkipTimers(shouldSkip)
+			Fn.applyThrowSkipDurations(shouldSkip)
 			pcall(function()
 				if typeof(Mod.SkipSetting.SetEnabled) == "function" then
 					if shouldSkip then
@@ -1301,115 +1295,88 @@ function Fn.syncSkipSetting()
 				end
 			end)
 		elseif shouldSkip then
-			Fn.syncThrowSkipTimers(true)
+			Fn.applyThrowSkipDurations(true)
 		end
 	elseif shouldSkip ~= State.appliedSkipActive then
 		State.appliedSkipActive = shouldSkip
-		Fn.syncThrowSkipTimers(shouldSkip)
+		Fn.applyThrowSkipDurations(shouldSkip)
 	elseif shouldSkip then
-		Fn.syncThrowSkipTimers(true)
+		Fn.applyThrowSkipDurations(true)
 	end
 end
 
-function Fn.stopThrowAnimations()
+function Fn.accelerateActiveThrowTracks()
+	local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or "Idle"
+	if phase == "Idle" then
+		return
+	end
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not humanoid then
 		return
 	end
 	for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
-		local nameLower = string.lower(track.Name or "")
-		if nameLower:find("throw")
-			or nameLower:find("windup")
-			or nameLower:find("stance")
-			or nameLower:find("release")
-			or nameLower:find("attract")
-			or nameLower:find("reveal")
-			or nameLower:find("hatch") then
-			pcall(function()
-				track:AdjustSpeed(100)
-				track:Stop(0)
-			end)
-		end
-	end
-end
-
-function Fn.resolveClickBox(obj)
-	local current = obj
-	local parent = current.Parent
-	while parent and parent:IsA("GuiObject") do
-		if parent:IsA("GuiButton") then
-			return parent
-		end
-		if parent.AbsoluteSize.X > 120 and parent.AbsoluteSize.X < 280 and parent.AbsoluteSize.Y > 24 and parent.AbsoluteSize.Y < 130 then
-			current = parent
-		end
-		parent = parent.Parent
-	end
-	return current
-end
-
-function Fn.fireGuiButton(obj)
-	local clickObj = Fn.resolveClickBox(obj)
-	for _, candidate in ipairs({ clickObj, obj }) do
-		if candidate:IsA("GuiButton") then
-			if typeof(firesignal) == "function" then
-				pcall(firesignal, candidate.Activated)
-				pcall(firesignal, candidate.MouseButton1Click)
-				pcall(firesignal, candidate.MouseButton1Down)
-				pcall(firesignal, candidate.MouseButton1Up)
-			end
-			if typeof(getconnections) == "function" then
-				for _, sig in ipairs({ candidate.Activated, candidate.MouseButton1Click, candidate.MouseButton1Down, candidate.MouseButton1Up }) do
-					for _, conn in ipairs(getconnections(sig)) do
-						if conn.Function then
-							task.spawn(conn.Function)
-						end
-					end
-				end
-			end
-		end
-	end
-
-	local pos = clickObj.AbsolutePosition
-	local size = clickObj.AbsoluteSize
-	if size.X > 0 and size.Y > 0 then
-		local inset = GuiService:GetGuiInset()
-		local cx = pos.X + size.X * 0.5 + inset.X
-		local cy = pos.Y + size.Y * 0.5 + inset.Y
 		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-			if not State.skipThrowEnabled then
-				task.wait(0.03)
+			track:AdjustSpeed(50)
+			if not track.Looped then
+				track:Stop(0)
 			end
-			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
 		end)
 	end
 end
 
-function Fn.clickGuiTarget(target)
-	if target:IsA("GuiButton") then
-		Fn.fireGuiButton(target)
+function Fn.restoreIdleThrowCamera()
+	local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or "Idle"
+	if phase ~= "Idle" then
 		return
 	end
-	for _, desc in ipairs(target:GetDescendants()) do
-		if desc:IsA("GuiButton") and desc.Visible then
-			Fn.fireGuiButton(desc)
-			return
-		end
+	local cam = Workspace.CurrentCamera
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if cam and humanoid and cam.CameraType ~= Enum.CameraType.Custom then
+		pcall(function()
+			cam.CameraType = Enum.CameraType.Custom
+			cam.CameraSubject = humanoid
+		end)
 	end
-	Fn.fireGuiButton(target)
 end
 
-function Fn.pressEggHatchContinue()
-	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-	local eggGui = playerGui and playerGui:FindFirstChild("EggHatch")
-	if not eggGui or not eggGui:IsA("ScreenGui") or not eggGui.Enabled then
+function Fn.triggerThrowGuiAction()
+	if not (State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
 		return
 	end
-	local press = eggGui:FindFirstChild("Press")
-	if press and press:IsA("GuiObject") then
-		Fn.clickGuiTarget(press)
+	local now = os.clock()
+	if now - Timers.revealChoice < 0.08 then
+		return
+	end
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local throwGui = playerGui and playerGui:FindFirstChild("ThrowGui")
+	if not throwGui then
+		return
+	end
+	local choices = throwGui:FindFirstChild("Choices")
+	if not (choices and choices:IsA("GuiObject") and choices.Visible) then
+		return
+	end
+	local wantAgain = Fn.isThrowWorkActive() and (Fn.pickBestBalutTool() ~= nil)
+	local targetName = if wantAgain then "ThrowAgain" elseif State.autoGoBackEnabled then "GoBack" else nil
+	if not targetName then
+		return
+	end
+	local node = choices:FindFirstChild(targetName) or (State.autoGoBackEnabled and choices:FindFirstChild("GoBack"))
+	if not (node and node:IsA("GuiObject") and node.Visible) then
+		return
+	end
+	Timers.revealChoice = now
+	if node.Name == "ThrowAgain" then
+		Timers.lastAgainAt = now
+		Timers.onPadIdleSince = 0
+		State.rearmingThrowPad = false
+	end
+	local btn = if node:IsA("GuiButton") then node else node:FindFirstChildWhichIsA("GuiButton", true)
+	if btn and typeof(firesignal) == "function" then
+		pcall(firesignal, btn.Activated)
+		pcall(firesignal, btn.MouseButton1Click)
 	end
 end
 
@@ -1564,7 +1531,7 @@ function Fn.isBalutToolAllowed(tool)
 	if not info then
 		return false
 	end
-	if not Fn.isNightActive() then
+	if not Fn.shouldUseNightBestBalut() then
 		if info.rarity == nil then
 			return false
 		end
@@ -1580,15 +1547,15 @@ function Fn.pickBestBalutTool()
 	local character = LocalPlayer.Character
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local bestInfo = nil
-	local isNight = Fn.isNightActive()
-	local maxRank = if not isNight then Fn.getBalutRarityRank(State.dayMaxRarity) else nil
+	local useNightBest = Fn.shouldUseNightBestBalut()
+	local maxRank = if not useNightBest then Fn.getBalutRarityRank(State.dayMaxRarity) else nil
 
 	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
 				local info = Fn.getBalutToolInfo(child)
 				if info then
-					if isNight then
+					if useNightBest then
 						local effRank = if info.rarity ~= nil then info.rank else 0
 						if not bestInfo
 							or effRank > bestInfo.effRank
@@ -1637,6 +1604,10 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 	if not Fn.isThrowWorkActive() then
 		return
 	end
+	local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
+	if throwPhase ~= "Idle" then
+		return
+	end
 	local character = charOverride or LocalPlayer.Character
 	if not character then
 		return
@@ -1662,8 +1633,7 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 		end
 	end
 
-	local throwPhase = (typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase")) or "Idle"
-	if throwPhase == "Idle" and humanoid and bestTool and backpack and bestTool.Parent == backpack then
+	if humanoid and bestTool and backpack and bestTool.Parent == backpack then
 		pcall(function()
 			humanoid:EquipTool(bestTool)
 		end)
@@ -1708,69 +1678,6 @@ function Fn.isBenchWorkActive()
 		return State.afkPhase == "Bench"
 	end
 	return State.autoBenchEnabled
-end
-
-function Fn.handleRevealChoicesUi()
-	local now = os.clock()
-	local minClickGap = if State.skipThrowEnabled then 0.016 else 0.25
-	if now - Timers.revealClick < minClickGap then
-		return
-	end
-	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-	if not playerGui then
-		return
-	end
-	local throwGui = playerGui:FindFirstChild("ThrowGui")
-	local choices = throwGui and throwGui:FindFirstChild("Choices")
-	local choicesVisible = choices and choices:IsA("GuiObject") and choices.Visible
-	local phase = typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") or nil
-
-	if not choicesVisible and phase ~= "Reveal" and phase ~= "Landing" then
-		return
-	end
-
-	local wantThrowAgain = Fn.isThrowWorkActive() and (Fn.pickBestBalutTool() ~= nil)
-	if not wantThrowAgain and not State.autoGoBackEnabled then
-		return
-	end
-
-	local targetAction = if wantThrowAgain then "THROW AGAIN" else "GO BACK"
-	local targetNodeName = if wantThrowAgain then "ThrowAgain" else "GoBack"
-
-	if choicesVisible then
-		local node = choices:FindFirstChild(targetNodeName) or choices:FindFirstChild("GoBack")
-		if node and node:IsA("GuiObject") and node.Visible then
-			Timers.revealClick = now
-			Fn.clickGuiTarget(node)
-			return
-		end
-	end
-
-	for _, screenGui in ipairs(playerGui:GetChildren()) do
-		if screenGui:IsA("ScreenGui") and screenGui.Enabled and screenGui.Name ~= "Rayfield" then
-			for _, desc in ipairs(screenGui:GetDescendants()) do
-				if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Visible then
-					local upperText = string.upper(desc.Text or "")
-					if upperText == targetAction or upperText == "GO BACK" then
-						local allVisible = true
-						local p = desc.Parent
-						while p and p ~= screenGui do
-							if p:IsA("GuiObject") and not p.Visible then
-								allVisible = false
-								break
-							end
-							p = p.Parent
-						end
-						if allVisible then
-							Timers.revealClick = now
-							Fn.clickGuiTarget(desc)
-							return
-						end
-					end
-				end
-			end
-		end
-	end
 end
 
 function Fn.getThrowPad()
@@ -1848,6 +1755,10 @@ function Fn.findNightVendorRoot()
 	return nil, nil
 end
 
+function Fn.isNightVendorActive()
+	return Fn.isNightActive() and State.autoNightVendorEnabled and not State.vendorNightDone
+end
+
 function Fn.fireEquipBestPets()
 	local animalsCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "Animals")
 	local equipBestDef = typeof(animalsCfg) == "table" and safeGet(animalsCfg, "EquipBestAnimals")
@@ -1861,8 +1772,7 @@ local SantaWatcherStarted = false
 local SantaWakeSignal = false
 
 function Fn.getSantaGiftsFolder()
-	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
-	local rawFolder = typeof(santaCfg) == "table" and safeGet(santaCfg, "FOLDER")
+	local rawFolder = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "FOLDER")
 	local folderName = if typeof(rawFolder) == "string" and rawFolder ~= "" then rawFolder else "SantaGifts"
 	return Workspace:FindFirstChild(folderName)
 end
@@ -1898,8 +1808,7 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 		return targets
 	end
 
-	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
-	local rawLifetime = typeof(santaCfg) == "table" and safeGet(santaCfg, "LIFETIME")
+	local rawLifetime = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "LIFETIME")
 	local lifetime = if typeof(rawLifetime) == "number" then rawLifetime else 45
 	local now = Workspace:GetServerTimeNow()
 
@@ -1995,8 +1904,7 @@ function Fn.triggerSantaPrompt(part, prompt, attempt)
 		return false
 	end
 
-	local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
-	local rawHold = typeof(santaCfg) == "table" and safeGet(santaCfg, "HOLD_DURATION")
+	local rawHold = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "HOLD_DURATION")
 	local holdDur = if typeof(rawHold) == "number" then rawHold else (prompt.HoldDuration or 0.4)
 
 	pcall(function()
@@ -2048,8 +1956,7 @@ function Fn.collectChristmasWorldTargets()
 			task.wait(0.45)
 		end
 
-		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
-		local rawActDist = typeof(santaCfg) == "table" and safeGet(santaCfg, "ACTIVATION_DISTANCE")
+		local rawActDist = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "ACTIVATION_DISTANCE")
 		local actDist = if typeof(rawActDist) == "number" then rawActDist else 11
 		local stopRange = math.max(4.5, actDist - 4.5)
 
@@ -2153,8 +2060,7 @@ function Fn.startSantaWatcher()
 	SantaWatcherStarted = true
 
 	trackConnection(Workspace.ChildAdded, function(child)
-		local santaCfg = Mod.SantaConfig or (typeof(Mod.ChristmasConfigs) == "table" and Mod.ChristmasConfigs["SantaConfig"])
-		local rawFolder = typeof(santaCfg) == "table" and safeGet(santaCfg, "FOLDER")
+		local rawFolder = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "FOLDER")
 		local folderName = if typeof(rawFolder) == "string" and rawFolder ~= "" then rawFolder else "SantaGifts"
 		if child.Name == folderName then
 			Fn.bindSantaFolder(child)
@@ -2419,10 +2325,6 @@ function Fn.catchUlanDrops()
 	return caught
 end
 
-function Fn.isNightVendorActive()
-	return Fn.isNightActive() and State.autoNightVendorEnabled and not State.vendorNightDone
-end
-
 function Fn.claimAfkPlaytimeRewards()
 	local rawPing = typeof(Mod.AFKConfig) == "table" and safeGet(Mod.AFKConfig, "PING_INTERVAL_SECONDS")
 	local pingInterval = if typeof(rawPing) == "number" then rawPing else 10
@@ -2430,7 +2332,7 @@ function Fn.claimAfkPlaytimeRewards()
 		Timers.afkPing = os.clock()
 		local afkCfg = typeof(Mod.RemoteConfig) == "table" and safeGet(Mod.RemoteConfig, "AFK")
 		local activeDef = typeof(afkCfg) == "table" and safeGet(afkCfg, "Active")
-		local pingName = (typeof(activeDef) == "table" and safeGet(activeDef, "Name")) or "AFKActive"
+		local pingName = (typeof(activeDef) == "table" and safeGet(activeDef, "Name")) or "PlayerActive"
 		Fn.fireRemoteByName(pingName)
 	end
 
@@ -2523,12 +2425,48 @@ function Fn.installGameHooks()
 		end
 		Mod.SkipSetting.Scale = function()
 			if isAlive() and State.skipThrowEnabled then
-				return 10000
+				return 50
 			end
 			if typeof(Mod.origSkipScale) == "function" then
 				return Mod.origSkipScale()
 			end
 			return 1
+		end
+	end
+
+	if typeof(Mod.CircleTransition) == "table" and not installedHooks.CircleTransition then
+		installedHooks.CircleTransition = true
+		if typeof(Mod.CircleTransition.Play) == "function" then
+			Mod.origCirclePlay = Mod.CircleTransition.Play
+			Mod.CircleTransition.Play = function(...)
+				if isAlive() and State.skipThrowEnabled then
+					return
+				end
+				return Mod.origCirclePlay(...)
+			end
+		end
+		if typeof(Mod.CircleTransition.PlayThrough) == "function" then
+			Mod.origCirclePlayThrough = Mod.CircleTransition.PlayThrough
+			Mod.CircleTransition.PlayThrough = function(...)
+				if isAlive() and State.skipThrowEnabled then
+					return
+				end
+				return Mod.origCirclePlayThrough(...)
+			end
+		end
+	end
+
+	if typeof(Mod.BlackBars) == "table" and typeof(Mod.BlackBars.Show) == "function" and not installedHooks.BlackBars then
+		installedHooks.BlackBars = true
+		Mod.origBlackBarsShow = Mod.BlackBars.Show
+		Mod.BlackBars.Show = function(...)
+			if isAlive() and State.skipThrowEnabled then
+				if typeof(Mod.BlackBars.Hide) == "function" then
+					pcall(Mod.BlackBars.Hide)
+				end
+				return
+			end
+			return Mod.origBlackBarsShow(...)
 		end
 	end
 
@@ -2547,15 +2485,20 @@ function Fn.installGameHooks()
 		installedHooks.ThrowRevealChoices = true
 		Mod.origRevealWait = Mod.ThrowRevealChoices.Wait
 		Mod.ThrowRevealChoices.Wait = function(canThrowAgain)
-			if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
+			if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.skipThrowEnabled) then
 				if not State.skipThrowEnabled then
 					task.wait(0.12)
 				end
 				local nextTool = Fn.pickBestBalutTool()
-				if Fn.isThrowWorkActive() and nextTool ~= nil then
+				if Fn.isThrowWorkActive() and nextTool ~= nil and canThrowAgain ~= false then
+					Timers.lastAgainAt = os.clock()
+					Timers.onPadIdleSince = 0
+					State.rearmingThrowPad = false
 					return "again"
 				end
-				return "back"
+				if State.autoGoBackEnabled then
+					return "back"
+				end
 			end
 			return Mod.origRevealWait(canThrowAgain)
 		end
@@ -2611,6 +2554,7 @@ function Fn.resetConfigToDefaults()
 	State.autoEquipPetsEnabled = false
 	State.autoThrowEnabled = false
 	State.dayMaxRarity = "Common"
+	State.nightUseBestBalut = true
 	State.autoGoBackEnabled = true
 	State.skipThrowEnabled = false
 	State.autoBenchEnabled = false
@@ -2619,6 +2563,7 @@ function Fn.resetConfigToDefaults()
 	State.autoNightVendorEnabled = false
 	State.vendorMinRarity = "Rare"
 	State.vendorBusy = false
+	Fn.resetVendorSession("")
 	State.autoPresentEnabled = false
 	State.christmasBusy = false
 	State.autoBalutRainEnabled = false
@@ -2634,6 +2579,7 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.afkThrowSecondsSlider, val = 30 },
 		{ ctrl = UI.controls.autoEquipPetsToggle, val = false },
 		{ ctrl = UI.controls.autoThrowToggle, val = false },
+		{ ctrl = UI.controls.nightBestBalutToggle, val = true },
 		{ ctrl = UI.controls.autoGoBackToggle, val = true },
 		{ ctrl = UI.controls.skipThrowToggle, val = false },
 		{ ctrl = UI.controls.autoBenchToggle, val = false },
@@ -2787,18 +2733,6 @@ local function syncGameData()
 				end)
 			end
 		end
-
-		for _, child in ipairs(configsFolder:GetDescendants()) do
-			if child:IsA("ModuleScript") and isChristmasKeyword(child.Name) then
-				task.spawn(function()
-					local ok, res = pcall(dynRequire, child)
-					if ok and typeof(res) == "table" then
-						Mod[child.Name] = res
-						pcall(parseConfigTable, child.Name, res)
-					end
-				end)
-			end
-		end
 	end
 
 	refreshDropdownOptions()
@@ -2825,6 +2759,25 @@ local function syncGameData()
 					task.spawn(function()
 						local ok, res = pcall(dynRequire, m)
 						if ok and res ~= nil then
+							Mod[item.key] = res
+							Fn.installGameHooks()
+						end
+					end)
+				end
+			end
+		end
+
+		local effectsFolder = clientFolder:FindFirstChild("UIEffects") or clientFolder:WaitForChild("UIEffects", 5)
+		if effectsFolder then
+			for _, item in ipairs({
+				{ key = "CircleTransition", name = "CircleTransition" },
+				{ key = "BlackBars", name = "BlackBars" },
+			}) do
+				local m = effectsFolder:FindFirstChild(item.name)
+				if m and m:IsA("ModuleScript") then
+					task.spawn(function()
+						local ok, res = pcall(dynRequire, m)
+						if ok and typeof(res) == "table" then
 							Mod[item.key] = res
 							Fn.installGameHooks()
 						end
@@ -2873,7 +2826,7 @@ local function cleanup()
 	State.rearmingThrowPad = false
 
 	Fn.clearNav()
-	Fn.syncThrowSkipTimers(false)
+	Fn.applyThrowSkipDurations(false)
 
 	if typeof(Mod.ThrowInput) == "table" and Mod.origWaitForPress then
 		Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
@@ -2888,6 +2841,17 @@ local function cleanup()
 		if Mod.origNextFood then
 			Mod.ThrowRevealChoices.NextFood = Mod.origNextFood
 		end
+	end
+	if typeof(Mod.CircleTransition) == "table" then
+		if Mod.origCirclePlay then
+			Mod.CircleTransition.Play = Mod.origCirclePlay
+		end
+		if Mod.origCirclePlayThrough then
+			Mod.CircleTransition.PlayThrough = Mod.origCirclePlayThrough
+		end
+	end
+	if typeof(Mod.BlackBars) == "table" and Mod.origBlackBarsShow then
+		Mod.BlackBars.Show = Mod.origBlackBarsShow
 	end
 	if typeof(Mod.SkipSetting) == "table" then
 		if Mod.origSkipIsEnabled then
@@ -3008,6 +2972,8 @@ do
 		Callback = function(enabled)
 			State.autoThrowEnabled = enabled
 			Timers.onPadIdleSince = 0
+			Timers.lastAgainAt = 0
+			Timers.lastThrowActiveAt = 0
 			if enabled then
 				Fn.enforceAllowedEquippedBalut()
 			end
@@ -3031,6 +2997,17 @@ do
 		end,
 	})
 
+	UI.controls.nightBestBalutToggle = Tabs.farm:CreateToggle({
+		Name = "Use Best Balut at Night",
+		CurrentValue = true,
+		Flag = "NightUseBestBalut",
+		Callback = function(enabled)
+			State.nightUseBestBalut = enabled
+			Fn.enforceAllowedEquippedBalut()
+			Fn.updateStatusReadout()
+		end,
+	})
+
 	UI.controls.autoGoBackToggle = Tabs.farm:CreateToggle({
 		Name = "Auto Go Back",
 		CurrentValue = true,
@@ -3048,9 +3025,10 @@ do
 			State.skipThrowEnabled = enabled
 			Fn.syncSkipSetting()
 			if enabled then
-				Fn.stopThrowAnimations()
-				pcall(Fn.pressEggHatchContinue)
-				Fn.handleRevealChoicesUi()
+				Fn.accelerateActiveThrowTracks()
+				Fn.triggerThrowGuiAction()
+			else
+				Fn.restoreIdleThrowCamera()
 			end
 		end,
 	})
@@ -3191,10 +3169,9 @@ do
 			Fn.enforceAllowedEquippedBalut()
 		end
 		if State.skipThrowEnabled then
-			Fn.syncThrowSkipTimers(true)
-			Fn.stopThrowAnimations()
-			pcall(Fn.pressEggHatchContinue)
-			Fn.handleRevealChoicesUi()
+			Fn.accelerateActiveThrowTracks()
+			Fn.triggerThrowGuiAction()
+			Fn.restoreIdleThrowCamera()
 		end
 	end)
 
@@ -3227,13 +3204,10 @@ do
 			Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
 		else
 			State.vendorBusy = false
-			State.vendorNightDone = false
-			table.clear(State.vendorPurchasedCounts)
-			table.clear(State.vendorInitialStock)
-			table.clear(State.vendorSoldOutItems)
+			Fn.resetVendorSession("")
 			Fn.stopWalk("NightVendor")
-			Fn.enforceAllowedEquippedBalut()
 		end
+		Fn.enforceAllowedEquippedBalut()
 		Fn.updateStatusReadout()
 	end)
 
@@ -3247,6 +3221,8 @@ do
 		Fn.bindCharacterWatchers(newChar)
 		task.wait(0.4)
 		Timers.onPadIdleSince = 0
+		Timers.lastAgainAt = 0
+		Timers.lastThrowActiveAt = 0
 	end)
 
 	task.defer(function()
@@ -3435,7 +3411,7 @@ task.spawn(function()
 							end
 							if typeof(slotResult) == "table" and not slotResult.Owned and typeof(slotResult.Name) == "string" then
 								local food = Fn.lookupFoodInfo(slotResult.Name)
-								if food and Fn.shouldBuyRolledFood(food, slotResult.Name, slotResult) then
+								if food and Fn.shouldBuyRolledFood(food, slotResult) then
 									local rawPrice = safeGet(food, "Price") or safeGet(slotResult, "Price")
 									local price = Fn.getDiscountedBalutPrice(if typeof(rawPrice) == "number" then rawPrice else 0)
 									if Fn.getCash() >= price then
@@ -3536,6 +3512,9 @@ task.spawn(function()
 								break
 							end
 							if typeof(entry) ~= "table" or typeof(entry.Name) ~= "string" then
+								continue
+							end
+							if entry.RobuxOnly == true or entry.Currency == "Robux" then
 								continue
 							end
 
@@ -3640,7 +3619,6 @@ task.spawn(function()
 	restoreExecutorIdentity()
 	while isAlive() do
 		Fn.syncSkipSetting()
-		Fn.handleRevealChoicesUi()
 
 		if State.christmasBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy) then
 			Timers.onPadIdleSince = 0
@@ -3669,7 +3647,7 @@ task.spawn(function()
 					if pad and Fn.isOnPad(pad, root.Position) then
 						State.rearmingThrowPad = true
 						isWalkingStep = true
-						Fn.updateStatusReadout("Waiting for Day Balut")
+						Fn.updateStatusReadout("Waiting for Balut")
 						Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 					else
 						State.rearmingThrowPad = false
@@ -3695,7 +3673,7 @@ task.spawn(function()
 							Fn.stopWalk("Throw")
 							Fn.updateStatusReadout("Equipping " .. tostring(balutInfo.name))
 							humanoid:EquipTool(balutTool)
-							if Fn.isOnPad(pad, root.Position) then
+							if Fn.isOnPad(pad, root.Position) and (os.clock() - Timers.lastAgainAt) >= 3.2 and (os.clock() - Timers.lastThrowActiveAt) >= 3.2 then
 								isWalkingStep = true
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
 							end
@@ -3708,11 +3686,14 @@ task.spawn(function()
 							Fn.stepWalkTo(pad.Position, 2.5, "Throw", 70)
 						else
 							Fn.stopWalk("Throw")
+							local now = os.clock()
 							if Timers.onPadIdleSince == 0 then
-								Timers.onPadIdleSince = os.clock()
+								Timers.onPadIdleSince = now
 							end
-							local rearmDelay = if State.skipThrowEnabled then 0.15 else 1.2
-							if os.clock() - Timers.onPadIdleSince >= rearmDelay or State.rearmingThrowPad then
+							local canRearm = (now - Timers.onPadIdleSince) >= 3.2
+								and (now - Timers.lastAgainAt) >= 3.2
+								and (now - Timers.lastThrowActiveAt) >= 3.2
+							if canRearm or State.rearmingThrowPad then
 								State.rearmingThrowPad = true
 								isWalkingStep = true
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
@@ -3724,12 +3705,14 @@ task.spawn(function()
 					end
 				end
 			else
+				Timers.lastThrowActiveAt = os.clock()
 				Timers.onPadIdleSince = 0
 				State.rearmingThrowPad = false
 				Fn.stopWalk("Throw")
 				Fn.stopWalk("ThrowRearm")
 				if State.skipThrowEnabled then
-					Fn.stopThrowAnimations()
+					Fn.accelerateActiveThrowTracks()
+					Fn.triggerThrowGuiAction()
 				end
 				Fn.updateStatusReadout("Throwing (" .. tostring(throwPhase) .. ")")
 			end
@@ -3741,7 +3724,7 @@ task.spawn(function()
 		end
 
 		local waitStep = if State.skipThrowEnabled and Fn.isThrowWorkActive()
-			then 0.02
+			then 0.04
 			elseif isWalkingStep then 0.12
 			elseif Fn.isThrowWorkActive() then 0.15
 			else 0.3
