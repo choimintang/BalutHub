@@ -1,14 +1,14 @@
 # Balut Hub
 
-Automation hub for **Roll and Throw a Balut** (Duwende).
+Lightweight automation hub for **Roll and Throw a Balut** (Duwende).
 
-Built around a Rayfield UI with Full AFK cycles, bench / roll / vendor / throw / pets automation, event helpers, rewards, and config save/load.
+Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, vendors, pets equip, event helpers, and config save/load.
 
 | | |
 |---|---|
-| **Version** | `v2.10` |
 | **Script** | [`source.lua`](./source.lua) |
 | **UI** | [Rayfield](https://sirius.menu/rayfield) |
+| **Theme** | Ocean |
 
 ---
 
@@ -20,7 +20,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/choimintang/BalutHub/
 
 **Requirements**
 - Roblox executor with `HttpGet`
-- Rayfield loads automatically (sirius.menu or GitHub fallback)
+- Rayfield loads automatically (sirius.menu, with GitHub fallback)
 - Optional: executor file API for configs (`readfile` / `writefile` / `isfile` / `delfile`)
 
 Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`BalutHub_Config`).
@@ -31,92 +31,75 @@ Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`
 
 | Tab | What it covers |
 |-----|----------------|
-| **Main** | Full AFK cycle timers, auto rebirth, lucky throw, live status |
-| **Bench** | Auto train, 2x clicks, upgrade, shift unlock |
-| **Roll** | Auto roll + buy (min rarity / target / all affordable), roll upgrade |
-| **Vendor** | Night vendor — one-time cash stock buys |
-| **Throw** | Auto throw, night mode, skip anims, day/night rarity filters, bench fallback |
-| **Pets** | Equip best, fuse, sell by value, protect mutated, cleanup |
-| **Events** | Santa presents, Christmas claims, Balut rain (Ulan), live events |
-| **Rewards** | Free gifts, daily, offline cash, playtime, index, group, code redeem |
-| **Settings** | Anti-AFK, disable shake, refresh data, unload |
+| **Main** | One-Click Full AFK, AFK phase timers, Auto Equip Pets |
+| **Farm** | Auto Throw, Day Max Rarity, Auto Go Back, True Skip Animation, Auto Bench |
+| **Shop & Vendors** | Auto Buy Baluts (min rarity), Auto Vendors, Auto Night Vendor |
+| **Events** | Auto Present (Santa), Auto Balut Rain (Ulan) |
+| **Settings** | Anti-AFK, Destroy UI |
 
 ---
 
 ## Feature overview
 
-### Main — Full AFK & Progression
-Timed cycle: **Bench → Roll → Throw** (configurable durations).  
-- **Full AFK Loop** drives the cycle  
-- **Auto Rebirth**  
-- **Lucky Throw** (keeps it on when charges exist)
+### Main — Full AFK & Pets
 
-### Bench
-- Walk to bar and train
-- Click **2x** when the button appears
-- Optional auto upgrade
-- Shift unlock while on the bench
+**One-Click Full AFK** runs a timed cycle:
 
-> Official **AutoClick** is a gamepass. This hub does **not** unlock passes; it uses the normal 2x button flow.
+1. **Bench** → train + auto 2x when available  
+2. **Buy** → roll & buy baluts at the shop  
+3. **Throw** → equip & throw allowed baluts  
 
-### Roll
-- Auto roll + buy with modes: minimum rarity, specific balut, or all affordable
-- Optional roll upgrade
-- Custom loop (no gamepass required for the hub’s own roll logic)
+Timers (Bench / Buy Balut / Throw seconds) control each phase length.
 
-> Official **AutoRoll** is gamepass-gated. Leave related toggles off unless you own it.
+While Full AFK is on it also:
+- Keeps Anti-AFK enabled
+- Pings AFK activity
+- Claims available **Playtime Rewards** tiers
 
-### Vendor (Night)
-- Buys each cash stock item **once** per night session
-- Modes: min rarity / target balut / all affordable
-- Skips Robux-only items
+**Auto Equip Pets** periodically equips your best animals.
 
-### Throw
-- Auto throw with timing hooks
-- **Skip Animations** (skip throw anim / reveal)
-- **Night Throw** + **Night Best** (prefer best within reserve)
-- **Day Min Rarity** — throw that rarity and below
-- **Reserve Rarity** — max rarity allowed at night (`None` = throw all)
-- **Bench Fallback** when out of balut
-- **Auto Return** after throw
+### Farm — Throw & Bench
 
-### Pets
-- **Auto Equip** best (interval slider)
-- **Auto Fuse** (max fuse rarity)
-- **Auto Sell** by max value (`$/s` style thresholds; suffixes like `5K`, `10M` work)
-- Protect mutated pets + minimum keep rarity
-- **Run Pet Cleanup** button
+- **Auto Throw** — walks to pad, equips, throws
+- **Day Max Rarity** — only throw baluts at or below this rarity during the day (night has no max filter)
+- **Auto Go Back** — return after throw / reveal
+- **True Skip Animation** — skips throw anim / reveal flow when possible
+- **Auto Bench** — walk to pull-up bar, train, click 2x when the button appears, shift unlock support
+
+> Official AutoClick / AutoRoll gamepasses are **not** required or unlocked by this hub. It uses normal button / remote flows.
+
+### Shop & Vendors
+
+- **Auto Buy Baluts** — roll + buy at the food roll station  
+  - **Min Rarity** filter (buys that rarity and above when affordable)
+- **Auto Vendors** — regular world vendors
+- **Auto Night Vendor** — night market stock  
+  - **Night Min Rarity** filter  
+  - Buys each qualifying cash stock item once per night session  
+  - Skips Robux-only items
 
 ### Events
-- **Santa Presents** (proximity collection)
-- **Event Rewards** / **Claim Christmas**
-- **Balut Rain** (Ulan Ng Balut catch)
-- **Live Events** (active world events)
 
-### Rewards
-- Free Gifts · Daily Rewards · Offline Cash · Playtime Rewards
-- Index Rewards · Group Rewards
-- Code redeem input
+- **Auto Present** — collect Santa presents / Christmas world gifts via proximity
+- **Auto Balut Rain** — catch Ulan Ng Balut drops while the event is active
+
+Full AFK pauses its cycle while Balut Rain or Christmas collection is busy, or while the night vendor is actively buying.
 
 ### Settings
-- **Anti AFK**
-- **Disable Shake**
-- **Refresh Data** (rebuilds live lists from game configs)
-- **Unload Hub**
+
+- **Anti-AFK** — VirtualUser idle clicks (default on)
+- **Destroy UI** — clean unload (disconnects, restores skip settings, destroys Rayfield)
 
 ---
 
 ## Live game data
 
-Rarities, balut lists, mutations, areas, and related tables are built at runtime from game modules such as:
+Rarities, balut lists, mutations, areas, throw/vendor configs, playtime tiers, and related tables are built at runtime from game modules (e.g. Food / Animals / Mutations / Areas / Throw / NightMarket / AFK / PlaytimeRewards configs and Net remotes).
 
-- `FoodConfig`
-- `AnimalsConfig`
-- `MutationsConfig`
-- `AreasConfig` / `ThrowConfig`
-- `NightMarketConfig`, `AFKConfig`, `PlaytimeRewardsConfig`, etc.
+After a game update, **re-run the loadstring** so lists and remotes refresh. No hardcoded rarity/balut tables are required for new items.
 
-After a game update, **re-run the loadstring** (or use **Refresh Data**) so lists refresh. No hardcoded rarity/balut tables are required for new items.
+**Canonical rarities used by dropdowns:**  
+Common → UnCommon → Rare → Epic → Legendary → Mythic → Divine → Cosmic → Secret → Eternal → Admin → Event → Limited
 
 ---
 
@@ -131,5 +114,6 @@ Use at your own risk. Automation may violate Roblox or game Terms of Service and
 ```
 BalutHub/
 ├── README.md
-└── source.lua    # main hub script
+├── source.lua    # main hub script
+└── backup.lua    # previous / alternate snapshot
 ```
