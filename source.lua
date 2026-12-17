@@ -1734,7 +1734,7 @@ end
 
 local _nightVendorCache = { part = nil, prompt = nil, at = 0 }
 function Fn.findNightVendorRoot()
-	if _nightVendorCache.part and _nightVendorCache.prompt and (os.clock() - _nightVendorCache.at) < 12 then
+	if _nightVendorCache.part and _nightVendorCache.prompt and (os.clock() - _nightVendorCache.at) < 5 then
 		if _nightVendorCache.part.Parent and _nightVendorCache.prompt.Parent then
 			return _nightVendorCache.part, _nightVendorCache.prompt
 		end
@@ -1744,29 +1744,17 @@ function Fn.findNightVendorRoot()
 	end
 	local rawPrompt = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "PROMPT_NAME")
 	local promptName = if typeof(rawPrompt) == "string" and rawPrompt ~= "" then rawPrompt else "VendorPrompt"
-	local searchRoots = {}
-	for _, name in ipairs({ "Functional", "Map", "NPCs", "Vendors", "NightMarket" }) do
-		local holder = Workspace:FindFirstChild(name)
-		if holder then
-			table.insert(searchRoots, holder)
-		end
-	end
-	if #searchRoots == 0 then
-		table.insert(searchRoots, Workspace)
-	end
-	for _, rootHolder in ipairs(searchRoots) do
-		for _, obj in ipairs(rootHolder:GetDescendants()) do
-			if obj:IsA("ProximityPrompt") and obj.Name == promptName then
-				local parent = obj.Parent
-				if parent and parent:IsA("BasePart") then
-					_nightVendorCache = { part = parent, prompt = obj, at = os.clock() }
-					return parent, obj
-				elseif parent and parent:IsA("Model") then
-					local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
-					if root then
-						_nightVendorCache = { part = root, prompt = obj, at = os.clock() }
-						return root, obj
-					end
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") and obj.Name == promptName then
+			local parent = obj.Parent
+			if parent and parent:IsA("BasePart") then
+				_nightVendorCache = { part = parent, prompt = obj, at = os.clock() }
+				return parent, obj
+			elseif parent and parent:IsA("Model") then
+				local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+				if root then
+					_nightVendorCache = { part = root, prompt = obj, at = os.clock() }
+					return root, obj
 				end
 			end
 		end
@@ -3511,15 +3499,10 @@ task.spawn(function()
 					local unboughtMatchingRemaining = 0
 
 					if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
-						local cycleTag = vendorInfo.EndTime or vendorInfo.RefreshTime or vendorInfo.DespawnTime or vendorInfo.SpawnTime or vendorInfo.Seed
-						if cycleTag ~= nil then
-							local tagStr = "cycle_" .. tostring(cycleTag)
-							if State.vendorSessionKey ~= "" and State.vendorSessionKey ~= tagStr then
-								Fn.resetVendorSession(tagStr)
-							elseif State.vendorSessionKey == "" then
-								State.vendorSessionKey = tagStr
+							if unboughtMatchingRemaining == 0 then
+									State.vendorNightDone = true
 							end
-						end
+					end
 
 						for _, entry in ipairs(vendorInfo.Items) do
 							if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() then
