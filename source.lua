@@ -103,6 +103,10 @@ local State = {
 	hookedButton = nil,
 	resetConfigConfirming = false,
 	resetConfigToken = 0,
+	hookedThrowChoices = nil,
+	revealClickAlt = false,
+	sawThrowCamera = false,
+	rearmDirIndex = 0,
 }
 
 local Timers = {
@@ -117,6 +121,8 @@ local Timers = {
 	nightVendorCheck = 0,
 	santaWorld = 0,
 	ulanPoll = 0,
+	rearmStartedAt = 0,
+	lastEquipAt = 0,
 }
 
 local UI = {
@@ -644,6 +650,79 @@ local function resetThrowMetaIfRespawned()
 		ThrowMeta.rearmExitUntil = 0
 		ThrowMeta.rearmPhase = "idle"
 		ThrowMeta.savedFov = nil
+	end
+end
+
+local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
+
+local function safeGetFn(tbl, key)
+	if typeof(tbl) ~= "table" then
+		return nil
+	end
+	local ok, val = pcall(function()
+		return tbl[key]
+	end)
+	if ok and typeof(val) == "function" then
+		return val
+	end
+	return nil
+end
+
+local function runSkipCallbacks(...)
+	local n = select("#", ...)
+	for i = 1, n do
+		local arg = select(i, ...)
+		if typeof(arg) == "function" then
+			pcall(arg)
+		end
+	end
+end
+
+local function fireGuiButton(btn, useAlt)
+	if not (btn and btn:IsA("GuiButton")) then
+		return
+	end
+	local primarySig = if useAlt then btn.MouseButton1Click else btn.Activated
+	local secondarySig = if useAlt then btn.Activated else btn.MouseButton1Click
+	local fired = false
+
+	if typeof(firesignal) == "function" then
+		local ok = pcall(firesignal, primarySig)
+		if ok then
+			fired = true
+		else
+			fired = pcall(firesignal, secondarySig)
+		end
+	end
+
+	if not fired and typeof(getconnections) == "function" then
+		for _, sig in ipairs({ primarySig, secondarySig }) do
+			local okConns, conns = pcall(getconnections, sig)
+			if okConns and typeof(conns) == "table" and #conns > 0 then
+				for _, conn in ipairs(conns) do
+					if pcall(function() conn:Fire() end) then
+						fired = true
+					end
+				end
+				if fired then
+					break
+				end
+			end
+		end
+	end
+
+	if not fired then
+		pcall(function()
+			local vim = game:GetService("VirtualInputManager")
+			local guiService = game:GetService("GuiService")
+			local inset = guiService:GetGuiInset()
+			local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
+			local offsetY = if screenGui and screenGui.IgnoreGuiInset then 0 else inset.Y
+			local pos = btn.AbsolutePosition + (btn.AbsoluteSize * 0.5)
+			local x, y = pos.X, pos.Y + offsetY
+			vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+			vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+		end)
 	end
 end
 
@@ -1918,10 +1997,25 @@ function Fn.getThrowLineDirection(pad)
 	return pad.CFrame.LookVector
 end
 
-function Fn.getThrowPadRearmPoint(pad)
+function Fn.getThrowPadRearmPoint(pad, character)
 	local dir = Fn.getThrowLineDirection(pad)
-	local backOffset = (pad.Size.Z * 0.5) + 3.5
-	return pad.Position - dir * backOffset
+	local flatDir = Vector3.new(dir.X, 0, dir.Z)
+	if flatDir.Magnitude < 0.01 then
+		flatDir = Vector3.new(0, 0, -1)
+	else
+		flatDir = flatDir.Unit
+	end
+	local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
+	local halfX = math.max(pad.Size.X, 2) * 0.5
+	local halfZ = math.max(pad.Size.Z, 2) * 0.5
+	local idx = (State.rearmDirIndex or 0) % 4
+	local offset = if idx == 0 then (-flatDir * (halfZ + 3.5))
+		elseif idx == 1 then (right * (halfX + 3.5))
+		elseif idx == 2 then (-right * (halfX + 3.5))
+		else (flatDir * (halfZ + 3.5))
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local y = if root then root.Position.Y else pad.Position.Y
+	return Vector3.new(pad.Position.X + offset.X, y, pad.Position.Z + offset.Z)
 end
 
 function Fn.isOnPad(pad, pos)
@@ -2781,124 +2875,6 @@ function Fn.installGameHooks()
 	end
 end
 
-	if typeof(Mod.SkipSetting) == "table" and not installedHooks.SkipSetting then
-		installedHooks.SkipSetting = true
-		Mod.origSkipIsEnabled = Mod.SkipSetting.IsEnabled
-		Mod.origSkipPressed = Mod.SkipSetting.Pressed
-		Mod.origSkipScale = Mod.SkipSetting.Scale
-		if typeof(Mod.SkipSetting.IsEnabled) == "function" then
-			Mod.SkipSetting.IsEnabled = function()
-				if isAlive() and State.skipThrowEnabled then
-					return true
-				end
-				return Mod.origSkipIsEnabled()
-			end
-		end
-		Mod.SkipSetting.Pressed = function()
-			if isAlive() and State.skipThrowEnabled then
-				return true
-			end
-			if typeof(Mod.origSkipPressed) == "function" then
-				return Mod.origSkipPressed()
-			end
-			return false
-		end
-		Mod.SkipSetting.Scale = function()
-			if isAlive() and State.skipThrowEnabled then
-				return 50
-			end
-			if typeof(Mod.origSkipScale) == "function" then
-				return Mod.origSkipScale()
-			end
-			return 1
-		end
-	end
-
-	if typeof(Mod.CircleTransition) == "table" and not installedHooks.CircleTransition then
-		installedHooks.CircleTransition = true
-		if typeof(Mod.CircleTransition.Play) == "function" then
-			Mod.origCirclePlay = Mod.CircleTransition.Play
-			Mod.CircleTransition.Play = function(...)
-				if isAlive() and State.skipThrowEnabled then
-					return
-				end
-				return Mod.origCirclePlay(...)
-			end
-		end
-		if typeof(Mod.CircleTransition.PlayThrough) == "function" then
-			Mod.origCirclePlayThrough = Mod.CircleTransition.PlayThrough
-			Mod.CircleTransition.PlayThrough = function(...)
-				if isAlive() and State.skipThrowEnabled then
-					return
-				end
-				return Mod.origCirclePlayThrough(...)
-			end
-		end
-	end
-
-	if typeof(Mod.BlackBars) == "table" and typeof(Mod.BlackBars.Show) == "function" and not installedHooks.BlackBars then
-		installedHooks.BlackBars = true
-		Mod.origBlackBarsShow = Mod.BlackBars.Show
-		Mod.BlackBars.Show = function(...)
-			if isAlive() and State.skipThrowEnabled then
-				if typeof(Mod.BlackBars.Hide) == "function" then
-					pcall(Mod.BlackBars.Hide)
-				end
-				return
-			end
-			return Mod.origBlackBarsShow(...)
-		end
-	end
-
-	if typeof(Mod.ThrowTimingBar) == "table" and typeof(Mod.ThrowTimingBar.SectionAt) == "function" and not installedHooks.ThrowTimingBar then
-		installedHooks.ThrowTimingBar = true
-		Mod.origSectionAt = Mod.ThrowTimingBar.SectionAt
-		Mod.ThrowTimingBar.SectionAt = function(progress)
-			if isAlive() and Fn.isThrowWorkActive() then
-				return Data.PERFECT_SECTION
-			end
-			return Mod.origSectionAt(progress)
-		end
-	end
-
-	if typeof(Mod.ThrowRevealChoices) == "table" and typeof(Mod.ThrowRevealChoices.Wait) == "function" and not installedHooks.ThrowRevealChoices then
-		installedHooks.ThrowRevealChoices = true
-		Mod.origRevealWait = Mod.ThrowRevealChoices.Wait
-		Mod.ThrowRevealChoices.Wait = function(canThrowAgain)
-			if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.skipThrowEnabled) then
-				if not State.skipThrowEnabled then
-					task.wait(0.12)
-				end
-				local nextTool = Fn.pickBestBalutTool()
-				if Fn.isThrowWorkActive() and nextTool ~= nil and canThrowAgain ~= false then
-					Timers.lastAgainAt = os.clock()
-					Timers.onPadIdleSince = 0
-					State.rearmingThrowPad = false
-					return "again"
-				end
-				if State.autoGoBackEnabled then
-					return "back"
-				end
-			end
-			return Mod.origRevealWait(canThrowAgain)
-		end
-
-		if typeof(Mod.ThrowRevealChoices.NextFood) == "function" then
-			Mod.origNextFood = Mod.ThrowRevealChoices.NextFood
-			Mod.ThrowRevealChoices.NextFood = function(currentFoodName)
-				if isAlive() and Fn.isThrowWorkActive() then
-					local bestTool, bestInfo = Fn.pickBestBalutTool()
-					if bestTool and bestInfo then
-						return bestInfo.name
-					end
-					return nil
-				end
-				return Mod.origNextFood(currentFoodName)
-			end
-		end
-	end
-end
-
 function Fn.resetConfigToDefaults()
 	State.resetConfigConfirming = false
 	State.resetConfigToken += 1
@@ -3202,47 +3178,49 @@ local function cleanup()
 	State.autoBalutRainEnabled = false
 	State.rearmingThrowPad = false
 
+table.clear(SkipTrackSeenAt)
 	Fn.clearNav()
 	Fn.applyThrowSkipDurations(false)
 
 	if typeof(Mod.ThrowInput) == "table" and Mod.origWaitForPress then
-		Mod.ThrowInput.WaitForPress = Mod.origWaitForPress
+		writeHookField(Mod.ThrowInput, "WaitForPress", Mod.origWaitForPress)
 	end
 	if typeof(Mod.ThrowTimingBar) == "table" and Mod.origSectionAt then
-		Mod.ThrowTimingBar.SectionAt = Mod.origSectionAt
+		writeHookField(Mod.ThrowTimingBar, "SectionAt", Mod.origSectionAt)
 	end
 	if typeof(Mod.ThrowRevealChoices) == "table" then
 		if Mod.origRevealWait then
-			Mod.ThrowRevealChoices.Wait = Mod.origRevealWait
+			writeHookField(Mod.ThrowRevealChoices, "Wait", Mod.origRevealWait)
 		end
 		if Mod.origNextFood then
-			Mod.ThrowRevealChoices.NextFood = Mod.origNextFood
+			writeHookField(Mod.ThrowRevealChoices, "NextFood", Mod.origNextFood)
 		end
 	end
 	if typeof(Mod.CircleTransition) == "table" then
 		if Mod.origCirclePlay then
-			Mod.CircleTransition.Play = Mod.origCirclePlay
+			writeHookField(Mod.CircleTransition, "Play", Mod.origCirclePlay)
 		end
 		if Mod.origCirclePlayThrough then
-			Mod.CircleTransition.PlayThrough = Mod.origCirclePlayThrough
+			writeHookField(Mod.CircleTransition, "PlayThrough", Mod.origCirclePlayThrough)
 		end
 	end
 	if typeof(Mod.BlackBars) == "table" and Mod.origBlackBarsShow then
-		Mod.BlackBars.Show = Mod.origBlackBarsShow
+		writeHookField(Mod.BlackBars, "Show", Mod.origBlackBarsShow)
 	end
 	if typeof(Mod.SkipSetting) == "table" then
 		if Mod.origSkipIsEnabled then
-			Mod.SkipSetting.IsEnabled = Mod.origSkipIsEnabled
+			writeHookField(Mod.SkipSetting, "IsEnabled", Mod.origSkipIsEnabled)
 		end
 		if Mod.origSkipPressed then
-			Mod.SkipSetting.Pressed = Mod.origSkipPressed
+			writeHookField(Mod.SkipSetting, "Pressed", Mod.origSkipPressed)
 		end
 		if Mod.origSkipScale then
-			Mod.SkipSetting.Scale = Mod.origSkipScale
+			writeHookField(Mod.SkipSetting, "Scale", Mod.origSkipScale)
 		end
-		if typeof(Mod.SkipSetting.SetEnabled) == "function" then
+		local setFn = safeGetFn(Mod.SkipSetting, "SetEnabled")
+		if setFn then
 			pcall(function()
-				Mod.SkipSetting.SetEnabled(State.savedSkipSetting == true)
+				setFn(State.savedSkipSetting == true)
 			end)
 		end
 	end
@@ -3552,6 +3530,8 @@ do
 		if State.skipThrowEnabled then
 			Fn.accelerateActiveThrowTracks()
 			Fn.triggerThrowGuiAction()
+			Fn.restoreIdleThrowCamera()
+		elseif State.sawThrowCamera then
 			Fn.restoreIdleThrowCamera()
 		end
 	end)
@@ -4147,122 +4127,6 @@ task.spawn(function()
 		end
 
 		task.wait(0.35)
-	end
-end)
-
-task.spawn(function()
-	while isAlive() do
-		Fn.syncSkipSetting()
-
-		if Fn.hasActivePriorityOverride() then
-			Timers.onPadIdleSince = 0
-			Fn.stopWalk("Throw")
-			Fn.stopWalk("ThrowRearm")
-			task.wait(0.3)
-			continue
-		end
-
-		local character = LocalPlayer.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local root = character and character:FindFirstChild("HumanoidRootPart")
-		local isWalkingStep = false
-		local throwPhase = Fn.getThrowPhase()
-
-		if Fn.isThrowWorkActive() and humanoid and root and humanoid.Health > 0 then
-			Fn.enforceAllowedEquippedBalut(character)
-
-			if throwPhase == "Idle" then
-				local balutTool, balutInfo = Fn.pickBestBalutTool()
-				local pad = Fn.getThrowPad()
-
-				if not balutTool then
-					Timers.onPadIdleSince = 0
-					Fn.stopWalk("Throw")
-					if pad and Fn.isOnPad(pad, root.Position) then
-						State.rearmingThrowPad = true
-						isWalkingStep = true
-						Fn.updateStatusReadout("Waiting for Balut")
-						Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
-					else
-						State.rearmingThrowPad = false
-						Fn.stopWalk("ThrowRearm")
-					end
-				else
-					if OnPullUpBar.Value then
-						Timers.onPadIdleSince = 0
-						Fn.stopWalk("Throw")
-						Fn.stopWalk("ThrowRearm")
-						if Mod.StopTraining then
-							pcall(function()
-								Mod.StopTraining:FireServer()
-							end)
-						end
-						task.wait(0.4)
-					else
-						if not pad then
-							Timers.onPadIdleSince = 0
-							Fn.stopWalk("Throw")
-						elseif balutTool.Parent ~= character then
-							Timers.onPadIdleSince = 0
-							Fn.stopWalk("Throw")
-							Fn.updateStatusReadout("Equipping " .. tostring(balutInfo.name))
-							humanoid:EquipTool(balutTool)
-							if Fn.isOnPad(pad, root.Position) and (os.clock() - Timers.lastAgainAt) >= 3.2 and (os.clock() - Timers.lastThrowActiveAt) >= 3.2 then
-								isWalkingStep = true
-								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
-							end
-						elseif not Fn.isOnPad(pad, root.Position) then
-							Timers.onPadIdleSince = 0
-							State.rearmingThrowPad = false
-							Fn.stopWalk("ThrowRearm")
-							isWalkingStep = true
-							Fn.updateStatusReadout("Walking to Pad")
-							Fn.stepWalkTo(pad.Position, 2.5, "Throw", 70)
-						else
-							Fn.stopWalk("Throw")
-							local now = os.clock()
-							if Timers.onPadIdleSince == 0 then
-								Timers.onPadIdleSince = now
-							end
-							local canRearm = (now - Timers.onPadIdleSince) >= 3.2
-								and (now - Timers.lastAgainAt) >= 3.2
-								and (now - Timers.lastThrowActiveAt) >= 3.2
-							if canRearm or State.rearmingThrowPad then
-								State.rearmingThrowPad = true
-								isWalkingStep = true
-								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad), 1.5, "ThrowRearm", 75)
-							else
-								Fn.stopWalk("ThrowRearm")
-								Fn.updateStatusReadout(if State.fullAfkEnabled then "Full AFK: Throw" else "Auto Throw")
-							end
-						end
-					end
-				end
-			else
-				Timers.lastThrowActiveAt = os.clock()
-				Timers.onPadIdleSince = 0
-				State.rearmingThrowPad = false
-				Fn.stopWalk("Throw")
-				Fn.stopWalk("ThrowRearm")
-				if State.skipThrowEnabled then
-					Fn.accelerateActiveThrowTracks()
-					Fn.triggerThrowGuiAction()
-				end
-				Fn.updateStatusReadout("Throwing (" .. tostring(throwPhase) .. ")")
-			end
-		else
-			Timers.onPadIdleSince = 0
-			State.rearmingThrowPad = false
-			Fn.stopWalk("Throw")
-			Fn.stopWalk("ThrowRearm")
-		end
-
-		local waitStep = if State.skipThrowEnabled and Fn.isThrowWorkActive()
-			then 0.08
-			elseif isWalkingStep then 0.14
-			elseif Fn.isThrowWorkActive() then 0.18
-			else 0.35
-		task.wait(waitStep)
 	end
 end)
 
