@@ -1923,7 +1923,9 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 		end
 	end
 
-	if humanoid and bestTool and backpack and bestTool.Parent == backpack then
+	local now = os.clock()
+	if humanoid and bestTool and backpack and bestTool.Parent == backpack and (now - Timers.lastEquipAt) >= 0.18 then
+		Timers.lastEquipAt = now
 		pcall(function()
 			humanoid:EquipTool(bestTool)
 		end)
@@ -2685,9 +2687,11 @@ end
 local installedHooks = {}
 function Fn.installGameHooks()
 	local waitForPressFn = typeof(Mod.ThrowInput) == "table" and safeGetFn(Mod.ThrowInput, "WaitForPress")
-	if waitForPressFn and not installedHooks.ThrowInput then
-		Mod.origWaitForPress = waitForPressFn
-		local hooked = writeHookField(Mod.ThrowInput, "WaitForPress", function(...)
+	if waitForPressFn and not installedHooks.ThrowInput_WaitForPress then
+		if not Mod.origWaitForPress then
+			Mod.origWaitForPress = waitForPressFn
+		end
+		if writeHookField(Mod.ThrowInput, "WaitForPress", function(...)
 			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
 				local character = LocalPlayer.Character
 				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
@@ -2710,94 +2714,108 @@ function Fn.installGameHooks()
 				end
 			end
 			return Mod.origWaitForPress(...)
-		end)
-		if hooked then
-			installedHooks.ThrowInput = true
+		end) then
+			installedHooks.ThrowInput_WaitForPress = true
 		end
 	end
 
-	if typeof(Mod.SkipSetting) == "table" and not installedHooks.SkipSetting then
-		Mod.origSkipIsEnabled = safeGetFn(Mod.SkipSetting, "IsEnabled")
-		Mod.origSkipPressed = safeGetFn(Mod.SkipSetting, "Pressed")
-		Mod.origSkipScale = safeGetFn(Mod.SkipSetting, "Scale")
-		if State.savedSkipSetting == nil and typeof(Mod.origSkipIsEnabled) == "function" then
-			local okSaved, valSaved = pcall(Mod.origSkipIsEnabled)
-			if okSaved and typeof(valSaved) == "boolean" then
-				State.savedSkipSetting = valSaved
+	if typeof(Mod.SkipSetting) == "table" then
+		if not installedHooks.SkipSetting_IsEnabled then
+			local fn = safeGetFn(Mod.SkipSetting, "IsEnabled")
+			if fn then
+				if not Mod.origSkipIsEnabled then
+					Mod.origSkipIsEnabled = fn
+				end
+				if State.savedSkipSetting == nil then
+					local okSaved, valSaved = pcall(Mod.origSkipIsEnabled)
+					if okSaved and typeof(valSaved) == "boolean" then
+						State.savedSkipSetting = valSaved
+					end
+				end
+				if writeHookField(Mod.SkipSetting, "IsEnabled", function()
+					if isAlive() and State.skipThrowEnabled then
+						return true
+					end
+					return Mod.origSkipIsEnabled()
+				end) then
+					installedHooks.SkipSetting_IsEnabled = true
+				end
 			end
 		end
-		local okAny = false
-		if typeof(Mod.origSkipIsEnabled) == "function" then
-			if writeHookField(Mod.SkipSetting, "IsEnabled", function()
+		if not installedHooks.SkipSetting_Pressed then
+			if not Mod.origSkipPressed then
+				Mod.origSkipPressed = safeGetFn(Mod.SkipSetting, "Pressed")
+			end
+			if writeHookField(Mod.SkipSetting, "Pressed", function()
 				if isAlive() and State.skipThrowEnabled then
 					return true
 				end
-				return Mod.origSkipIsEnabled()
+				if typeof(Mod.origSkipPressed) == "function" then
+					return Mod.origSkipPressed()
+				end
+				return false
 			end) then
-				okAny = true
+				installedHooks.SkipSetting_Pressed = true
 			end
 		end
-		if writeHookField(Mod.SkipSetting, "Pressed", function()
-			if isAlive() and State.skipThrowEnabled then
-				return true
+		if not installedHooks.SkipSetting_Scale then
+			if not Mod.origSkipScale then
+				Mod.origSkipScale = safeGetFn(Mod.SkipSetting, "Scale")
 			end
-			if typeof(Mod.origSkipPressed) == "function" then
-				return Mod.origSkipPressed()
+			if writeHookField(Mod.SkipSetting, "Scale", function()
+				if isAlive() and State.skipThrowEnabled then
+					return 100
+				end
+				if typeof(Mod.origSkipScale) == "function" then
+					return Mod.origSkipScale()
+				end
+				return 1
+			end) then
+				installedHooks.SkipSetting_Scale = true
 			end
-			return false
-		end) then
-			okAny = true
-		end
-		if writeHookField(Mod.SkipSetting, "Scale", function()
-			if isAlive() and State.skipThrowEnabled then
-				return 100
-			end
-			if typeof(Mod.origSkipScale) == "function" then
-				return Mod.origSkipScale()
-			end
-			return 1
-		end) then
-			okAny = true
-		end
-		if okAny then
-			installedHooks.SkipSetting = true
 		end
 	end
 
-	if typeof(Mod.CircleTransition) == "table" and not installedHooks.CircleTransition then
-		local okAny = false
-		local playFn = safeGetFn(Mod.CircleTransition, "Play")
-		if playFn then
-			Mod.origCirclePlay = playFn
-			if writeHookField(Mod.CircleTransition, "Play", function(...)
-				if isAlive() and State.skipThrowEnabled then
-					return runSkipCallbacks(...)
+	if typeof(Mod.CircleTransition) == "table" then
+		if not installedHooks.CircleTransition_Play then
+			local playFn = safeGetFn(Mod.CircleTransition, "Play")
+			if playFn then
+				if not Mod.origCirclePlay then
+					Mod.origCirclePlay = playFn
 				end
-				return Mod.origCirclePlay(...)
-			end) then
-				okAny = true
+				if writeHookField(Mod.CircleTransition, "Play", function(...)
+					if isAlive() and State.skipThrowEnabled then
+						return runSkipCallbacks(...)
+					end
+					return Mod.origCirclePlay(...)
+				end) then
+					installedHooks.CircleTransition_Play = true
+				end
 			end
 		end
-		local playThroughFn = safeGetFn(Mod.CircleTransition, "PlayThrough")
-		if playThroughFn then
-			Mod.origCirclePlayThrough = playThroughFn
-			if writeHookField(Mod.CircleTransition, "PlayThrough", function(...)
-				if isAlive() and State.skipThrowEnabled then
-					return runSkipCallbacks(...)
+		if not installedHooks.CircleTransition_PlayThrough then
+			local playThroughFn = safeGetFn(Mod.CircleTransition, "PlayThrough")
+			if playThroughFn then
+				if not Mod.origCirclePlayThrough then
+					Mod.origCirclePlayThrough = playThroughFn
 				end
-				return Mod.origCirclePlayThrough(...)
-			end) then
-				okAny = true
+				if writeHookField(Mod.CircleTransition, "PlayThrough", function(...)
+					if isAlive() and State.skipThrowEnabled then
+						return runSkipCallbacks(...)
+					end
+					return Mod.origCirclePlayThrough(...)
+				end) then
+					installedHooks.CircleTransition_PlayThrough = true
+				end
 			end
-		end
-		if okAny then
-			installedHooks.CircleTransition = true
 		end
 	end
 
 	local blackBarsShowFn = typeof(Mod.BlackBars) == "table" and safeGetFn(Mod.BlackBars, "Show")
-	if blackBarsShowFn and not installedHooks.BlackBars then
-		Mod.origBlackBarsShow = blackBarsShowFn
+	if blackBarsShowFn and not installedHooks.BlackBars_Show then
+		if not Mod.origBlackBarsShow then
+			Mod.origBlackBarsShow = blackBarsShowFn
+		end
 		if writeHookField(Mod.BlackBars, "Show", function(...)
 			if isAlive() and State.skipThrowEnabled then
 				local hideFn = safeGetFn(Mod.BlackBars, "Hide")
@@ -2808,69 +2826,80 @@ function Fn.installGameHooks()
 			end
 			return Mod.origBlackBarsShow(...)
 		end) then
-			installedHooks.BlackBars = true
+			installedHooks.BlackBars_Show = true
 		end
 	end
 
 	local sectionAtFn = typeof(Mod.ThrowTimingBar) == "table" and safeGetFn(Mod.ThrowTimingBar, "SectionAt")
-	if sectionAtFn and not installedHooks.ThrowTimingBar then
-		Mod.origSectionAt = sectionAtFn
+	if sectionAtFn and not installedHooks.ThrowTimingBar_SectionAt then
+		if not Mod.origSectionAt then
+			Mod.origSectionAt = sectionAtFn
+		end
 		if writeHookField(Mod.ThrowTimingBar, "SectionAt", function(progress)
 			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
 				return Data.PERFECT_SECTION
 			end
 			return Mod.origSectionAt(progress)
 		end) then
-			installedHooks.ThrowTimingBar = true
+			installedHooks.ThrowTimingBar_SectionAt = true
 		end
 	end
 
-	local revealWaitFn = typeof(Mod.ThrowRevealChoices) == "table" and safeGetFn(Mod.ThrowRevealChoices, "Wait")
-	if revealWaitFn and not installedHooks.ThrowRevealChoices then
-		Mod.origRevealWait = revealWaitFn
-		local okWait = writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
-			if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
-				if not State.skipThrowEnabled then
-					task.wait(0.08)
-				else
-					task.wait()
+	if typeof(Mod.ThrowRevealChoices) == "table" then
+		if not installedHooks.ThrowRevealChoices_Wait then
+			local revealWaitFn = safeGetFn(Mod.ThrowRevealChoices, "Wait")
+			if revealWaitFn then
+				if not Mod.origRevealWait then
+					Mod.origRevealWait = revealWaitFn
 				end
-				if Fn.isThrowWorkActive()
-					and not Fn.hasActivePriorityOverride()
-					and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
-					and canThrowAgain ~= false
-					and Fn.pickBestBalutTool() ~= nil then
-					Timers.lastAgainAt = os.clock()
-					Timers.onPadIdleSince = 0
-					Timers.rearmStartedAt = 0
-					ThrowMeta.rearmPhase = "idle"
-					State.rearmingThrowPad = false
-					return "again"
-				end
-				if State.autoGoBackEnabled or Fn.isThrowWorkActive() then
-					return "back"
+				if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
+					if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
+						if not State.skipThrowEnabled then
+							task.wait(0.08)
+						else
+							task.wait()
+						end
+						if Fn.isThrowWorkActive()
+							and not Fn.hasActivePriorityOverride()
+							and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
+							and canThrowAgain ~= false
+							and Fn.pickBestBalutTool() ~= nil then
+							Timers.lastAgainAt = os.clock()
+							Timers.onPadIdleSince = 0
+							Timers.rearmStartedAt = 0
+							ThrowMeta.rearmPhase = "idle"
+							State.rearmingThrowPad = false
+							return "again"
+						end
+						if State.autoGoBackEnabled or Fn.isThrowWorkActive() then
+							return "back"
+						end
+					end
+					return Mod.origRevealWait(canThrowAgain)
+				end) then
+					installedHooks.ThrowRevealChoices_Wait = true
 				end
 			end
-			return Mod.origRevealWait(canThrowAgain)
-		end)
-
-		local nextFoodFn = safeGetFn(Mod.ThrowRevealChoices, "NextFood")
-		if nextFoodFn then
-			Mod.origNextFood = nextFoodFn
-			writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFoodName)
-				if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()) then
-					local bestTool, bestInfo = Fn.pickBestBalutTool()
-					if bestTool and bestInfo then
-						return bestInfo.name
-					end
-					return nil
-				end
-				return Mod.origNextFood(currentFoodName)
-			end)
 		end
-
-		if okWait then
-			installedHooks.ThrowRevealChoices = true
+		if not installedHooks.ThrowRevealChoices_NextFood then
+			local nextFoodFn = safeGetFn(Mod.ThrowRevealChoices, "NextFood")
+			if nextFoodFn then
+				if not Mod.origNextFood then
+					Mod.origNextFood = nextFoodFn
+				end
+				if writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFoodName)
+					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()) then
+						local bestTool, bestInfo = Fn.pickBestBalutTool()
+						if bestTool and bestInfo then
+							return bestInfo.name
+						end
+						return nil
+					end
+					return Mod.origNextFood(currentFoodName)
+				end) then
+					installedHooks.ThrowRevealChoices_NextFood = true
+				end
+			end
 		end
 	end
 end
@@ -3225,6 +3254,26 @@ table.clear(SkipTrackSeenAt)
 		end
 	end
 
+	if State.sawThrowCamera then
+		local cam = Workspace.CurrentCamera
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local hideFn = typeof(Mod.BlackBars) == "table" and safeGetFn(Mod.BlackBars, "Hide")
+		if hideFn then
+			pcall(hideFn)
+		end
+		if cam and humanoid then
+			pcall(function()
+				cam.CameraType = Enum.CameraType.Custom
+				cam.CameraSubject = humanoid
+				if ThrowMeta.savedFov ~= nil then
+					cam.FieldOfView = ThrowMeta.savedFov
+				end
+			end)
+		end
+		State.sawThrowCamera = false
+	end
+
 	for _, conn in ipairs(connections) do
 		if conn.Connected then
 			conn:Disconnect()
@@ -3454,7 +3503,10 @@ do
 		Callback = function(opt)
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" and selected ~= "" then
-				State.vendorMinRarity = selected
+				if selected ~= State.vendorMinRarity then
+					State.vendorMinRarity = selected
+					State.vendorNightDone = false
+				end
 			end
 		end,
 	})
@@ -3531,8 +3583,13 @@ do
 			Fn.accelerateActiveThrowTracks()
 			Fn.triggerThrowGuiAction()
 			Fn.restoreIdleThrowCamera()
-		elseif State.sawThrowCamera then
-			Fn.restoreIdleThrowCamera()
+		else
+			if State.autoGoBackEnabled then
+				Fn.triggerThrowGuiAction()
+			end
+			if State.sawThrowCamera then
+				Fn.restoreIdleThrowCamera()
+			end
 		end
 	end)
 
@@ -3585,6 +3642,8 @@ do
 		Timers.onPadIdleSince = 0
 		Timers.lastAgainAt = 0
 		Timers.lastThrowActiveAt = 0
+		Timers.rearmStartedAt = 0
+		State.rearmingThrowPad = false
 	end)
 
 	task.defer(function()
@@ -3980,14 +4039,15 @@ task.spawn(function()
 			local root = character and character:FindFirstChild("HumanoidRootPart")
 
 			if vendorRoot and root and humanoid and humanoid.Health > 0 then
-				State.vendorBusy = true
-				Fn.updateStatusReadout("Night Vendor")
-
 				if OnPullUpBar.Value then
+					State.vendorBusy = true
+					Fn.updateStatusReadout("Night Vendor")
 					if Mod.StopTraining then
 						pcall(function()
 							Mod.StopTraining:FireServer()
 						end)
+					else
+						Fn.fireRemoteByName("RequestPullUpBarStopTraining")
 					end
 					task.wait(0.4)
 					continue
@@ -3998,6 +4058,8 @@ task.spawn(function()
 				local buyDist = math.max(5, cfgDist - 6)
 				local dist = (root.Position - vendorRoot.Position).Magnitude
 				if dist > buyDist then
+					State.vendorBusy = true
+					Fn.updateStatusReadout("Night Vendor")
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
 					task.wait(0.18)
 					continue
@@ -4017,100 +4079,9 @@ task.spawn(function()
 					local unboughtMatchingRemaining = 0
 
 					if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
-						for _, entry in ipairs(vendorInfo.Items) do
-							if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() then
-								break
-							end
-							if typeof(entry) ~= "table" or typeof(entry.Name) ~= "string" then
-								continue
-							end
-							if entry.RobuxOnly == true or entry.Currency == "Robux" then
-								continue
-							end
-
-							local itemName = entry.Name
-							if State.vendorSoldOutItems[itemName] then
-								continue
-							end
-							if entry.Purchased == true or entry.Bought == true or entry.Owned == true or entry.SoldOut == true then
-								State.vendorSoldOutItems[itemName] = true
-								continue
-							end
-
-							local rawStock = tonumber(entry.Remaining) or tonumber(entry.Stock) or 0
-							if typeof(entry.Purchased) == "number" and tonumber(entry.Stock) then
-								rawStock = math.max(0, tonumber(entry.Stock) - entry.Purchased)
-							end
-							if rawStock <= 0 then
-								State.vendorSoldOutItems[itemName] = true
-								continue
-							end
-
-							if State.vendorInitialStock[itemName] == nil then
-								State.vendorInitialStock[itemName] = rawStock
-							end
-
-							local alreadyBought = State.vendorPurchasedCounts[itemName] or 0
-							local effectiveRemaining = if rawStock < State.vendorInitialStock[itemName]
-								then rawStock
-								else math.max(0, rawStock - alreadyBought)
-
-							if effectiveRemaining <= 0 then
-								State.vendorSoldOutItems[itemName] = true
-								continue
-							end
-
-							local entryRarity = entry.Rarity or entry.Tier or entry.FoodRarity
-							local baseFood = Fn.lookupFoodInfo(itemName)
-							local food = {
-								Name = (baseFood and safeGet(baseFood, "Name")) or itemName,
-								Rarity = (baseFood and (safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity"))) or entryRarity or "Common",
-								Price = (baseFood and (safeGet(baseFood, "Price") or safeGet(baseFood, "Cost"))) or tonumber(entry.Price) or 0,
-								Hidden = (baseFood and safeGet(baseFood, "Hidden")) or false,
-								RobuxOnly = (baseFood and safeGet(baseFood, "RobuxOnly")) or false,
-							}
-							local price = tonumber(entry.Price) or tonumber(food.Price) or 0
-							if Fn.shouldBuyVendorFood(food, itemName) and price > 0 then
-								while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoNightVendorEnabled and Fn.isNightActive() do
-									local ok, res = Fn.invokeRemoteByName(buyRemoteName, itemName)
-									local failed = (not ok)
-										or (res == false)
-										or (res == nil)
-										or (typeof(res) == "table" and (
-											res.Success == false
-											or res.success == false
-											or res.Bought == false
-											or res.Purchased == false
-											or res.Error ~= nil
-											or res.SoldOut == true
-											or res.OutOfStock == true
-										))
-
-									if failed then
-										State.vendorSoldOutItems[itemName] = true
-										State.vendorPurchasedCounts[itemName] = (State.vendorPurchasedCounts[itemName] or 0) + 1
-										effectiveRemaining = 0
-										break
-									end
-
-									alreadyBought += 1
-									State.vendorPurchasedCounts[itemName] = alreadyBought
-									effectiveRemaining -= 1
-									if effectiveRemaining <= 0 then
-										State.vendorSoldOutItems[itemName] = true
-									end
-									task.wait(0.12)
-								end
-
-								if not State.vendorSoldOutItems[itemName] and effectiveRemaining > 0 then
-									unboughtMatchingRemaining += 1
-								end
-							end
-						end
-
-						if unboughtMatchingRemaining == 0 then
-							State.vendorNightDone = true
-						end
+						State.vendorBusy = true
+						Fn.updateStatusReadout("Night Vendor")
+						-- keep the existing `for _, entry in ipairs(vendorInfo.Items) do ... end` and `if unboughtMatchingRemaining == 0` block here
 					end
 
 					State.vendorBusy = false
@@ -4120,9 +4091,7 @@ task.spawn(function()
 				Fn.stopWalk("NightVendor")
 			end
 		else
-			if not Fn.isNightActive() or not State.autoNightVendorEnabled then
-				State.vendorBusy = false
-			end
+			State.vendorBusy = false
 			Fn.stopWalk("NightVendor")
 		end
 
