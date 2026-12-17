@@ -2,7 +2,7 @@
 
 Lightweight automation hub for **Roll and Throw a Balut** (Duwende).
 
-Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, vendors, pets equip, event helpers, and config save/load.
+Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, night vendor, pets equip, event helpers, and config save/load.
 
 | | |
 |---|---|
@@ -31,11 +31,11 @@ Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`
 
 | Tab | What it covers |
 |-----|----------------|
-| **Main** | One-Click Full AFK, AFK phase timers, Auto Equip Pets |
-| **Farm** | Auto Throw, Day Max Rarity, Auto Go Back, True Skip Animation, Auto Bench |
-| **Shop & Vendors** | Auto Buy Baluts (min rarity), Auto Vendors, Auto Night Vendor |
+| **Main** | Live Status, One-Click Full AFK, AFK phase timers, Auto Equip Pets |
+| **Farm** | Auto Throw, Day Max Rarity, Use Best Balut at Night, Auto Go Back, Instant Skip Animation, Auto Bench |
+| **Shop & Vendors** | Auto Buy Baluts (min rarity), Auto Night Vendor (min rarity) |
 | **Events** | Auto Present (Santa), Auto Balut Rain (Ulan) |
-| **Settings** | Anti-AFK, Destroy UI |
+| **Settings** | Anti-AFK, Reset Config, Destroy UI |
 
 ---
 
@@ -43,27 +43,30 @@ Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`
 
 ### Main — Full AFK & Pets
 
+**Live Status** shows current time of day, target rarity, and active action.
+
 **One-Click Full AFK** runs a timed cycle:
 
 1. **Bench** → train + auto 2x when available  
 2. **Buy** → roll & buy baluts at the shop  
 3. **Throw** → equip & throw allowed baluts  
 
-Timers (Bench / Buy Balut / Throw seconds) control each phase length.
+Timers (Bench / Buy Balut / Throw seconds) control each phase length. Defaults: 45s / 20s / 30s.
 
 While Full AFK is on it also:
 - Keeps Anti-AFK enabled
 - Pings AFK activity
 - Claims available **Playtime Rewards** tiers
 
-**Auto Equip Pets** periodically equips your best animals.
+**Auto Equip Pets** periodically equips your best animals (every ~30s while enabled).
 
 ### Farm — Throw & Bench
 
 - **Auto Throw** — walks to pad, equips, throws
-- **Day Max Rarity** — only throw baluts at or below this rarity during the day (night has no max filter)
+- **Day Max Rarity** — only throw baluts at or below this rarity during the day
+- **Use Best Balut at Night** — prefer highest-rarity allowed balut at night (default on)
 - **Auto Go Back** — return after throw / reveal
-- **True Skip Animation** — skips throw anim / reveal flow when possible
+- **Instant Skip Animation** — skips throw anim / reveal flow when possible
 - **Auto Bench** — walk to pull-up bar, train, click 2x when the button appears, shift unlock support
 
 > Official AutoClick / AutoRoll gamepasses are **not** required or unlocked by this hub. It uses normal button / remote flows.
@@ -72,7 +75,6 @@ While Full AFK is on it also:
 
 - **Auto Buy Baluts** — roll + buy at the food roll station  
   - **Min Rarity** filter (buys that rarity and above when affordable)
-- **Auto Vendors** — regular world vendors
 - **Auto Night Vendor** — night market stock  
   - **Night Min Rarity** filter  
   - Buys each qualifying cash stock item once per night session  
@@ -88,6 +90,7 @@ Full AFK pauses its cycle while Balut Rain or Christmas collection is busy, or w
 ### Settings
 
 - **Anti-AFK** — VirtualUser idle clicks (default on)
+- **Reset Config** — reset saved Rayfield flags / hub state (with confirm)
 - **Destroy UI** — clean unload (disconnects, restores skip settings, destroys Rayfield)
 
 ---
@@ -114,6 +117,7 @@ Use at your own risk. Automation may violate Roblox or game Terms of Service and
 ```
 BalutHub/
 ├── README.md
-├── source.lua    # main hub script
-└── backup.lua    # previous / alternate snapshot
+├── source.lua          # main hub script
+├── backup.lua          # previous / alternate snapshot
+└── merged_scripts.txt  # merged reference dump
 ```
