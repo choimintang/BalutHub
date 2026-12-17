@@ -3499,11 +3499,6 @@ task.spawn(function()
 					local unboughtMatchingRemaining = 0
 
 					if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
-							if unboughtMatchingRemaining == 0 then
-									State.vendorNightDone = true
-							end
-					end
-
 						for _, entry in ipairs(vendorInfo.Items) do
 							if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() then
 								break
@@ -3548,11 +3543,15 @@ task.spawn(function()
 							end
 
 							local entryRarity = entry.Rarity or entry.Tier or entry.FoodRarity
-							local food = Fn.lookupFoodInfo(itemName) or { Name = itemName, Rarity = entryRarity or "Common", Price = tonumber(entry.Price) or 0 }
-							if typeof(entryRarity) == "string" and entryRarity ~= "" and safeGet(food, "Rarity") == nil then
-								food.Rarity = entryRarity
-							end
-							local price = tonumber(entry.Price) or tonumber(safeGet(food, "Price")) or 0
+							local baseFood = Fn.lookupFoodInfo(itemName)
+							local food = {
+								Name = (baseFood and safeGet(baseFood, "Name")) or itemName,
+								Rarity = (baseFood and (safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity"))) or entryRarity or "Common",
+								Price = (baseFood and (safeGet(baseFood, "Price") or safeGet(baseFood, "Cost"))) or tonumber(entry.Price) or 0,
+								Hidden = (baseFood and safeGet(baseFood, "Hidden")) or false,
+								RobuxOnly = (baseFood and safeGet(baseFood, "RobuxOnly")) or false,
+							}
+							local price = tonumber(entry.Price) or tonumber(food.Price) or 0
 							if Fn.shouldBuyVendorFood(food, itemName) and price > 0 then
 								while effectiveRemaining > 0 and Fn.getCash() >= price and isAlive() and State.autoNightVendorEnabled and Fn.isNightActive() do
 									local ok, res = Fn.invokeRemoteByName(buyRemoteName, itemName)
@@ -3590,11 +3589,12 @@ task.spawn(function()
 								end
 							end
 						end
+
+						if unboughtMatchingRemaining == 0 then
+							State.vendorNightDone = true
+						end
 					end
 
-					if unboughtMatchingRemaining == 0 then
-						State.vendorNightDone = true
-					end
 					State.vendorBusy = false
 				end
 			else
