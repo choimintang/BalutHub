@@ -285,7 +285,6 @@ local BALUT_CANONICAL_RARITIES = {
 	"Epic",
 	"Legendary",
 	"Mythic",
-	"Divine",
 	"Cosmic",
 	"Secret",
 	"Eternal",
@@ -641,24 +640,6 @@ local function parseConfigTable(modName, cfg)
 		return
 	end
 	local lower = string.lower(modName)
-
-	if lower == "areasconfig" then
-		local rarities = safeGet(cfg, "RARITIES")
-		if typeof(rarities) == "table" and not isSignalLike(rarities) and #rarities > 0 then
-			local list = {}
-			for _, r in ipairs(rarities) do
-				if typeof(r) == "string" and r ~= "" then
-					table.insert(list, r)
-					if Data.BALUT_RARITY_RANK_LOWER[string.lower(r)] == nil then
-						table.insert(Data.BALUT_RARITY_ORDER, r)
-					end
-				end
-			end
-			if #list > 0 then
-				Data.gameRarityOrder = list
-			end
-		end
-	end
 
 	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") then
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
@@ -1961,7 +1942,13 @@ function Fn.accelerateActiveThrowTracks()
 	local phase = Fn.getThrowPhase()
 	if phase == "Idle" then
 		table.clear(SkipTrackSeenAt)
+		if typeof(Mod.HatchFx) == "table" then
+			writeHookField(Mod.HatchFx, "speed", 1)
+		end
 		return
+	end
+	if State.skipThrowEnabled and typeof(Mod.HatchFx) == "table" then
+		writeHookField(Mod.HatchFx, "speed", 100)
 	end
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -2070,18 +2057,25 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 		and (not State.fullAfkEnabled or State.afkPhaseEnd > now)
 		and (Fn.pickBestBalutTool() ~= nil)
 
-	local maxWait = if State.skipThrowEnabled then 1.2 else 2.2
-	local againStuck = ThrowMeta.revealAgainTries >= 4 or (now - ThrowMeta.revealShownAt) >= maxWait
+	local maxWait = if State.skipThrowEnabled then 3.0 else 4.0
+	local againStuck = ThrowMeta.revealAgainTries >= 12 or (now - ThrowMeta.revealShownAt) >= maxWait
 	local againNode = choices:FindFirstChild("ThrowAgain")
 	local backNode = choices:FindFirstChild("GoBack")
 	local node = nil
 
-	if canChainAgain and not againStuck and againNode and againNode:IsA("GuiObject") and againNode.Visible then
-		node = againNode
-	elseif (forceGoBack or State.autoGoBackEnabled or Fn.isThrowWorkActive()) and backNode and backNode:IsA("GuiObject") and backNode.Visible then
-		node = backNode
-	elseif canChainAgain and againNode and againNode:IsA("GuiObject") and againNode.Visible then
-		node = againNode
+	if canChainAgain and not againStuck then
+		if againNode and againNode:IsA("GuiObject") and againNode.Visible then
+			node = againNode
+		elseif (now - ThrowMeta.revealShownAt) < 1.0 then
+			return
+		end
+	end
+	if not node then
+		if (forceGoBack or State.autoGoBackEnabled or Fn.isThrowWorkActive()) and backNode and backNode:IsA("GuiObject") and backNode.Visible then
+			node = backNode
+		elseif canChainAgain and againNode and againNode:IsA("GuiObject") and againNode.Visible then
+			node = againNode
+		end
 	end
 
 	if not node then
@@ -3577,27 +3571,27 @@ function Fn.installGameHooks()
 			Mod.origBalutHatchPlay = hatchPlayFn
 		end
 		if writeHookField(Mod.BalutHatch, "Play", function(...)
-			if State.skipThrowEnabled then
-				if typeof(Mod.ThrowState) == "table" then
-					pcall(function()
-						Mod.ThrowState.Phase = "Reveal"
-					end)
-				end
-				local stopFn = safeGetFn(Mod.BalutHatch, "Stop")
-				if stopFn then
-					pcall(stopFn)
-				end
-				local foodModel = select(2, ...)
-				if typeof(foodModel) == "Instance" then
-					pcall(function()
-						if foodModel.Parent then
-							foodModel:Destroy()
-						end
-					end)
-				end
-				return nil
+			if not (isAlive() and State.skipThrowEnabled) then
+				return Mod.origBalutHatchPlay(...)
 			end
-			return Mod.origBalutHatchPlay(...)
+			local active = true
+			task.spawn(function()
+				while active and isAlive() and State.skipThrowEnabled do
+					if typeof(Mod.HatchFx) == "table" then
+						writeHookField(Mod.HatchFx, "speed", 100)
+					end
+					task.wait()
+				end
+			end)
+			local packed = table.pack(pcall(Mod.origBalutHatchPlay, ...))
+			active = false
+			if typeof(Mod.HatchFx) == "table" then
+				writeHookField(Mod.HatchFx, "speed", 1)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
+			end
+			return table.unpack(packed, 2, packed.n)
 		end) then
 			installedHooks.BalutHatch_Play = true
 		end
@@ -3829,38 +3823,26 @@ local function syncGameData()
 
 	refreshDropdownOptions()
 
-	if configsFolder and (Mod.AreasConfig == nil or Mod.ThrowConfig == nil) then
+	if configsFolder and Mod.ThrowConfig == nil then
 		task.spawn(function()
-			local delayedTargets = {
-				{ key = "AreasConfig", name = "AreasConfig" },
-				{ key = "ThrowConfig", name = "ThrowConfig" },
-			}
 			for attempt = 1, 6 do
 				if not isAlive() then
 					return
 				end
-				for _, item in ipairs(delayedTargets) do
-					if Mod[item.key] == nil then
-						local inst = configsFolder:FindFirstChild(item.name, true)
-						if inst and inst:IsA("ModuleScript") then
-							local ok, res = pcall(dynRequire, inst)
-							if not isAlive() then
-								return
-							end
-							if ok and typeof(res) == "table" then
-								Mod[item.key] = res
-								pcall(parseConfigTable, item.name, res)
-								if item.key == "AreasConfig" then
-									refreshDropdownOptions()
-								elseif item.key == "ThrowConfig" and State.skipThrowEnabled then
-									Fn.applyThrowSkipDurations(true)
-								end
-							end
-						end
+				local inst = configsFolder:FindFirstChild("ThrowConfig", true)
+				if inst and inst:IsA("ModuleScript") then
+					local ok, res = pcall(dynRequire, inst)
+					if not isAlive() then
+						return
 					end
-				end
-				if Mod.AreasConfig ~= nil and Mod.ThrowConfig ~= nil then
-					break
+					if ok and typeof(res) == "table" then
+						Mod.ThrowConfig = res
+						pcall(parseConfigTable, "ThrowConfig", res)
+						if State.skipThrowEnabled then
+							Fn.applyThrowSkipDurations(true)
+						end
+						break
+					end
 				end
 				if attempt < 6 then
 					task.wait(2)
@@ -4038,6 +4020,9 @@ local function cleanup()
 	end
 	if typeof(Mod.BalutHatch) == "table" and Mod.origBalutHatchPlay then
 		writeHookField(Mod.BalutHatch, "Play", Mod.origBalutHatchPlay)
+	end
+	if typeof(Mod.HatchFx) == "table" then
+		writeHookField(Mod.HatchFx, "speed", 1)
 	end
 	table.clear(ThrowPadOverrides)
 	table.clear(installedHooks)
@@ -4240,6 +4225,9 @@ do
 				Fn.accelerateActiveThrowTracks()
 				Fn.triggerThrowGuiAction(false)
 			else
+				if typeof(Mod.HatchFx) == "table" then
+					writeHookField(Mod.HatchFx, "speed", 1)
+				end
 				Fn.restoreIdleThrowCamera()
 			end
 		end,
@@ -4419,7 +4407,7 @@ do
 			Fn.triggerThrowGuiAction(State.vendorBusy)
 			Fn.restoreIdleThrowCamera()
 		else
-			if State.autoGoBackEnabled or State.vendorBusy then
+			if Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy then
 				Fn.triggerThrowGuiAction(State.vendorBusy)
 			end
 			if State.sawThrowCamera then
