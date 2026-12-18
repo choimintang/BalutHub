@@ -1222,6 +1222,17 @@ function Fn.getRemoteName(groupKey, entryKey, fallbackName)
 	return fallbackName
 end
 
+function Fn.pingServerActive()
+	local rawInterval = typeof(Mod.AFKConfig) == "table" and safeGet(Mod.AFKConfig, "PING_INTERVAL_SECONDS")
+	local interval = if typeof(rawInterval) == "number" and rawInterval > 0 then rawInterval else 15
+	local now = os.clock()
+	if Timers.afkPing ~= 0 and (now - Timers.afkPing) < interval then
+		return false
+	end
+	Timers.afkPing = now
+	return Fn.fireRemoteByName(Fn.getRemoteName("AFK", "Active", "PlayerActive"))
+end
+
 function Fn.isOnPullUpBar()
 	return OnPullUpBar ~= nil and OnPullUpBar.Value == true
 end
@@ -3185,10 +3196,8 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
-	if OnPullUpBar.Value and Mod.StopTraining then
-		pcall(function()
-			Mod.StopTraining:FireServer()
-		end)
+	if Fn.isOnPullUpBar() then
+		Fn.stopPullUpBar()
 		task.wait(0.4)
 	end
 
