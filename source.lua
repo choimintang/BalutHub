@@ -3286,15 +3286,11 @@ function Fn.catchUlanDrops()
 	return caught
 end
 
-if os.clock() - Timers.afkClaim >= 6 then
-		Timers.afkClaim = os.clock()
-		local statusOk, status = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "GetStatus", "GetPlaytimeRewardsStatus"))
-
 function Fn.claimAfkPlaytimeRewards()
 	Fn.pingServerActive()
 	if os.clock() - Timers.afkClaim >= 6 then
 		Timers.afkClaim = os.clock()
-		local statusOk, status = Fn.invokeRemoteByName("GetPlaytimeRewardsStatus")
+		local statusOk, status = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "GetStatus", "GetPlaytimeRewardsStatus"))
 		if statusOk and typeof(status) == "table" and typeof(status.StartedAt) == "number" then
 			local claimedSet = {}
 			if typeof(status.ClaimedTiers) == "table" then
