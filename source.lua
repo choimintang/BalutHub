@@ -68,7 +68,6 @@ local Tabs = {
 
 local State = {
 	running = true,
-	configLoaded = false,
 	fullAfkEnabled = false,
 	afkPhase = "Idle",
 	afkPhaseEnd = 0,
@@ -392,7 +391,7 @@ end
 local function rebuildKnownFoodKeys()
 	table.clear(Data.knownFoodKeysDesc)
 	for lowKey, rarityName in pairs(Data.foodRarityMapLower) do
-		if #lowKey >= 3 then
+		if #lowKey >= 4 then
 			table.insert(Data.knownFoodKeysDesc, {
 				lower = lowKey,
 				rarity = rarityName,
@@ -550,23 +549,24 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 			local fodds = safeGet(entry, "Odds") or safeGet(entry, "Chance")
 			local fprice = safeGet(entry, "Price") or safeGet(entry, "Cost")
 
-			if typeof(fname) == "string" and fname ~= "" and (rawRarity ~= nil or fprice ~= nil or fpower ~= nil) then
-				local rStr = resolveRarityLabel(rawRarity) or "Common"
-				local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
-				local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
-				recordFoodMetadata(fname, rStr, score, fprice, false)
-				if typeof(key) == "string" and key ~= "" and key ~= fname then
-					recordFoodMetadata(key, rStr, score, fprice, false)
-				end
-				for _, altKey in ipairs({ "Name", "DisplayName", "Title", "FoodName", "Id" }) do
-					local altVal = safeGet(entry, altKey)
-					if typeof(altVal) == "string" and altVal ~= "" and altVal ~= fname then
-						recordFoodMetadata(altVal, rStr, score, fprice, false)
+			if typeof(fname) == "string" and fname ~= "" and rawRarity ~= nil then
+				local rStr = resolveRarityLabel(rawRarity)
+				if rStr then
+					local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
+					local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
+					recordFoodMetadata(fname, rStr, score, fprice, false)
+					if typeof(key) == "string" and key ~= "" and key ~= fname then
+						recordFoodMetadata(key, rStr, score, fprice, false)
 					end
+					for _, altKey in ipairs({ "Name", "DisplayName", "Title", "FoodName", "Id" }) do
+						local altVal = safeGet(entry, altKey)
+						if typeof(altVal) == "string" and altVal ~= "" and altVal ~= fname then
+							recordFoodMetadata(altVal, rStr, score, fprice, false)
+						end
+					end
+				else
+					extractFoodEntriesFromTable(entry, depth + 1, seen)
 				end
-			else
-				extractFoodEntriesFromTable(entry, depth + 1, seen)
-			end
 		end
 	end
 end
@@ -780,16 +780,7 @@ local function fireGuiButton(btn, useAlt)
 	local secondarySig = if useAlt then btn.Activated else btn.MouseButton1Click
 	local fired = false
 
-	if typeof(firesignal) == "function" then
-		local ok = pcall(firesignal, primarySig)
-		if ok then
-			fired = true
-		else
-			fired = pcall(firesignal, secondarySig)
-		end
-	end
-
-	if not fired and typeof(getconnections) == "function" then
+	if typeof(getconnections) == "function" then
 		for _, sig in ipairs({ primarySig, secondarySig }) do
 			local okConns, conns = pcall(getconnections, sig)
 			if okConns and typeof(conns) == "table" and #conns > 0 then
@@ -802,6 +793,15 @@ local function fireGuiButton(btn, useAlt)
 					break
 				end
 			end
+		end
+	end
+
+	if not fired and typeof(firesignal) == "function" then
+		local ok = pcall(firesignal, primarySig)
+		if ok then
+			fired = true
+		else
+			fired = pcall(firesignal, secondarySig)
 		end
 	end
 
@@ -1154,6 +1154,14 @@ function Fn.stopWalk(owner)
 		return
 	end
 	if owner == nil or Nav.owner == owner then
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if humanoid and root and humanoid.Health > 0 and not root.Anchored then
+			pcall(function()
+				humanoid:MoveTo(root.Position)
+			end)
+		end
 		Fn.clearNav()
 	end
 end
@@ -1246,9 +1254,11 @@ task.spawn(function()
 			end
 
 			local goal = Nav.goalPos
-			local distToGoal = (root.Position - goal).Magnitude
-			if distToGoal <= Nav.stopRange then
-				Fn.clearNav()
+			local flatGoalDist = (Vector3.new(root.Position.X - goal.X, 0, root.Position.Z - goal.Z)).Magnitude
+			local yGoalDiff = math.abs(root.Position.Y - goal.Y)
+			local distToGoal = flatGoalDist
+			if flatGoalDist <= Nav.stopRange and yGoalDiff <= 8.0 then
+				Fn.stopWalk(Nav.owner)
 				task.wait(0.06)
 				continue
 			end
@@ -1332,9 +1342,10 @@ function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 	local reqPriority = priority or 50
 	local now = os.clock()
 
-	if (root.Position - targetPos).Magnitude <= range then
+	local flatDist = (Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)).Magnitude
+	if flatDist <= range and math.abs(root.Position.Y - targetPos.Y) <= 8.0 then
 		if Nav.owner == reqOwner then
-			Fn.clearNav()
+			Fn.stopWalk(reqOwner)
 		end
 		return true
 	end
@@ -1590,7 +1601,9 @@ function Fn.lookupFoodInfo(foodName)
 	end
 
 	for _, known in ipairs(Data.knownFoodKeysDesc) do
-		if low:find(known.lower, 1, true) or (lowNorm ~= "" and lowNorm:find(known.lower, 1, true)) then
+		local esc = known.lower:gsub("([^%w])", "%%%1")
+		local pat = "%f[%w]" .. esc .. "%f[%W]"
+		if low:find(pat) or (lowNorm ~= "" and lowNorm:find(pat)) then
 			recordFoodMetadata(foodName, known.rarity, known.score, Data.foodPriceMapLower[known.lower], true)
 			return {
 				Name = if norm ~= "" then norm else foodName,
@@ -1619,8 +1632,13 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 		or safeGet(food, "Tier")
 		or safeGet(food, "FoodRarity")
 		or (typeof(slotResult) == "table" and (safeGet(slotResult, "Rarity") or safeGet(slotResult, "Tier")))
+	local resolvedRarity = resolveRarityLabel(rarity)
+	if not resolvedRarity then
+		return false
+	end
 	local minRank = Fn.getBalutRarityRank(State.buyMinRarity)
-	local foodRank = Fn.getBalutRarityRank(rarity)
+	local foodRank = Fn.getBalutRarityRank(resolvedRarity)
+	return foodRank >= minRank
 	return foodRank >= minRank
 end
 
@@ -1678,7 +1696,8 @@ function Fn.applyThrowSkipDurations(enable)
 	end
 	for _, entry in ipairs(Mod.throwTimerSnapshots) do
 		if typeof(entry.tbl) == "table" then
-			writeHookField(entry.tbl, entry.key, if enable then 0.001 else entry.val)
+			local targetVal = if enable then (if entry.key == "FLIGHT_TIME_MAX" then 0.002 else 0.001) else entry.val
+			writeHookField(entry.tbl, entry.key, targetVal)
 		end
 	end
 	ThrowMeta.lastSkipApply = os.clock()
@@ -1702,8 +1721,8 @@ function Fn.syncSkipSetting()
 				pcall(function()
 					if shouldSkip then
 						setFn(true)
-					else
-						setFn(State.savedSkipSetting == true)
+					elseif State.savedSkipSetting ~= nil then
+						setFn(State.savedSkipSetting)
 					end
 				end)
 			end
@@ -1907,7 +1926,8 @@ function Fn.getBalutToolInfo(tool)
 		and cached.version == Data.foodMetaVersion
 		and cached.toolName == toolName
 		and cached.attrName == rawAttrName
-		and cached.attrRarity == rawAttrRarity then
+		and cached.attrRarity == rawAttrRarity
+		and (cached.info.rarity ~= nil or (os.clock() - (cached.at or 0)) < 0.75) then
 		return cached.info
 	end
 
@@ -1948,7 +1968,7 @@ function Fn.getBalutToolInfo(tool)
 		if okAttrs and typeof(attrs) == "table" then
 			for attrKey, attrVal in pairs(attrs) do
 				local kl = string.lower(tostring(attrKey))
-				if kl:find("rarity") or kl:find("tier") or kl:find("grade") then
+				if kl:find("rarity") or kl:find("tier") or (kl:find("grade") and not kl:find("upgrade")) then
 					local resolved = resolveRarityLabel(attrVal)
 					if resolved then
 						rarity = resolved
@@ -1966,7 +1986,7 @@ function Fn.getBalutToolInfo(tool)
 		for _, child in ipairs(tool:GetDescendants()) do
 			if child:IsA("StringValue") then
 				local cl = string.lower(child.Name)
-				if cl:find("rarity") or cl:find("tier") or cl:find("grade") or Data.BALUT_RARITY_BY_LOWER[string.lower(child.Value)] then
+				if cl:find("rarity") or cl:find("tier") or (cl:find("grade") and not cl:find("upgrade")) or Data.BALUT_RARITY_BY_LOWER[string.lower(child.Value)] then
 					local resolved = resolveRarityLabel(child.Value)
 					if resolved then
 						rarity = resolved
@@ -2033,6 +2053,7 @@ function Fn.getBalutToolInfo(tool)
 		attrName = rawAttrName,
 		attrRarity = rawAttrRarity,
 		info = resultInfo,
+		at = os.clock(),
 	}
 	return resultInfo
 end
@@ -2289,7 +2310,7 @@ function Fn.findNightVendorRoot()
 	if not Fn.isNightActive() then
 		return nil, nil
 	end
-	if (now - _nightVendorCache.missAt) < 1.5 then
+	if (now - _nightVendorCache.missAt) < 5.0 then
 		return nil, nil
 	end
 	local rawPrompt = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "PROMPT_NAME")
@@ -2384,7 +2405,7 @@ local function interpretVendorBuyResult(ok, res, msg, cashBefore, cashAfter)
 	end
 
 	if lowerMsg ~= "" then
-		if lowerMsg:find("sold") or lowerMsg:find("stock") or lowerMsg:find("out of") or lowerMsg:find("limit") or lowerMsg:find("owned") or lowerMsg:find("already") or lowerMsg:find("max") or lowerMsg:find("none") then
+		if lowerMsg:find("sold out") or lowerMsg:find("out of stock") or lowerMsg:find("no stock") or lowerMsg:find("already own") or lowerMsg:find("already bought") or lowerMsg:find("stock left") or lowerMsg:find("0 left") then
 			return "sold_out"
 		end
 		if lowerMsg:find("cash") or lowerMsg:find("money") or lowerMsg:find("afford") or lowerMsg:find("enough") or lowerMsg:find("fund") or lowerMsg:find("coin") or lowerMsg:find("broke") then
@@ -2467,17 +2488,22 @@ local function extractVendorEntryData(key, entry)
 		end
 	end
 
+	local hasStockInfo = false
 	local avail
 	if soldOutFlag then
+		hasStockInfo = true
 		avail = 0
 	elseif typeof(remaining) == "number" then
+		hasStockInfo = true
 		avail = math.max(0, math.floor(remaining))
 	elseif typeof(maxStock) == "number" and typeof(serverBought) == "number" then
+		hasStockInfo = true
 		avail = math.max(0, math.floor(maxStock - serverBought))
 	elseif typeof(State.vendorInitialStock[itemKey]) == "number" then
+		hasStockInfo = true
 		avail = math.max(0, math.floor(State.vendorInitialStock[itemKey] - (State.vendorPurchasedCounts[itemKey] or 0)))
 	else
-		avail = 1
+		avail = 10
 	end
 
 	return {
@@ -2489,6 +2515,7 @@ local function extractVendorEntryData(key, entry)
 		price = if typeof(mergedFood.Price) == "number" then mergedFood.Price else 0,
 		rank = Fn.getBalutRarityRank(mergedFood.Rarity),
 		avail = avail,
+		hasStock = hasStockInfo,
 	}
 end
 
@@ -2564,10 +2591,6 @@ end
 
 function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
 	local deadline = os.clock() + (maxTime or 25)
-	local lastCheckTime = os.clock()
-	local lastPos = nil
-	local strafeSign = 1
-
 	while os.clock() < deadline do
 		if not isAlive() or not State.autoPresentEnabled then
 			break
@@ -2583,46 +2606,16 @@ function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
 			break
 		end
 
-		local goal = targetPart.Position
-		local flatDelta = (goal - root.Position) * Vector3.new(1, 0, 1)
-		local dist = flatDelta.Magnitude
-
-		if dist <= stopRange then
-			humanoid:MoveTo(root.Position)
+		local goal = Vector3.new(targetPart.Position.X, root.Position.Y, targetPart.Position.Z)
+		Fn.updateStatusReadout("Auto Present")
+		if Fn.stepWalkTo(goal, stopRange, "Santa", 95) then
+			Fn.stopWalk("Santa")
 			return true
 		end
-
-		if not lastPos then
-			lastPos = root.Position
-		end
-
-		if os.clock() - lastCheckTime >= 0.65 then
-			local moved = ((root.Position - lastPos) * Vector3.new(1, 0, 1)).Magnitude
-			lastPos = root.Position
-			lastCheckTime = os.clock()
-			if moved < 1.2 then
-				humanoid.Jump = true
-				local side = Vector3.new(-flatDelta.Z, 0, flatDelta.X)
-				if side.Magnitude > 0.01 then
-					side = side.Unit * (4 * strafeSign)
-					strafeSign = -strafeSign
-					humanoid:MoveTo(root.Position + side)
-					task.wait(0.18)
-				end
-			end
-		end
-
-		humanoid:MoveTo(goal)
-		Fn.updateStatusReadout("Auto Present")
 		task.wait(0.1)
 	end
 
-	local character = LocalPlayer.Character
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if root and humanoid then
-		humanoid:MoveTo(root.Position)
-	end
+	Fn.stopWalk("Santa")
 	return false
 end
 
@@ -2684,6 +2677,12 @@ function Fn.collectChristmasWorldTargets()
 	local collected = 0
 
 	pcall(function()
+		if Fn.getThrowPhase() ~= "Idle" then
+			Fn.triggerThrowGuiAction(true)
+			task.wait(0.2)
+		end
+		Fn.stopWalk("BalutRain")
+
 		if OnPullUpBar and OnPullUpBar.Value and Mod.StopTraining then
 			Mod.StopTraining:FireServer()
 			task.wait(0.45)
@@ -2822,7 +2821,7 @@ function Fn.startSantaWatcher()
 end
 
 local ActiveUlanDrops = {}
-local HookedUlanRemotes = {}
+local HookedUlanRemotes = setmetatable({}, { __mode = "k" })
 local ULAN_TIER_PRIORITY = {
 	Bahaghari = 1,
 	Regalo = 2,
@@ -2949,6 +2948,15 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
+	if State.christmasBusy then
+		Fn.stopWalk("BalutRain")
+		return 0
+	end
+	if Fn.getThrowPhase() ~= "Idle" then
+		Fn.triggerThrowGuiAction(true)
+		return 0
+	end
+
 	Fn.setupUlanListeners()
 
 	if not isUlanEventRunning() then
@@ -3033,7 +3041,10 @@ function Fn.catchUlanDrops()
 			if clk - (drop.lastAsk or 0) >= 0.25 then
 				drop.lastAsk = clk
 				drop.askCount = (drop.askCount or 0) + 1
-				Fn.invokeRemoteByName(rem.catch, drop.rawId)
+				local dropId = drop.rawId
+				task.spawn(function()
+					Fn.invokeRemoteByName(rem.catch, dropId)
+				end)
 				caught += 1
 				if drop.askCount >= 4 then
 					ActiveUlanDrops[k] = nil
@@ -3127,13 +3138,13 @@ function Fn.installGameHooks()
 						return Mod.origWaitForPress(...)
 					end
 				end
-				if State.skipThrowEnabled then
-					task.wait()
-					return true
-				end
 				local phase = Fn.getThrowPhase()
 				if phase ~= "Idle" or (heldTool and Fn.isBalutToolAllowed(heldTool)) then
-					task.wait(0.04)
+					if State.skipThrowEnabled then
+						task.wait()
+					else
+						task.wait(0.04)
+					end
 					return true
 				end
 			end
@@ -3529,18 +3540,10 @@ local function syncGameData()
 		}
 
 		for _, item in ipairs(asyncTargets) do
-			local inst = configsFolder:FindFirstChild(item.name)
-			if inst and inst:IsA("ModuleScript") then
-				task.spawn(function()
-					local ok, res = pcall(dynRequire, inst)
-					if ok and typeof(res) == "table" then
-						Mod[item.key] = res
-						pcall(parseConfigTable, item.name, res)
-						refreshDropdownOptions()
-						Fn.syncSkipSetting()
+			local ok, res = pcall(dynRequire, inst)
+					if not isAlive() then
+						return
 					end
-				end)
-			end
 		end
 	end
 
@@ -3549,7 +3552,7 @@ local function syncGameData()
 	task.spawn(function()
 		local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts") or LocalPlayer:WaitForChild("PlayerScripts", 5)
 		local clientFolder = playerScripts and (playerScripts:FindFirstChild("Client") or playerScripts:WaitForChild("Client", 5))
-		if not clientFolder then
+		if not isAlive() or not clientFolder then
 			return
 		end
 
@@ -3604,6 +3607,7 @@ local function syncGameData()
 					local ok, res = pcall(dynRequire, skipMod)
 					if ok and typeof(res) == "table" then
 						Mod.SkipSetting = res
+						State.appliedSkipActive = nil
 						Fn.installGameHooks()
 						Fn.syncSkipSetting()
 					end
@@ -3679,9 +3683,9 @@ local function cleanup()
 			writeHookField(Mod.SkipSetting, "Scale", Mod.origSkipScale)
 		end
 		local setFn = safeGetFn(Mod.SkipSetting, "SetEnabled")
-		if setFn then
+		if setFn and State.savedSkipSetting ~= nil then
 			pcall(function()
-				setFn(State.savedSkipSetting == true)
+				setFn(State.savedSkipSetting)
 			end)
 		end
 	end
@@ -3881,6 +3885,8 @@ do
 			if enabled then
 				Fn.ensureButtonHooked()
 				Fn.tryClickX2()
+			else
+				Fn.stopWalk("Bench")
 			end
 			Fn.updateStatusReadout(if enabled then "Auto Bench" else "Idle")
 		end,
@@ -3943,6 +3949,7 @@ do
 					State.vendorNightDone = false
 					State.vendorRetryAfter = 0
 					State.vendorWaitCashTarget = math.huge
+					table.clear(State.vendorFailCounts)
 				end
 			end
 		end,
@@ -3957,7 +3964,7 @@ do
 		Callback = function(enabled)
 			State.autoPresentEnabled = enabled
 			if not enabled then
-				State.christmasBusy = false
+				Fn.stopWalk("Santa")
 			end
 		end,
 	})
@@ -4093,13 +4100,17 @@ do
 	end)
 
 	task.defer(function()
-		if not isAlive() then
-			return
+		if State.fullAfkEnabled then
+			State.antiAfkEnabled = true
+			pcall(function()
+				if UI.controls.antiAfkToggle and typeof(UI.controls.antiAfkToggle.Set) == "function" then
+					UI.controls.antiAfkToggle:Set(true)
+				end
+			end)
 		end
 		pcall(function()
 			Rayfield:LoadConfiguration()
 		end)
-		State.configLoaded = true
 		Fn.enforceBenchShiftUnlock()
 		Fn.enforceAllowedEquippedBalut()
 		Fn.syncSkipSetting()
@@ -4129,6 +4140,8 @@ task.spawn(function()
 			Fn.claimAfkPlaytimeRewards()
 
 			if Fn.hasActivePriorityOverride() then
+				State.afkPhase = "Paused"
+				State.afkPhaseEnd = 0
 				task.wait(0.4)
 				continue
 			end
@@ -4145,8 +4158,10 @@ task.spawn(function()
 			State.afkPhaseEnd = phaseStart + phaseDur
 			Fn.updateStatusReadout("Full AFK: " .. currentPhase)
 
+			local interrupted = false
 			while isAlive() and State.fullAfkEnabled and (os.clock() - phaseStart) < phaseDur do
 				if Fn.hasActivePriorityOverride() then
+					interrupted = true
 					break
 				end
 				if currentPhase == "Throw" and Fn.pickBestBalutTool() == nil then
@@ -4158,6 +4173,11 @@ task.spawn(function()
 			end
 
 			if isAlive() and State.fullAfkEnabled then
+				if interrupted then
+					State.afkPhase = "Paused"
+					State.afkPhaseEnd = 0
+					continue
+				end
 				if currentPhase == "Throw" and Fn.getThrowPhase() ~= "Idle" then
 					local waitUntil = os.clock() + 3.5
 					while isAlive() and State.fullAfkEnabled and Fn.getThrowPhase() ~= "Idle" and os.clock() < waitUntil do
@@ -4180,9 +4200,30 @@ task.spawn(function()
 			Timers.equipBest = os.clock()
 			Fn.fireEquipBestPets()
 		end
-		if State.autoBenchEnabled or Fn.isBenchWorkActive() then
-			Fn.ensureButtonHooked()
-			Fn.tryClickX2()
+		if Fn.isBenchWorkActive() then
+			if OnPullUpBar.Value then
+				Fn.stopWalk("Bench")
+				Fn.ensureButtonHooked()
+				Fn.tryClickX2()
+			elseif not Fn.hasActivePriorityOverride() then
+				local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
+				local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+				if not buyBlocking and not throwBlocking then
+					local benchPos = Fn.getBenchTargetPosition()
+					if benchPos then
+						Fn.updateStatusReadout(if State.fullAfkEnabled then "Full AFK: Bench" else "Auto Bench")
+						Fn.stepWalkTo(benchPos, 4, "Bench", 50)
+					else
+						Fn.stopWalk("Bench")
+					end
+				else
+					Fn.stopWalk("Bench")
+				end
+			else
+				Fn.stopWalk("Bench")
+			end
+		else
+			Fn.stopWalk("Bench")
 		end
 		Fn.updateStatusReadout()
 		task.wait(0.35)
@@ -4374,8 +4415,17 @@ task.spawn(function()
 			continue
 		end
 
-		if Fn.isBuyBalutsWorkActive() and not Fn.isThrowWorkActive() then
-			if OnPullUpBar.Value then
+		local allowBuy = Fn.isBuyBalutsWorkActive() and (if State.fullAfkEnabled then not Fn.isThrowWorkActive() else (not Fn.isThrowWorkActive() or Fn.pickBestBalutTool() == nil))
+		if allowBuy then
+			local character = LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			local stationPos = Fn.getRollStationPosition()
+
+			if not (humanoid and root and humanoid.Health > 0 and stationPos) then
+				Fn.stopWalk("Roll")
+				task.wait(0.35)
+			elseif OnPullUpBar.Value then
 				if Mod.StopTraining then
 					pcall(function()
 						Mod.StopTraining:FireServer()
@@ -4383,14 +4433,7 @@ task.spawn(function()
 				end
 				task.wait(0.4)
 			else
-				local character = LocalPlayer.Character
-				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-				local root = character and character:FindFirstChild("HumanoidRootPart")
-				local stationPos = Fn.getRollStationPosition()
-
-				if not (humanoid and root and humanoid.Health > 0 and stationPos) then
-					task.wait(0.35)
-				elseif (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
+				if (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
 					Fn.updateStatusReadout("Walking to Buy")
 					Fn.stepWalkTo(stationPos, Data.ROLL_STATION_RANGE, "Roll", 55)
 					task.wait(0.18)
@@ -4450,7 +4493,7 @@ task.spawn(function()
 	while isAlive() do
 		handleNightStateTransition()
 
-		if State.autoNightVendorEnabled and Fn.isNightActive() and not State.christmasBusy then
+		if State.autoNightVendorEnabled and Fn.isNightActive() and not State.christmasBusy and not Fn.isUlanActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
@@ -4460,7 +4503,7 @@ task.spawn(function()
 
 			local now = os.clock()
 			local currentCash = Fn.getCash()
-			if now < State.vendorRetryAfter and currentCash < State.vendorWaitCashTarget then
+			if now < State.vendorRetryAfter and (State.vendorWaitCashTarget == math.huge or currentCash < State.vendorWaitCashTarget) then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
 				task.wait(0.45)
@@ -4546,6 +4589,7 @@ task.spawn(function()
 							local unaffordableMatching = 0
 							local minUnaffordablePrice = math.huge
 							local boughtAny = false
+							local hadFailedItems = false
 
 							local function inspectEntry(k, entry)
 								local parsed = extractVendorEntryData(k, entry)
@@ -4556,6 +4600,7 @@ task.spawn(function()
 									return
 								end
 								if (State.vendorFailCounts[parsed.itemKey] or 0) >= 2 then
+									hadFailedItems = true
 									return
 								end
 								if parsed.avail <= 0 then
@@ -4587,7 +4632,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy then
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy or Fn.isUlanActive() then
 									break
 								end
 
@@ -4603,7 +4648,7 @@ task.spawn(function()
 
 								local left = item.avail
 								local attempts = 0
-								local maxAttempts = math.min(left, 25)
+								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
 									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy then
 										break
@@ -4617,9 +4662,10 @@ task.spawn(function()
 										break
 									end
 
+									local canUseKey = typeof(item.key) == "number" or (typeof(item.key) == "string" and item.key ~= "" and item.key ~= item.name and item.key ~= item.rawId)
 									local argMode = State.vendorBuyArgModes[item.itemKey] or "name"
 									local buyArg
-									if argMode == "key" and typeof(item.key) == "number" then
+									if argMode == "key" and canUseKey then
 										buyArg = item.key
 									elseif argMode == "id" and item.rawId ~= nil then
 										buyArg = item.rawId
@@ -4637,7 +4683,7 @@ task.spawn(function()
 											State.vendorBuyArgModes[item.itemKey] = "id"
 											attempts += 1
 											continue
-										elseif argMode ~= "key" and typeof(item.key) == "number" then
+										elseif argMode ~= "key" and canUseKey then
 											State.vendorBuyArgModes[item.itemKey] = "key"
 											attempts += 1
 											continue
@@ -4651,7 +4697,7 @@ task.spawn(function()
 										left -= 1
 										State.vendorPurchasedCounts[item.itemKey] = (State.vendorPurchasedCounts[item.itemKey] or 0) + 1
 										State.vendorFailCounts[item.itemKey] = 0
-										if left <= 0 then
+										if item.hasStock and left <= 0 then
 											State.vendorSoldOutItems[item.name] = true
 											State.vendorSoldOutItems[item.itemKey] = true
 										end
@@ -4681,19 +4727,19 @@ task.spawn(function()
 								State.vendorWaitCashTarget = math.huge
 								Timers.nightVendorCheck = os.clock() - 0.65
 								State.vendorBusy = true
-							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 then
+							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 and not hadFailedItems then
 								State.vendorNightDone = true
 								State.vendorWaitCashTarget = math.huge
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							elseif unaffordableMatching > 0 and unboughtMatchingRemaining == 0 then
 								State.vendorWaitCashTarget = minUnaffordablePrice
-								State.vendorRetryAfter = os.clock() + 4.0
+								State.vendorRetryAfter = os.clock() + 30.0
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							else
 								State.vendorWaitCashTarget = math.huge
-								State.vendorRetryAfter = os.clock() + 2.5
+								State.vendorRetryAfter = os.clock() + (if hadFailedItems then 10.0 else 2.5)
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							end
@@ -4723,15 +4769,9 @@ end)
 
 task.spawn(function()
 	while isAlive() do
-		if State.autoPresentEnabled and not State.christmasBusy and os.clock() - Timers.santaWorld >= 1.25 then
-			Timers.santaWorld = os.clock()
-			pcall(Fn.collectChristmasWorldTargets)
-		end
-
 		if State.autoBalutRainEnabled then
 			pcall(Fn.catchUlanDrops)
 		end
-
 		task.wait(0.4)
 	end
 end)
