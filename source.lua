@@ -564,9 +564,10 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 							recordFoodMetadata(altVal, rStr, score, fprice, false)
 						end
 					end
-				else
-					extractFoodEntriesFromTable(entry, depth + 1, seen)
 				end
+			else
+				extractFoodEntriesFromTable(entry, depth + 1, seen)
+			end
 		end
 	end
 end
@@ -1638,7 +1639,6 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 	end
 	local minRank = Fn.getBalutRarityRank(State.buyMinRarity)
 	local foodRank = Fn.getBalutRarityRank(resolvedRarity)
-	return foodRank >= minRank
 	return foodRank >= minRank
 end
 
@@ -3540,10 +3540,18 @@ local function syncGameData()
 		}
 
 		for _, item in ipairs(asyncTargets) do
-			local ok, res = pcall(dynRequire, inst)
+			local inst = configsFolder:FindFirstChild(item.name, true)
+			if inst and inst:IsA("ModuleScript") then
+				task.spawn(function()
+					local ok, res = pcall(dynRequire, inst)
 					if not isAlive() then
 						return
 					end
+					if ok and typeof(res) == "table" then
+						Mod[item.key] = res
+					end
+				end)
+			end
 		end
 	end
 
