@@ -3578,23 +3578,27 @@ function Fn.installGameHooks()
 						end)
 					end
 					task.wait(0.05)
-					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") ~= "Reveal" then
+					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
 						return nil
 					end
-					if isAlive()
-						and Fn.isThrowWorkActive()
-						and not Fn.hasActivePriorityOverride()
-						and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
-						and Fn.pickBestBalutTool() ~= nil then
+					local work = Fn.isThrowWorkActive()
+					local prio = Fn.hasActivePriorityOverride()
+					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+					local hasTool = Fn.pickBestBalutTool() ~= nil
+					if isAlive() and work and not prio and afkOk and hasTool then
 						Timers.lastAgainAt = os.clock()
 						resetThrowRearmState()
 						ThrowMeta.revealShownAt = 0
 						ThrowMeta.revealAgainTries = 0
 						return "again"
 					end
+					warn("[AutoThrow] PlayTree->back:", work, prio, afkOk, hasTool)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
+				end
+				if typeof(model) ~= "Instance" then
+					return nil
 				end
 				return Mod.origRevealPlayTree(result, model, foodName)
 			end) then
@@ -3622,20 +3626,21 @@ function Fn.installGameHooks()
 						end)
 					end
 					task.wait(0.05)
-					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") ~= "Reveal" then
+					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
 						return nil
 					end
-					if isAlive()
-						and Fn.isThrowWorkActive()
-						and not Fn.hasActivePriorityOverride()
-						and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
-						and Fn.pickBestBalutTool() ~= nil then
+					local work = Fn.isThrowWorkActive()
+					local prio = Fn.hasActivePriorityOverride()
+					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+					local hasTool = Fn.pickBestBalutTool() ~= nil
+					if isAlive() and work and not prio and afkOk and hasTool then
 						Timers.lastAgainAt = os.clock()
 						resetThrowRearmState()
 						ThrowMeta.revealShownAt = 0
 						ThrowMeta.revealAgainTries = 0
 						return "again"
 					end
+					warn("[AutoThrow] Play->back:", work, prio, afkOk, hasTool)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
@@ -3643,6 +3648,64 @@ function Fn.installGameHooks()
 				return Mod.origRevealPlay(result, foodModel, cframe, pos, foodName)
 			end) then
 				installedHooks.ThrowRevealController_Play = true
+			end
+		end
+	end
+
+	if typeof(Mod.ThrowRevealChoices) == "table" then
+		local nextFoodFn = safeGetFn(Mod.ThrowRevealChoices, "NextFood")
+		if nextFoodFn and not installedHooks.ThrowRevealChoices_NextFood then
+			if not Mod.origChoicesNextFood then
+				Mod.origChoicesNextFood = nextFoodFn
+			end
+			if writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFood)
+				if isAlive() and Fn.isThrowWorkActive() then
+					if Fn.hasActivePriorityOverride() or State.vendorBusy or (State.fullAfkEnabled and State.afkPhaseEnd <= os.clock()) then
+						return nil
+					end
+					local bestTool = Fn.pickBestBalutTool()
+					if typeof(bestTool) == "Instance" then
+						local nextName = bestTool:GetAttribute("FoodName")
+						if typeof(nextName) == "string" and nextName ~= "" then
+							return nextName
+						end
+					end
+					return nil
+				end
+				return Mod.origChoicesNextFood(currentFood)
+			end) then
+				installedHooks.ThrowRevealChoices_NextFood = true
+			end
+		end
+
+		local choicesWaitFn = safeGetFn(Mod.ThrowRevealChoices, "Wait")
+		if choicesWaitFn and not installedHooks.ThrowRevealChoices_Wait then
+			if not Mod.origChoicesWait then
+				Mod.origChoicesWait = choicesWaitFn
+			end
+			if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
+				if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+					local work = Fn.isThrowWorkActive()
+					local prio = Fn.hasActivePriorityOverride()
+					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+					local hasTool = Fn.pickBestBalutTool() ~= nil
+					if canThrowAgain and work and not prio and not State.vendorBusy and afkOk and hasTool then
+						Timers.lastAgainAt = os.clock()
+						resetThrowRearmState()
+						ThrowMeta.revealShownAt = 0
+						ThrowMeta.revealAgainTries = 0
+						task.wait(0.05)
+						return "again"
+					end
+					warn("[AutoThrow] Wait->back:", canThrowAgain, work, prio, State.vendorBusy, afkOk, hasTool)
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					task.wait(0.05)
+					return "back"
+				end
+				return Mod.origChoicesWait(canThrowAgain)
+			end) then
+				installedHooks.ThrowRevealChoices_Wait = true
 			end
 		end
 	end
@@ -3664,8 +3727,11 @@ function Fn.installGameHooks()
 					pcall(stopFn)
 				end
 				local foodModel = select(2, ...)
-				if installedHooks.ThrowRevealController_PlayTree and typeof(foodModel) == "Instance" and foodModel.Parent then
-					return foodModel
+				if installedHooks.ThrowRevealController_PlayTree then
+					if foodModel ~= nil then
+						return foodModel
+					end
+					return true
 				end
 				if typeof(foodModel) == "Instance" then
 					pcall(function()
@@ -3992,6 +4058,7 @@ local function syncGameData()
 				{ key = "ThrowPadOverride", name = "ThrowPadOverride" },
 				{ key = "ThrowAimController", name = "ThrowAimController" },
 				{ key = "ThrowRevealController", name = "ThrowRevealController" },
+				{ key = "ThrowRevealChoices", name = "ThrowRevealChoices" },
 				{ key = "BalutHatch", name = "BalutHatch" },
 				{ key = "HatchFx", name = "HatchFx" },
 			}
@@ -4113,6 +4180,14 @@ local function cleanup()
 		end
 		if Mod.origRevealPlay then
 			writeHookField(Mod.ThrowRevealController, "Play", Mod.origRevealPlay)
+		end
+	end
+	if typeof(Mod.ThrowRevealChoices) == "table" then
+		if Mod.origChoicesNextFood then
+			writeHookField(Mod.ThrowRevealChoices, "NextFood", Mod.origChoicesNextFood)
+		end
+		if Mod.origChoicesWait then
+			writeHookField(Mod.ThrowRevealChoices, "Wait", Mod.origChoicesWait)
 		end
 	end
 	table.clear(ThrowPadOverrides)
@@ -4504,10 +4579,10 @@ do
 						ThrowMeta.lastAimPress = nowClk
 						pcall(function()
 							local vim = game:GetService("VirtualInputManager")
-							vim:SendKeyEvent(true, Enum.KeyCode.ButtonA, false, game)
+							vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
 							task.delay(0.02, function()
 								pcall(function()
-									vim:SendKeyEvent(false, Enum.KeyCode.ButtonA, false, game)
+									vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
 								end)
 							end)
 						end)
