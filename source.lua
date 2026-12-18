@@ -3346,6 +3346,7 @@ function Fn.installGameHooks()
 		end
 		if writeHookField(Mod.ThrowInput, "WaitForPress", function(...)
 			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
+				Timers.lastThrowCdAt = os.clock()
 				local character = LocalPlayer.Character
 				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
 				if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
@@ -3495,6 +3496,36 @@ function Fn.installGameHooks()
 		end
 	end
 
+	Fn.waitThrowCooldown = function(requireCanAgain, canThrowAgain)
+		local cd = (typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)) or 3
+		if cd < 0 then
+			cd = 3
+		end
+		cd = cd + 0.3
+		local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0)
+		local now = os.clock()
+		if lastStamp <= 0 or (now - lastStamp) > 15 then
+			lastStamp = now
+			Timers.lastThrowCdAt = now
+		end
+		local deadline = lastStamp + cd
+		while isAlive() do
+			local t = os.clock()
+			local work = Fn.isThrowWorkActive()
+			local prio = Fn.hasInThrowOverride()
+			local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > t
+			local hasTool = Fn.pickBestBalutTool() ~= nil
+			if not (work and not prio and afkOk and hasTool and (not requireCanAgain or canThrowAgain ~= false)) then
+				return false
+			end
+			if t >= deadline then
+				return true
+			end
+			task.wait(math.min(0.1, deadline - t))
+		end
+		return false
+	end
+
 	if typeof(Mod.ThrowRevealChoices) == "table" then
 		if not installedHooks.ThrowRevealChoices_Wait then
 			local revealWaitFn = safeGetFn(Mod.ThrowRevealChoices, "Wait")
@@ -3514,11 +3545,15 @@ function Fn.installGameHooks()
 						local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
 						local hasTool = Fn.pickBestBalutTool() ~= nil
 						if work and not prio and afkOk and canThrowAgain ~= false and hasTool then
-							Timers.lastAgainAt = os.clock()
-							resetThrowRearmState()
-							ThrowMeta.revealShownAt = 0
-							ThrowMeta.revealAgainTries = 0
-							return "again"
+							if Fn.waitThrowCooldown(true, canThrowAgain) then
+								local stamp = os.clock()
+								Timers.lastAgainAt = stamp
+								Timers.lastThrowCdAt = stamp
+								resetThrowRearmState()
+								ThrowMeta.revealShownAt = 0
+								ThrowMeta.revealAgainTries = 0
+								return "again"
+							end
 						end
 						if work then
 							warn("[AutoThrow] Wait->back:", canThrowAgain, work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
@@ -3601,11 +3636,15 @@ function Fn.installGameHooks()
 					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
-						Timers.lastAgainAt = os.clock()
-						resetThrowRearmState()
-						ThrowMeta.revealShownAt = 0
-						ThrowMeta.revealAgainTries = 0
-						return "again"
+						if Fn.waitThrowCooldown(false, true) then
+							local stamp = os.clock()
+							Timers.lastAgainAt = stamp
+							Timers.lastThrowCdAt = stamp
+							resetThrowRearmState()
+							ThrowMeta.revealShownAt = 0
+							ThrowMeta.revealAgainTries = 0
+							return "again"
+						end
 					end
 					warn("[AutoThrow] PlayTree->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
@@ -3649,11 +3688,15 @@ function Fn.installGameHooks()
 					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
-						Timers.lastAgainAt = os.clock()
-						resetThrowRearmState()
-						ThrowMeta.revealShownAt = 0
-						ThrowMeta.revealAgainTries = 0
-						return "again"
+						if Fn.waitThrowCooldown(false, true) then
+							local stamp = os.clock()
+							Timers.lastAgainAt = stamp
+							Timers.lastThrowCdAt = stamp
+							resetThrowRearmState()
+							ThrowMeta.revealShownAt = 0
+							ThrowMeta.revealAgainTries = 0
+							return "again"
+						end
 					end
 					warn("[AutoThrow] Play->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
