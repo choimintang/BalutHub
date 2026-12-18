@@ -1041,16 +1041,16 @@ function Fn.ensureThrowGuiHooked()
 end
 
 function Fn.isEventThrowLocked()
-	local throwLocked = LocalPlayer:GetAttribute("ThrowLocked")
-	if throwLocked ~= nil and throwLocked ~= false then
-		return true
-	end
 	local eventWorld = LocalPlayer:GetAttribute("EventWorld")
 	if eventWorld ~= nil and eventWorld ~= false and eventWorld ~= "" then
 		return true
 	end
 	local belenCarry = LocalPlayer:GetAttribute("BelenCarry")
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
+		return true
+	end
+	local throwLocked = LocalPlayer:GetAttribute("ThrowLocked")
+	if throwLocked ~= nil and throwLocked ~= false and Fn.getThrowPhase() == "Idle" then
 		return true
 	end
 	return false
@@ -1075,8 +1075,20 @@ function Fn.isThrowPadHijacked()
 	return false
 end
 
+function Fn.hasInThrowOverride()
+	local eventWorld = LocalPlayer:GetAttribute("EventWorld")
+	if eventWorld ~= nil and eventWorld ~= false and eventWorld ~= "" then
+		return true
+	end
+	local belenCarry = LocalPlayer:GetAttribute("BelenCarry")
+	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
+		return true
+	end
+	return State.christmasBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
+end
+
 function Fn.hasActivePriorityOverride()
-	return State.christmasBusy or Fn.isUlanActive() or Fn.isEventThrowLocked() or (Fn.isNightVendorActive() and State.vendorBusy)
+	return Fn.hasInThrowOverride() or Fn.isEventThrowLocked()
 end
 
 function Fn.getBalutRarityRank(rarityName)
@@ -2048,7 +2060,7 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 
 	local canChainAgain = (not forceGoBack)
 		and Fn.isThrowWorkActive()
-		and not Fn.hasActivePriorityOverride()
+		and not Fn.hasInThrowOverride()
 		and (not State.fullAfkEnabled or State.afkPhaseEnd > now)
 		and (Fn.pickBestBalutTool() ~= nil)
 
@@ -3333,7 +3345,7 @@ function Fn.installGameHooks()
 			Mod.origWaitForPress = waitForPressFn
 		end
 		if writeHookField(Mod.ThrowInput, "WaitForPress", function(...)
-			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
+			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
 				local character = LocalPlayer.Character
 				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
 				if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
@@ -3474,7 +3486,7 @@ function Fn.installGameHooks()
 			Mod.origSectionAt = sectionAtFn
 		end
 		if writeHookField(Mod.ThrowTimingBar, "SectionAt", function(progress)
-			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
+			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
 				return Data.PERFECT_SECTION
 			end
 			return Mod.origSectionAt(progress)
@@ -3497,18 +3509,21 @@ function Fn.installGameHooks()
 						else
 							task.wait()
 						end
-						if Fn.isThrowWorkActive()
-							and not Fn.hasActivePriorityOverride()
-							and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
-							and canThrowAgain ~= false
-							and Fn.pickBestBalutTool() ~= nil then
+						local work = Fn.isThrowWorkActive()
+						local prio = Fn.hasInThrowOverride()
+						local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+						local hasTool = Fn.pickBestBalutTool() ~= nil
+						if work and not prio and afkOk and canThrowAgain ~= false and hasTool then
 							Timers.lastAgainAt = os.clock()
 							resetThrowRearmState()
 							ThrowMeta.revealShownAt = 0
 							ThrowMeta.revealAgainTries = 0
 							return "again"
 						end
-						if State.autoGoBackEnabled or Fn.isThrowWorkActive() or State.vendorBusy then
+						if work then
+							warn("[AutoThrow] Wait->back:", canThrowAgain, work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
+						end
+						if State.autoGoBackEnabled or work or State.vendorBusy then
 							ThrowMeta.revealShownAt = 0
 							ThrowMeta.revealAgainTries = 0
 							return "back"
@@ -3527,7 +3542,7 @@ function Fn.installGameHooks()
 					Mod.origNextFood = nextFoodFn
 				end
 				if writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFoodName)
-					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()) then
+					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()) then
 						local bestTool, bestInfo = Fn.pickBestBalutTool()
 						if bestTool and bestInfo then
 							return bestInfo.name
@@ -3582,7 +3597,7 @@ function Fn.installGameHooks()
 						return nil
 					end
 					local work = Fn.isThrowWorkActive()
-					local prio = Fn.hasActivePriorityOverride()
+					local prio = Fn.hasInThrowOverride()
 					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
@@ -3592,7 +3607,7 @@ function Fn.installGameHooks()
 						ThrowMeta.revealAgainTries = 0
 						return "again"
 					end
-					warn("[AutoThrow] PlayTree->back:", work, prio, afkOk, hasTool)
+					warn("[AutoThrow] PlayTree->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
@@ -3630,7 +3645,7 @@ function Fn.installGameHooks()
 						return nil
 					end
 					local work = Fn.isThrowWorkActive()
-					local prio = Fn.hasActivePriorityOverride()
+					local prio = Fn.hasInThrowOverride()
 					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
@@ -3640,7 +3655,7 @@ function Fn.installGameHooks()
 						ThrowMeta.revealAgainTries = 0
 						return "again"
 					end
-					warn("[AutoThrow] Play->back:", work, prio, afkOk, hasTool)
+					warn("[AutoThrow] Play->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
@@ -3648,64 +3663,6 @@ function Fn.installGameHooks()
 				return Mod.origRevealPlay(result, foodModel, cframe, pos, foodName)
 			end) then
 				installedHooks.ThrowRevealController_Play = true
-			end
-		end
-	end
-
-	if typeof(Mod.ThrowRevealChoices) == "table" then
-		local nextFoodFn = safeGetFn(Mod.ThrowRevealChoices, "NextFood")
-		if nextFoodFn and not installedHooks.ThrowRevealChoices_NextFood then
-			if not Mod.origChoicesNextFood then
-				Mod.origChoicesNextFood = nextFoodFn
-			end
-			if writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFood)
-				if isAlive() and Fn.isThrowWorkActive() then
-					if Fn.hasActivePriorityOverride() or State.vendorBusy or (State.fullAfkEnabled and State.afkPhaseEnd <= os.clock()) then
-						return nil
-					end
-					local bestTool = Fn.pickBestBalutTool()
-					if typeof(bestTool) == "Instance" then
-						local nextName = bestTool:GetAttribute("FoodName")
-						if typeof(nextName) == "string" and nextName ~= "" then
-							return nextName
-						end
-					end
-					return nil
-				end
-				return Mod.origChoicesNextFood(currentFood)
-			end) then
-				installedHooks.ThrowRevealChoices_NextFood = true
-			end
-		end
-
-		local choicesWaitFn = safeGetFn(Mod.ThrowRevealChoices, "Wait")
-		if choicesWaitFn and not installedHooks.ThrowRevealChoices_Wait then
-			if not Mod.origChoicesWait then
-				Mod.origChoicesWait = choicesWaitFn
-			end
-			if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
-				if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
-					local work = Fn.isThrowWorkActive()
-					local prio = Fn.hasActivePriorityOverride()
-					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
-					local hasTool = Fn.pickBestBalutTool() ~= nil
-					if canThrowAgain and work and not prio and not State.vendorBusy and afkOk and hasTool then
-						Timers.lastAgainAt = os.clock()
-						resetThrowRearmState()
-						ThrowMeta.revealShownAt = 0
-						ThrowMeta.revealAgainTries = 0
-						task.wait(0.05)
-						return "again"
-					end
-					warn("[AutoThrow] Wait->back:", canThrowAgain, work, prio, State.vendorBusy, afkOk, hasTool)
-					ThrowMeta.revealShownAt = 0
-					ThrowMeta.revealAgainTries = 0
-					task.wait(0.05)
-					return "back"
-				end
-				return Mod.origChoicesWait(canThrowAgain)
-			end) then
-				installedHooks.ThrowRevealChoices_Wait = true
 			end
 		end
 	end
@@ -4058,7 +4015,6 @@ local function syncGameData()
 				{ key = "ThrowPadOverride", name = "ThrowPadOverride" },
 				{ key = "ThrowAimController", name = "ThrowAimController" },
 				{ key = "ThrowRevealController", name = "ThrowRevealController" },
-				{ key = "ThrowRevealChoices", name = "ThrowRevealChoices" },
 				{ key = "BalutHatch", name = "BalutHatch" },
 				{ key = "HatchFx", name = "HatchFx" },
 			}
@@ -4182,14 +4138,7 @@ local function cleanup()
 			writeHookField(Mod.ThrowRevealController, "Play", Mod.origRevealPlay)
 		end
 	end
-	if typeof(Mod.ThrowRevealChoices) == "table" then
-		if Mod.origChoicesNextFood then
-			writeHookField(Mod.ThrowRevealChoices, "NextFood", Mod.origChoicesNextFood)
-		end
-		if Mod.origChoicesWait then
-			writeHookField(Mod.ThrowRevealChoices, "Wait", Mod.origChoicesWait)
-		end
-	end
+
 	table.clear(ThrowPadOverrides)
 	table.clear(installedHooks)
 	if typeof(Mod.SkipSetting) == "table" then
@@ -4565,7 +4514,7 @@ do
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
 		end
-		if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
+		if Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
 			local nowClk = os.clock()
 			if nowClk - (ThrowMeta.lastAimPress or 0) >= 0.35 then
 				local okBound, boundInfo = pcall(function()
