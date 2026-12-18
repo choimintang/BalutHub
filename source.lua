@@ -285,11 +285,10 @@ local BALUT_CANONICAL_RARITIES = {
 	"Epic",
 	"Legendary",
 	"Mythic",
+	"Divine",
 	"Cosmic",
 	"Secret",
 	"Eternal",
-	"Admin",
-	"Event",
 	"Limited",
 }
 
@@ -616,7 +615,9 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 				local rStr = resolveRarityLabel(rawRarity)
 				if rStr then
 					local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
-					local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
+					local powerNum = if typeof(fpower) == "number" then fpower else 0
+					local oddsNum = if typeof(fodds) == "number" then math.clamp(fodds, 0, 999999) else 0
+					local score = (rRank * 1000000000) + (powerNum * 1000000) + oddsNum
 					recordFoodMetadata(fname, rStr, score, fprice, false)
 					if typeof(key) == "string" and key ~= "" and key ~= fname then
 						recordFoodMetadata(key, rStr, score, fprice, false)
@@ -1942,13 +1943,7 @@ function Fn.accelerateActiveThrowTracks()
 	local phase = Fn.getThrowPhase()
 	if phase == "Idle" then
 		table.clear(SkipTrackSeenAt)
-		if typeof(Mod.HatchFx) == "table" then
-			writeHookField(Mod.HatchFx, "speed", 1)
-		end
 		return
-	end
-	if State.skipThrowEnabled and typeof(Mod.HatchFx) == "table" then
-		writeHookField(Mod.HatchFx, "speed", 100)
 	end
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -3349,15 +3344,12 @@ function Fn.installGameHooks()
 						return Mod.origWaitForPress(...)
 					end
 				end
-				local phase = Fn.getThrowPhase()
-				if phase ~= "Idle" or (heldTool and Fn.isBalutToolAllowed(heldTool)) then
-					if State.skipThrowEnabled then
-						task.wait()
-					else
-						task.wait(0.04)
-					end
-					return true
+				if State.skipThrowEnabled then
+					task.wait()
+				else
+					task.wait(0.04)
 				end
+				return true
 			end
 			return Mod.origWaitForPress(...)
 		end) then
@@ -3565,33 +3557,126 @@ function Fn.installGameHooks()
 		end
 	end
 
+	if typeof(Mod.ThrowRevealController) == "table" then
+		local playTreeFn = safeGetFn(Mod.ThrowRevealController, "PlayTree")
+		if playTreeFn and not installedHooks.ThrowRevealController_PlayTree then
+			if not Mod.origRevealPlayTree then
+				Mod.origRevealPlayTree = playTreeFn
+			end
+			if writeHookField(Mod.ThrowRevealController, "PlayTree", function(result, model, foodName)
+				if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+					if typeof(model) == "Instance" then
+						pcall(function()
+							if model.Parent then
+								model:Destroy()
+							end
+						end)
+					end
+					if typeof(Mod.ThrowState) == "table" then
+						pcall(function()
+							Mod.ThrowState.Phase = "Reveal"
+						end)
+					end
+					task.wait(0.05)
+					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") ~= "Reveal" then
+						return nil
+					end
+					if isAlive()
+						and Fn.isThrowWorkActive()
+						and not Fn.hasActivePriorityOverride()
+						and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
+						and Fn.pickBestBalutTool() ~= nil then
+						Timers.lastAgainAt = os.clock()
+						resetThrowRearmState()
+						ThrowMeta.revealShownAt = 0
+						ThrowMeta.revealAgainTries = 0
+						return "again"
+					end
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					return "back"
+				end
+				return Mod.origRevealPlayTree(result, model, foodName)
+			end) then
+				installedHooks.ThrowRevealController_PlayTree = true
+			end
+		end
+
+		local playRevealFn = safeGetFn(Mod.ThrowRevealController, "Play")
+		if playRevealFn and not installedHooks.ThrowRevealController_Play then
+			if not Mod.origRevealPlay then
+				Mod.origRevealPlay = playRevealFn
+			end
+			if writeHookField(Mod.ThrowRevealController, "Play", function(result, foodModel, cframe, pos, foodName)
+				if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+					if typeof(foodModel) == "Instance" then
+						pcall(function()
+							if foodModel.Parent then
+								foodModel:Destroy()
+							end
+						end)
+					end
+					if typeof(Mod.ThrowState) == "table" then
+						pcall(function()
+							Mod.ThrowState.Phase = "Reveal"
+						end)
+					end
+					task.wait(0.05)
+					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") ~= "Reveal" then
+						return nil
+					end
+					if isAlive()
+						and Fn.isThrowWorkActive()
+						and not Fn.hasActivePriorityOverride()
+						and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock())
+						and Fn.pickBestBalutTool() ~= nil then
+						Timers.lastAgainAt = os.clock()
+						resetThrowRearmState()
+						ThrowMeta.revealShownAt = 0
+						ThrowMeta.revealAgainTries = 0
+						return "again"
+					end
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					return "back"
+				end
+				return Mod.origRevealPlay(result, foodModel, cframe, pos, foodName)
+			end) then
+				installedHooks.ThrowRevealController_Play = true
+			end
+		end
+	end
+
 	local hatchPlayFn = typeof(Mod.BalutHatch) == "table" and safeGetFn(Mod.BalutHatch, "Play")
 	if hatchPlayFn and not installedHooks.BalutHatch_Play then
 		if not Mod.origBalutHatchPlay then
 			Mod.origBalutHatchPlay = hatchPlayFn
 		end
 		if writeHookField(Mod.BalutHatch, "Play", function(...)
-			if not (isAlive() and State.skipThrowEnabled) then
-				return Mod.origBalutHatchPlay(...)
-			end
-			local active = true
-			task.spawn(function()
-				while active and isAlive() and State.skipThrowEnabled do
-					if typeof(Mod.HatchFx) == "table" then
-						writeHookField(Mod.HatchFx, "speed", 100)
-					end
-					task.wait()
+			if isAlive() and State.skipThrowEnabled then
+				if typeof(Mod.ThrowState) == "table" then
+					pcall(function()
+						Mod.ThrowState.Phase = "Reveal"
+					end)
 				end
-			end)
-			local packed = table.pack(pcall(Mod.origBalutHatchPlay, ...))
-			active = false
-			if typeof(Mod.HatchFx) == "table" then
-				writeHookField(Mod.HatchFx, "speed", 1)
+				local stopFn = safeGetFn(Mod.BalutHatch, "Stop")
+				if stopFn then
+					pcall(stopFn)
+				end
+				local foodModel = select(2, ...)
+				if installedHooks.ThrowRevealController_PlayTree and typeof(foodModel) == "Instance" and foodModel.Parent then
+					return foodModel
+				end
+				if typeof(foodModel) == "Instance" then
+					pcall(function()
+						if foodModel.Parent then
+							foodModel:Destroy()
+						end
+					end)
+				end
+				return nil
 			end
-			if not packed[1] then
-				error(packed[2], 0)
-			end
-			return table.unpack(packed, 2, packed.n)
+			return Mod.origBalutHatchPlay(...)
 		end) then
 			installedHooks.BalutHatch_Play = true
 		end
@@ -3906,6 +3991,7 @@ local function syncGameData()
 				{ key = "ThrowWorld", name = "ThrowWorld" },
 				{ key = "ThrowPadOverride", name = "ThrowPadOverride" },
 				{ key = "ThrowAimController", name = "ThrowAimController" },
+				{ key = "ThrowRevealController", name = "ThrowRevealController" },
 				{ key = "BalutHatch", name = "BalutHatch" },
 				{ key = "HatchFx", name = "HatchFx" },
 			}
@@ -4021,8 +4107,13 @@ local function cleanup()
 	if typeof(Mod.BalutHatch) == "table" and Mod.origBalutHatchPlay then
 		writeHookField(Mod.BalutHatch, "Play", Mod.origBalutHatchPlay)
 	end
-	if typeof(Mod.HatchFx) == "table" then
-		writeHookField(Mod.HatchFx, "speed", 1)
+	if typeof(Mod.ThrowRevealController) == "table" then
+		if Mod.origRevealPlayTree then
+			writeHookField(Mod.ThrowRevealController, "PlayTree", Mod.origRevealPlayTree)
+		end
+		if Mod.origRevealPlay then
+			writeHookField(Mod.ThrowRevealController, "Play", Mod.origRevealPlay)
+		end
 	end
 	table.clear(ThrowPadOverrides)
 	table.clear(installedHooks)
@@ -4225,9 +4316,6 @@ do
 				Fn.accelerateActiveThrowTracks()
 				Fn.triggerThrowGuiAction(false)
 			else
-				if typeof(Mod.HatchFx) == "table" then
-					writeHookField(Mod.HatchFx, "speed", 1)
-				end
 				Fn.restoreIdleThrowCamera()
 			end
 		end,
@@ -4401,6 +4489,31 @@ do
 
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
+		end
+		if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
+			local nowClk = os.clock()
+			if nowClk - (ThrowMeta.lastAimPress or 0) >= 0.35 then
+				local okBound, boundInfo = pcall(function()
+					return ContextActionService:GetBoundActionInfo("ThrowFood")
+				end)
+				if okBound and typeof(boundInfo) == "table" and next(boundInfo) ~= nil then
+					local okSel, selObj = pcall(function()
+						return game:GetService("GuiService").SelectedObject
+					end)
+					if okSel and selObj == nil then
+						ThrowMeta.lastAimPress = nowClk
+						pcall(function()
+							local vim = game:GetService("VirtualInputManager")
+							vim:SendKeyEvent(true, Enum.KeyCode.ButtonA, false, game)
+							task.delay(0.02, function()
+								pcall(function()
+									vim:SendKeyEvent(false, Enum.KeyCode.ButtonA, false, game)
+								end)
+							end)
+						end)
+					end
+				end
+			end
 		end
 		if State.skipThrowEnabled then
 			Fn.accelerateActiveThrowTracks()
