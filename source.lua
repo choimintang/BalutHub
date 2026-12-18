@@ -93,9 +93,15 @@ local State = {
 	vendorBusy = false,
 	vendorNightDone = false,
 	vendorSessionKey = "",
+	vendorRestockKey = "",
 	vendorPurchasedCounts = {},
 	vendorInitialStock = {},
 	vendorSoldOutItems = {},
+	vendorFailCounts = {},
+	vendorBuyArgModes = {},
+	vendorRetryAfter = 0,
+	vendorWaitCashTarget = math.huge,
+	vendorLastNightState = nil,
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
@@ -207,6 +213,19 @@ local function safeGet(tbl, key)
 	return val
 end
 
+local function safeGetFn(tbl, key)
+	if typeof(tbl) ~= "table" then
+		return nil
+	end
+	local ok, val = pcall(function()
+		return tbl[key]
+	end)
+	if ok and typeof(val) == "function" then
+		return val
+	end
+	return nil
+end
+
 local function normalizeFoodKey(name)
 	if typeof(name) ~= "string" then
 		return ""
@@ -262,6 +281,8 @@ local Data = {
 	foodRarityMapLower = {},
 	foodPriceMap = {},
 	foodPriceMapLower = {},
+	gameRarityOrder = nil,
+	foodMetaVersion = 0,
 }
 
 local function rebuildBalutRarityTables()
@@ -269,10 +290,31 @@ local function rebuildBalutRarityTables()
 	for i, r in ipairs(BALUT_CANONICAL_RARITIES) do
 		canonicalIdx[string.lower(r)] = i
 	end
+	local gameIdx = {}
+	if typeof(Data.gameRarityOrder) == "table" then
+		for i, r in ipairs(Data.gameRarityOrder) do
+			if typeof(r) == "string" and r ~= "" then
+				gameIdx[string.lower(r)] = i
+			end
+		end
+	end
 
 	table.sort(Data.BALUT_RARITY_ORDER, function(a, b)
-		local ia = canonicalIdx[string.lower(a)]
-		local ib = canonicalIdx[string.lower(b)]
+		local la = string.lower(a)
+		local lb = string.lower(b)
+		local ga = gameIdx[la]
+		local gb = gameIdx[lb]
+		if ga and gb then
+			return ga < gb
+		end
+		if ga then
+			return true
+		end
+		if gb then
+			return false
+		end
+		local ia = canonicalIdx[la]
+		local ib = canonicalIdx[lb]
 		if ia and ib then
 			return ia < ib
 		end
@@ -308,6 +350,8 @@ local function rebuildBalutRarityTables()
 		end
 		return a.rank > b.rank
 	end)
+
+	Data.foodMetaVersion += 1
 end
 
 rebuildBalutRarityTables()
@@ -361,7 +405,7 @@ local function rebuildKnownFoodKeys()
 	end)
 end
 
-local function recordFoodMetadata(keyName, rStr, score, price)
+local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherScore)
 	if typeof(keyName) ~= "string" or keyName == "" then
 		return
 	end
@@ -369,19 +413,35 @@ local function recordFoodMetadata(keyName, rStr, score, price)
 	local lowKey = string.lower(keyName)
 	local lowNorm = string.lower(norm)
 	local addedNew = Data.foodRarityMapLower[lowKey] == nil
+	local changed = addedNew or (Data.foodRarityMapLower[lowKey] ~= rStr)
+
 	Data.foodRarityMap[keyName] = rStr
 	Data.foodRarityMapLower[lowKey] = rStr
-	Data.foodScoreMap[keyName] = score
-	Data.foodScoreMapLower[lowKey] = score
+
+	local prevScore = Data.foodScoreMapLower[lowKey]
+	if typeof(score) == "number" and (not preserveHigherScore or prevScore == nil or score > prevScore) then
+		Data.foodScoreMap[keyName] = score
+		Data.foodScoreMapLower[lowKey] = score
+		changed = true
+	end
+
 	if norm ~= "" then
 		if Data.foodRarityMapLower[lowNorm] == nil then
 			addedNew = true
+			changed = true
+		elseif Data.foodRarityMapLower[lowNorm] ~= rStr then
+			changed = true
 		end
 		Data.foodRarityMap[norm] = rStr
 		Data.foodRarityMapLower[lowNorm] = rStr
-		Data.foodScoreMap[norm] = score
-		Data.foodScoreMapLower[lowNorm] = score
+		local prevNormScore = Data.foodScoreMapLower[lowNorm]
+		if typeof(score) == "number" and (not preserveHigherScore or prevNormScore == nil or score > prevNormScore) then
+			Data.foodScoreMap[norm] = score
+			Data.foodScoreMapLower[lowNorm] = score
+			changed = true
+		end
 	end
+
 	if typeof(price) == "number" then
 		Data.foodPriceMap[keyName] = price
 		Data.foodPriceMapLower[lowKey] = price
@@ -390,8 +450,12 @@ local function recordFoodMetadata(keyName, rStr, score, price)
 			Data.foodPriceMapLower[lowNorm] = price
 		end
 	end
+
 	if addedNew then
 		rebuildKnownFoodKeys()
+	end
+	if changed then
+		Data.foodMetaVersion += 1
 	end
 end
 
@@ -490,14 +554,14 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 				local rStr = resolveRarityLabel(rawRarity) or "Common"
 				local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
 				local score = (rRank * 100000000) + ((typeof(fpower) == "number" and fpower or 0) * 1000) + (typeof(fodds) == "number" and fodds or 0)
-				recordFoodMetadata(fname, rStr, score, fprice)
+				recordFoodMetadata(fname, rStr, score, fprice, false)
 				if typeof(key) == "string" and key ~= "" and key ~= fname then
-					recordFoodMetadata(key, rStr, score, fprice)
+					recordFoodMetadata(key, rStr, score, fprice, false)
 				end
 				for _, altKey in ipairs({ "Name", "DisplayName", "Title", "FoodName", "Id" }) do
 					local altVal = safeGet(entry, altKey)
 					if typeof(altVal) == "string" and altVal ~= "" and altVal ~= fname then
-						recordFoodMetadata(altVal, rStr, score, fprice)
+						recordFoodMetadata(altVal, rStr, score, fprice, false)
 					end
 				end
 			else
@@ -512,6 +576,24 @@ local function parseConfigTable(modName, cfg)
 		return
 	end
 	local lower = string.lower(modName)
+
+	if lower == "areasconfig" then
+		local rarities = safeGet(cfg, "RARITIES")
+		if typeof(rarities) == "table" and not isSignalLike(rarities) and #rarities > 0 then
+			local list = {}
+			for _, r in ipairs(rarities) do
+				if typeof(r) == "string" and r ~= "" then
+					table.insert(list, r)
+					if Data.BALUT_RARITY_RANK_LOWER[string.lower(r)] == nil then
+						table.insert(Data.BALUT_RARITY_ORDER, r)
+					end
+				end
+			end
+			if #list > 0 then
+				Data.gameRarityOrder = list
+			end
+		end
+	end
 
 	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") then
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
@@ -596,9 +678,27 @@ local ThrowMeta = {
 	revealAgainTries = 0,
 	rearmExitUntil = 0,
 	rearmPhase = "idle",
+	rearmAttempts = 0,
 	lastChar = nil,
 	lastSkipApply = 0,
 	lastBarHide = 0,
+}
+
+local HookedChoiceButtons = setmetatable({}, { __mode = "k" })
+local ToolInfoCache = setmetatable({}, { __mode = "k" })
+local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
+
+local THROW_KNOWN_PHASES = {
+	"Stance",
+	"Timing",
+	"Charging",
+	"Flight",
+	"Rolling",
+	"Landed",
+	"Attract",
+	"Revealing",
+	"Reveal",
+	"Throwing",
 }
 
 local function setTableReadonly(tbl, ro)
@@ -640,32 +740,26 @@ local function writeHookField(tbl, key, value)
 	return okWrite
 end
 
+local function resetThrowRearmState()
+	Timers.onPadIdleSince = 0
+	Timers.rearmStartedAt = 0
+	ThrowMeta.rearmPhase = "idle"
+	ThrowMeta.rearmExitUntil = 0
+	ThrowMeta.rearmAttempts = 0
+	State.rearmingThrowPad = false
+end
+
 local function resetThrowMetaIfRespawned()
 	local char = LocalPlayer.Character
 	if char ~= ThrowMeta.lastChar then
 		ThrowMeta.lastChar = char
 		ThrowMeta.hookedThrowGui = nil
+		State.hookedThrowChoices = nil
 		ThrowMeta.revealShownAt = 0
 		ThrowMeta.revealAgainTries = 0
-		ThrowMeta.rearmExitUntil = 0
-		ThrowMeta.rearmPhase = "idle"
 		ThrowMeta.savedFov = nil
+		resetThrowRearmState()
 	end
-end
-
-local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
-
-local function safeGetFn(tbl, key)
-	if typeof(tbl) ~= "table" then
-		return nil
-	end
-	local ok, val = pcall(function()
-		return tbl[key]
-	end)
-	if ok and typeof(val) == "function" then
-		return val
-	end
-	return nil
 end
 
 local function runSkipCallbacks(...)
@@ -679,7 +773,7 @@ local function runSkipCallbacks(...)
 end
 
 local function fireGuiButton(btn, useAlt)
-	if not (btn and btn:IsA("GuiButton")) then
+	if not (btn and btn:IsA("GuiButton") and btn.Visible) then
 		return
 	end
 	local primarySig = if useAlt then btn.MouseButton1Click else btn.Activated
@@ -739,13 +833,32 @@ local function getThrowGuiAndChoices()
 	return throwGui, choices
 end
 
+local function hookChoiceNode(node)
+	if not (node and node:IsA("GuiObject")) or HookedChoiceButtons[node] then
+		return
+	end
+	if node.Name ~= "ThrowAgain" and node.Name ~= "GoBack" then
+		return
+	end
+	HookedChoiceButtons[node] = true
+	trackConnection(node:GetPropertyChangedSignal("Visible"), function()
+		if isAlive() and node.Visible then
+			task.defer(function()
+				if isAlive() then
+					Fn.triggerThrowGuiAction(false)
+				end
+			end)
+		end
+	end)
+end
+
 function Fn.getThrowPhase()
 	local throwGui, choices = getThrowGuiAndChoices()
 	if throwGui and throwGui.Enabled and choices and choices.Visible then
 		return "Revealing"
 	end
-	local tc = Mod.ThrowController
 	local isThrowingVal = nil
+	local tc = Mod.ThrowController
 	if typeof(tc) == "table" then
 		local isThrowingFn = safeGetFn(tc, "IsThrowing")
 		if isThrowingFn then
@@ -757,6 +870,19 @@ function Fn.getThrowPhase()
 	end
 	local ts = Mod.ThrowState
 	if typeof(ts) == "table" then
+		local getFn = safeGetFn(ts, "Get")
+		if getFn then
+			local okGet, stateStr = pcall(getFn)
+			if okGet and typeof(stateStr) == "string" and stateStr ~= "" then
+				if stateStr ~= "Idle" and isThrowingVal == false then
+					return "Idle"
+				end
+				if stateStr == "Idle" and isThrowingVal == true then
+					return "Throwing"
+				end
+				return stateStr
+			end
+		end
 		local p = safeGet(ts, "Phase")
 		if typeof(p) == "string" and p ~= "" then
 			if p ~= "Idle" and isThrowingVal == false then
@@ -766,6 +892,28 @@ function Fn.getThrowPhase()
 				return "Throwing"
 			end
 			return p
+		end
+		local isFn = safeGetFn(ts, "Is")
+		if isFn then
+			local okIdle, isIdle = pcall(isFn, "Idle")
+			if okIdle and typeof(isIdle) == "boolean" then
+				if isIdle then
+					if isThrowingVal == true then
+						return "Throwing"
+					end
+					return "Idle"
+				end
+				if isThrowingVal == false then
+					return "Idle"
+				end
+				for _, phaseName in ipairs(THROW_KNOWN_PHASES) do
+					local okPhase, inPhase = pcall(isFn, phaseName)
+					if okPhase and inPhase == true then
+						return phaseName
+					end
+				end
+				return "Throwing"
+			end
 		end
 	end
 	if isThrowingVal == true then
@@ -789,16 +937,37 @@ function Fn.ensureThrowGuiHooked()
 				ThrowMeta.revealAgainTries = 0
 				State.revealClickAlt = false
 				Timers.revealChoice = 0
-				Fn.triggerThrowGuiAction()
+				task.defer(function()
+					if isAlive() then
+						Fn.triggerThrowGuiAction(false)
+					end
+				end)
 			elseif not throwGui.Enabled then
 				ThrowMeta.revealShownAt = 0
 				ThrowMeta.revealAgainTries = 0
 				State.revealClickAlt = false
 			end
 		end)
+		trackConnection(throwGui.ChildAdded, function(child)
+			if isAlive() and child.Name == "Choices" then
+				task.defer(function()
+					if isAlive() then
+						Fn.ensureThrowGuiHooked()
+					end
+				end)
+			end
+		end)
 	end
 	if choices and choices ~= State.hookedThrowChoices then
 		State.hookedThrowChoices = choices
+		for _, child in ipairs(choices:GetChildren()) do
+			hookChoiceNode(child)
+		end
+		trackConnection(choices.ChildAdded, function(child)
+			if isAlive() then
+				hookChoiceNode(child)
+			end
+		end)
 		trackConnection(choices:GetPropertyChangedSignal("Visible"), function()
 			if not isAlive() then
 				return
@@ -809,7 +978,11 @@ function Fn.ensureThrowGuiHooked()
 				ThrowMeta.revealAgainTries = 0
 				State.revealClickAlt = false
 				Timers.revealChoice = 0
-				Fn.triggerThrowGuiAction()
+				task.defer(function()
+					if isAlive() then
+						Fn.triggerThrowGuiAction(false)
+					end
+				end)
 			else
 				ThrowMeta.revealShownAt = 0
 				ThrowMeta.revealAgainTries = 0
@@ -892,29 +1065,30 @@ end
 
 function Fn.invokeRemoteByName(remoteName, ...)
 	if typeof(remoteName) ~= "string" or remoteName == "" then
-		return false, nil
+		return false, nil, nil
 	end
 	local args = { ... }
 	local rf = NetFolder:FindFirstChild("RF/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
 	if rf and rf:IsA("RemoteFunction") then
-		return pcall(rf.InvokeServer, rf, table.unpack(args))
+		local packed = table.pack(pcall(rf.InvokeServer, rf, table.unpack(args)))
+		return packed[1], packed[2], packed[3]
 	end
 	local re = NetFolder:FindFirstChild("RE/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
 	if re and re:IsA("RemoteEvent") then
 		local ok = pcall(function()
 			re:FireServer(table.unpack(args))
 		end)
-		return ok, nil
+		return ok, nil, nil
 	end
 	if Mod.NetModule and typeof(Mod.NetModule.Invoke) == "function" then
-		local okMod, resMod = pcall(function()
+		local packed = table.pack(pcall(function()
 			return Mod.NetModule:Invoke(remoteName, table.unpack(args))
-		end)
-		if okMod then
-			return true, resMod
+		end))
+		if packed[1] then
+			return true, packed[2], packed[3]
 		end
 	end
-	return false, nil
+	return false, nil, nil
 end
 
 function Fn.fireRemoteByName(remoteName, ...)
@@ -1366,7 +1540,7 @@ function Fn.lookupFoodInfo(foodName)
 							local r = resolveRarityLabel(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity") or safeGet(food, "Grade"))
 							if r then
 								local rank = Fn.getBalutRarityRank(r)
-								recordFoodMetadata(candidate, r, rank * 100000000, safeGet(food, "Price"))
+								recordFoodMetadata(candidate, r, rank * 100000000, safeGet(food, "Price"), true)
 							end
 							return food
 						end
@@ -1382,7 +1556,7 @@ function Fn.lookupFoodInfo(foodName)
 				local r = resolveRarityLabel(safeGet(direct, "Rarity") or safeGet(direct, "Tier") or safeGet(direct, "FoodRarity") or safeGet(direct, "Grade"))
 				if r then
 					local rank = Fn.getBalutRarityRank(r)
-					recordFoodMetadata(foodName, r, rank * 100000000, safeGet(direct, "Price"))
+					recordFoodMetadata(foodName, r, rank * 100000000, safeGet(direct, "Price"), true)
 				end
 				return direct
 			end
@@ -1393,7 +1567,7 @@ function Fn.lookupFoodInfo(foodName)
 						local r = resolveRarityLabel(safeGet(v, "Rarity") or safeGet(v, "Tier") or safeGet(v, "FoodRarity") or safeGet(v, "Grade"))
 						if r then
 							local rank = Fn.getBalutRarityRank(r)
-							recordFoodMetadata(foodName, r, rank * 100000000, safeGet(v, "Price"))
+							recordFoodMetadata(foodName, r, rank * 100000000, safeGet(v, "Price"), true)
 						end
 						return v
 					end
@@ -1417,7 +1591,7 @@ function Fn.lookupFoodInfo(foodName)
 
 	for _, known in ipairs(Data.knownFoodKeysDesc) do
 		if low:find(known.lower, 1, true) or (lowNorm ~= "" and lowNorm:find(known.lower, 1, true)) then
-			recordFoodMetadata(foodName, known.rarity, known.score, Data.foodPriceMapLower[known.lower])
+			recordFoodMetadata(foodName, known.rarity, known.score, Data.foodPriceMapLower[known.lower], true)
 			return {
 				Name = if norm ~= "" then norm else foodName,
 				Rarity = known.rarity,
@@ -1450,6 +1624,17 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 	return foodRank >= minRank
 end
 
+function Fn.getVendorItemKey(name)
+	if typeof(name) ~= "string" then
+		return ""
+	end
+	local norm = normalizeFoodKey(name)
+	if norm ~= "" then
+		return string.lower(norm)
+	end
+	return string.lower(name)
+end
+
 function Fn.shouldBuyVendorFood(food, fallbackName)
 	if typeof(food) ~= "table" then
 		return false
@@ -1463,8 +1648,11 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 		return false
 	end
 	local fname = safeGet(food, "Name") or fallbackName
-	if fname and State.vendorSoldOutItems[fname] then
-		return false
+	if typeof(fname) == "string" and fname ~= "" then
+		local itemKey = Fn.getVendorItemKey(fname)
+		if State.vendorSoldOutItems[fname] or (itemKey ~= "" and State.vendorSoldOutItems[itemKey]) then
+			return false
+		end
 	end
 	local minRank = Fn.getBalutRarityRank(State.vendorMinRarity)
 	local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity"))
@@ -1475,8 +1663,13 @@ function Fn.resetVendorSession(sessionKey)
 	table.clear(State.vendorPurchasedCounts)
 	table.clear(State.vendorInitialStock)
 	table.clear(State.vendorSoldOutItems)
+	table.clear(State.vendorFailCounts)
+	table.clear(State.vendorBuyArgModes)
 	State.vendorNightDone = false
 	State.vendorSessionKey = sessionKey or ""
+	State.vendorRestockKey = ""
+	State.vendorRetryAfter = 0
+	State.vendorWaitCashTarget = math.huge
 end
 
 function Fn.applyThrowSkipDurations(enable)
@@ -1608,7 +1801,7 @@ function Fn.restoreIdleThrowCamera()
 	end
 end
 
-function Fn.triggerThrowGuiAction()
+function Fn.triggerThrowGuiAction(forceGoBack)
 	local throwGui, choices = getThrowGuiAndChoices()
 	if not (throwGui and throwGui.Enabled and choices and choices.Visible) then
 		ThrowMeta.revealShownAt = 0
@@ -1623,28 +1816,30 @@ function Fn.triggerThrowGuiAction()
 		ThrowMeta.revealAgainTries = 0
 	end
 
-	if not (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
+	if not forceGoBack and not (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
 		return
 	end
 
-	local minClickGap = if State.skipThrowEnabled then 0.16 else 0.24
+	local minClickGap = if State.skipThrowEnabled then 0.14 else 0.22
 	if (now - Timers.revealChoice) < minClickGap then
 		return
 	end
 
-	local canChainAgain = Fn.isThrowWorkActive()
+	local canChainAgain = (not forceGoBack)
+		and Fn.isThrowWorkActive()
 		and not Fn.hasActivePriorityOverride()
 		and (not State.fullAfkEnabled or State.afkPhaseEnd > now)
 		and (Fn.pickBestBalutTool() ~= nil)
 
-	local againStuck = ThrowMeta.revealAgainTries >= 3 or (now - ThrowMeta.revealShownAt) >= 1.5
+	local maxWait = if State.skipThrowEnabled then 1.2 else 2.2
+	local againStuck = ThrowMeta.revealAgainTries >= 4 or (now - ThrowMeta.revealShownAt) >= maxWait
 	local againNode = choices:FindFirstChild("ThrowAgain")
 	local backNode = choices:FindFirstChild("GoBack")
 	local node = nil
 
 	if canChainAgain and not againStuck and againNode and againNode:IsA("GuiObject") and againNode.Visible then
 		node = againNode
-	elseif (State.autoGoBackEnabled or Fn.isThrowWorkActive()) and backNode and backNode:IsA("GuiObject") and backNode.Visible then
+	elseif (forceGoBack or State.autoGoBackEnabled or Fn.isThrowWorkActive()) and backNode and backNode:IsA("GuiObject") and backNode.Visible then
 		node = backNode
 	elseif canChainAgain and againNode and againNode:IsA("GuiObject") and againNode.Visible then
 		node = againNode
@@ -1658,10 +1853,10 @@ function Fn.triggerThrowGuiAction()
 	if node.Name == "ThrowAgain" then
 		ThrowMeta.revealAgainTries += 1
 		Timers.lastAgainAt = now
-		Timers.onPadIdleSince = 0
-		Timers.rearmStartedAt = 0
-		ThrowMeta.rearmPhase = "idle"
-		State.rearmingThrowPad = false
+		resetThrowRearmState()
+	else
+		ThrowMeta.revealShownAt = 0
+		ThrowMeta.revealAgainTries = 0
 	end
 
 	local btn = if node:IsA("GuiButton") then node else (node:FindFirstChild("Button") or node:FindFirstChildWhichIsA("GuiButton", true))
@@ -1703,11 +1898,24 @@ function Fn.getBalutToolInfo(tool)
 		or tool:GetAttribute("SeedName")
 		or tool:GetAttribute("Id")
 		or tool:GetAttribute("Name")
+	local rawAttrRarity = tool:GetAttribute("Rarity")
+		or tool:GetAttribute("Tier")
+		or tool:GetAttribute("FoodRarity")
+	local toolName = tool.Name
+	local cached = ToolInfoCache[tool]
+	if cached
+		and cached.version == Data.foodMetaVersion
+		and cached.toolName == toolName
+		and cached.attrName == rawAttrName
+		and cached.attrRarity == rawAttrRarity then
+		return cached.info
+	end
+
 	local foodName = if typeof(rawAttrName) == "string" and rawAttrName ~= ""
 		then rawAttrName
-		else normalizeFoodKey(tool.Name)
+		else normalizeFoodKey(toolName)
 	if foodName == "" then
-		foodName = tool.Name
+		foodName = toolName
 	end
 
 	local normName = normalizeFoodKey(foodName)
@@ -1781,7 +1989,7 @@ function Fn.getBalutToolInfo(tool)
 	end
 
 	if not rarity then
-		local searchStr = string.lower(foodName .. " " .. tool.Name .. " " .. (tool.ToolTip or ""))
+		local searchStr = string.lower(foodName .. " " .. toolName .. " " .. (tool.ToolTip or ""))
 		for _, kw in ipairs(Data.rarityKeywordsDesc) do
 			if searchStr:find(kw.lower, 1, true) then
 				rarity = kw.name
@@ -1790,31 +1998,43 @@ function Fn.getBalutToolInfo(tool)
 		end
 	end
 
+	local resultInfo
 	if rarity then
 		local rRank = Fn.getBalutRarityRank(rarity)
-		recordFoodMetadata(foodName, rarity, rRank * 100000000, nil)
+		if Data.foodRarityMapLower[lowName] == nil then
+			recordFoodMetadata(foodName, rarity, rRank * 100000000, nil, true)
+		end
 		local score = Data.foodScoreMap[foodName]
 			or Data.foodScoreMapLower[lowName]
 			or (normName ~= "" and Data.foodScoreMap[normName])
 			or (lowNorm ~= "" and Data.foodScoreMapLower[lowNorm])
 			or (rRank * 100000000)
 
-		return {
+		resultInfo = {
 			tool = tool,
 			name = foodName,
 			rarity = rarity,
 			rank = rRank,
 			score = score,
 		}
+	else
+		resultInfo = {
+			tool = tool,
+			name = foodName,
+			rarity = nil,
+			rank = math.huge,
+			score = 0,
+		}
 	end
 
-	return {
-		tool = tool,
-		name = foodName,
-		rarity = nil,
-		rank = math.huge,
-		score = 0,
+	ToolInfoCache[tool] = {
+		version = Data.foodMetaVersion,
+		toolName = toolName,
+		attrName = rawAttrName,
+		attrRarity = rawAttrRarity,
+		info = resultInfo,
 	}
+	return resultInfo
 end
 
 function Fn.isBalutToolAllowed(tool)
@@ -1844,35 +2064,37 @@ function Fn.pickBestBalutTool()
 	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
-				local info = Fn.getBalutToolInfo(child)
-				if info then
-					if useNightBest then
-						local effRank = if info.rarity ~= nil then info.rank else 0
-						if not bestInfo
-							or effRank > bestInfo.effRank
-							or (effRank == bestInfo.effRank and info.score > bestInfo.score) then
-							bestInfo = {
-								tool = info.tool,
-								name = info.name,
-								rarity = info.rarity or "Unknown",
-								rank = info.rank,
-								effRank = effRank,
-								score = info.score,
-							}
-						end
-					else
-						if info.rarity ~= nil and info.rank <= maxRank then
+				if child:IsA("Tool") then
+					local info = Fn.getBalutToolInfo(child)
+					if info then
+						if useNightBest then
+							local effRank = if info.rarity ~= nil then info.rank else 0
 							if not bestInfo
-								or info.rank > bestInfo.rank
-								or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
+								or effRank > bestInfo.effRank
+								or (effRank == bestInfo.effRank and info.score > bestInfo.score) then
 								bestInfo = {
 									tool = info.tool,
 									name = info.name,
-									rarity = info.rarity,
+									rarity = info.rarity or "Unknown",
 									rank = info.rank,
-									effRank = info.rank,
+									effRank = effRank,
 									score = info.score,
 								}
+							end
+						else
+							if info.rarity ~= nil and info.rank <= maxRank then
+								if not bestInfo
+									or info.rank > bestInfo.rank
+									or (info.rank == bestInfo.rank and info.score > bestInfo.score) then
+									bestInfo = {
+										tool = info.tool,
+										name = info.name,
+										rarity = info.rarity,
+										rank = info.rank,
+										effRank = info.rank,
+										score = info.score,
+									}
+								end
 							end
 						end
 					end
@@ -1905,30 +2127,44 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local bestTool = Fn.pickBestBalutTool()
+	local now = os.clock()
 
-	for _, child in ipairs(character:GetChildren()) do
-		if child:IsA("Tool") and Fn.isBalutTool(child) then
-			if not Fn.isBalutToolAllowed(child) or (bestTool ~= nil and child ~= bestTool) then
-				if humanoid then
-					pcall(function()
-						humanoid:UnequipTools()
-					end)
-				end
-				if backpack and child.Parent == character then
+	if bestTool == nil then
+		local hadBalut = false
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Tool") and Fn.isBalutTool(child) then
+				hadBalut = true
+				if backpack then
 					pcall(function()
 						child.Parent = backpack
 					end)
 				end
 			end
 		end
+		if hadBalut and humanoid then
+			pcall(function()
+				humanoid:UnequipTools()
+			end)
+		end
+		return
 	end
 
-	local now = os.clock()
-	if humanoid and bestTool and backpack and bestTool.Parent == backpack and (now - Timers.lastEquipAt) >= 0.18 then
-		Timers.lastEquipAt = now
-		pcall(function()
-			humanoid:EquipTool(bestTool)
-		end)
+	if bestTool.Parent ~= character and humanoid and backpack and bestTool.Parent == backpack then
+		if (now - Timers.lastEquipAt) >= 0.16 then
+			Timers.lastEquipAt = now
+			pcall(function()
+				humanoid:EquipTool(bestTool)
+			end)
+		end
+		return
+	end
+
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("Tool") and child ~= bestTool and Fn.isBalutTool(child) and backpack then
+			pcall(function()
+				child.Parent = backpack
+			end)
+		end
 	end
 end
 
@@ -1942,7 +2178,6 @@ function Fn.bindCharacterWatchers(character)
 	end)
 	trackConnection(character.ChildAdded, function(child)
 		if child:IsA("Tool") and isAlive() then
-			Fn.enforceAllowedEquippedBalut(character)
 			task.defer(function()
 				if isAlive() then
 					Fn.enforceAllowedEquippedBalut(character)
@@ -1999,27 +2234,6 @@ function Fn.getThrowLineDirection(pad)
 	return pad.CFrame.LookVector
 end
 
-function Fn.getThrowPadRearmPoint(pad, character)
-	local dir = Fn.getThrowLineDirection(pad)
-	local flatDir = Vector3.new(dir.X, 0, dir.Z)
-	if flatDir.Magnitude < 0.01 then
-		flatDir = Vector3.new(0, 0, -1)
-	else
-		flatDir = flatDir.Unit
-	end
-	local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
-	local halfX = math.max(pad.Size.X, 2) * 0.5
-	local halfZ = math.max(pad.Size.Z, 2) * 0.5
-	local idx = (State.rearmDirIndex or 0) % 4
-	local offset = if idx == 0 then (-flatDir * (halfZ + 3.5))
-		elseif idx == 1 then (right * (halfX + 3.5))
-		elseif idx == 2 then (-right * (halfX + 3.5))
-		else (flatDir * (halfZ + 3.5))
-	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local y = if root then root.Position.Y else pad.Position.Y
-	return Vector3.new(pad.Position.X + offset.X, y, pad.Position.Z + offset.Z)
-end
-
 function Fn.isOnPad(pad, pos)
 	if typeof(Mod.ThrowWorld) == "table" and typeof(Mod.ThrowWorld.IsOnPad) == "function" then
 		local ok, onPad = pcall(Mod.ThrowWorld.IsOnPad, pad, pos)
@@ -2034,9 +2248,40 @@ function Fn.isOnPad(pad, pos)
 		and rel.Y <= pad.Size.Y / 2 + 10
 end
 
-local _nightVendorCache = { part = nil, prompt = nil, at = 0 }
+function Fn.getThrowPadRearmPoint(pad, character)
+	local dir = Fn.getThrowLineDirection(pad)
+	local flatDir = Vector3.new(dir.X, 0, dir.Z)
+	if flatDir.Magnitude < 0.01 then
+		flatDir = Vector3.new(0, 0, -1)
+	else
+		flatDir = flatDir.Unit
+	end
+	local right = Vector3.new(-flatDir.Z, 0, flatDir.X)
+	local padRight = pad.CFrame.RightVector
+	local padLook = pad.CFrame.LookVector
+	local halfX = math.max(pad.Size.X, 2) * 0.5
+	local halfZ = math.max(pad.Size.Z, 2) * 0.5
+	local idx = (State.rearmDirIndex or 0) % 4
+	local chosenDir = if idx == 0 then -flatDir
+		elseif idx == 1 then right
+		elseif idx == 2 then -right
+		else flatDir
+	local extent = math.abs(padRight:Dot(chosenDir)) * halfX + math.abs(padLook:Dot(chosenDir)) * halfZ
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local y = if root then root.Position.Y else (pad.Position.Y + pad.Size.Y * 0.5 + 2)
+	local margin = 4.5
+	local candidate = Vector3.new(pad.Position.X + chosenDir.X * (extent + margin), y, pad.Position.Z + chosenDir.Z * (extent + margin))
+	if Fn.isOnPad(pad, candidate) then
+		margin += 3.5
+		candidate = Vector3.new(pad.Position.X + chosenDir.X * (extent + margin), y, pad.Position.Z + chosenDir.Z * (extent + margin))
+	end
+	return candidate
+end
+
+local _nightVendorCache = { part = nil, prompt = nil, at = 0, missAt = 0 }
 function Fn.findNightVendorRoot()
-	if _nightVendorCache.part and _nightVendorCache.prompt and (os.clock() - _nightVendorCache.at) < 5 then
+	local now = os.clock()
+	if _nightVendorCache.part and _nightVendorCache.prompt and (now - _nightVendorCache.at) < 5 then
 		if _nightVendorCache.part.Parent and _nightVendorCache.prompt.Parent then
 			return _nightVendorCache.part, _nightVendorCache.prompt
 		end
@@ -2044,28 +2289,207 @@ function Fn.findNightVendorRoot()
 	if not Fn.isNightActive() then
 		return nil, nil
 	end
+	if (now - _nightVendorCache.missAt) < 1.5 then
+		return nil, nil
+	end
 	local rawPrompt = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "PROMPT_NAME")
 	local promptName = if typeof(rawPrompt) == "string" and rawPrompt ~= "" then rawPrompt else "VendorPrompt"
-	for _, obj in ipairs(Workspace:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") and obj.Name == promptName then
-			local parent = obj.Parent
-			if parent and parent:IsA("BasePart") then
-				_nightVendorCache = { part = parent, prompt = obj, at = os.clock() }
-				return parent, obj
-			elseif parent and parent:IsA("Model") then
-				local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
-				if root then
-					_nightVendorCache = { part = root, prompt = obj, at = os.clock() }
-					return root, obj
+	local foundPart, foundPrompt = nil, nil
+	pcall(function()
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") and obj.Name == promptName then
+				local parent = obj.Parent
+				if parent and parent:IsA("BasePart") then
+					foundPart = parent
+					foundPrompt = obj
+					break
+				elseif parent and parent:IsA("Model") then
+					local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+					if root then
+						foundPart = root
+						foundPrompt = obj
+						break
+					end
 				end
 			end
 		end
+	end)
+	if foundPart and foundPrompt then
+		_nightVendorCache.part = foundPart
+		_nightVendorCache.prompt = foundPrompt
+		_nightVendorCache.at = now
+		_nightVendorCache.missAt = 0
+		return foundPart, foundPrompt
 	end
+	_nightVendorCache.part = nil
+	_nightVendorCache.prompt = nil
+	_nightVendorCache.missAt = now
 	return nil, nil
 end
 
 function Fn.isNightVendorActive()
 	return Fn.isNightActive() and State.autoNightVendorEnabled and not State.vendorNightDone
+end
+
+local function extractVendorRestockKey(vendorInfo)
+	if typeof(vendorInfo) ~= "table" then
+		return ""
+	end
+	for _, k in ipairs({ "RefreshAt", "RestockAt", "Cycle", "CycleId", "NightId", "SessionId", "Id", "Seed", "ExpiresAt", "NextRefresh" }) do
+		local v = safeGet(vendorInfo, k)
+		if v ~= nil and (typeof(v) == "number" or typeof(v) == "string") then
+			return k .. ":" .. tostring(v)
+		end
+	end
+	return ""
+end
+
+local function interpretVendorBuyResult(ok, res, msg, cashBefore, cashAfter)
+	if not ok then
+		return "fail"
+	end
+	local lowerMsg = ""
+	if typeof(res) == "boolean" then
+		if res == true then
+			return "ok"
+		end
+		if typeof(msg) == "string" then
+			lowerMsg = string.lower(msg)
+		end
+	elseif typeof(res) == "table" then
+		local flag = safeGet(res, "Success")
+		if flag == nil then
+			flag = safeGet(res, "Ok")
+		end
+		if flag == nil then
+			flag = safeGet(res, "Bought")
+		end
+		local rawMsg = safeGet(res, "Message") or safeGet(res, "Reason") or safeGet(res, "Error") or msg
+		if typeof(rawMsg) == "string" then
+			lowerMsg = string.lower(rawMsg)
+		end
+		if flag == true then
+			return "ok"
+		end
+		if flag == nil and cashAfter < cashBefore then
+			return "ok"
+		end
+	elseif typeof(res) == "string" then
+		lowerMsg = string.lower(res)
+	elseif res == nil then
+		if cashAfter < cashBefore then
+			return "ok"
+		end
+		return "fail"
+	end
+
+	if lowerMsg ~= "" then
+		if lowerMsg:find("sold") or lowerMsg:find("stock") or lowerMsg:find("out of") or lowerMsg:find("limit") or lowerMsg:find("owned") or lowerMsg:find("already") or lowerMsg:find("max") or lowerMsg:find("none") then
+			return "sold_out"
+		end
+		if lowerMsg:find("cash") or lowerMsg:find("money") or lowerMsg:find("afford") or lowerMsg:find("enough") or lowerMsg:find("fund") or lowerMsg:find("coin") or lowerMsg:find("broke") then
+			return "no_cash"
+		end
+		if lowerMsg:find("invalid") or lowerMsg:find("unknown") or lowerMsg:find("not found") or lowerMsg:find("bad ") then
+			return "invalid_arg"
+		end
+	end
+
+	if cashAfter < cashBefore then
+		return "ok"
+	end
+	return "fail"
+end
+
+local function extractVendorEntryData(key, entry)
+	local itemName = nil
+	local rawId = nil
+	local soldOutFlag = false
+	local remaining = nil
+	local maxStock = nil
+	local serverBought = nil
+	local entryPrice = nil
+	local entryRarity = nil
+	local entryHidden = false
+	local entryRobux = false
+
+	if typeof(entry) == "string" then
+		itemName = entry
+		rawId = entry
+	elseif typeof(entry) == "table" and not isSignalLike(entry) then
+		rawId = safeGet(entry, "Id")
+		itemName = safeGet(entry, "Name")
+			or safeGet(entry, "FoodName")
+			or safeGet(entry, "ItemName")
+			or safeGet(entry, "Title")
+			or rawId
+			or (typeof(key) == "string" and key or nil)
+		soldOutFlag = safeGet(entry, "SoldOut") == true
+			or safeGet(entry, "OutOfStock") == true
+			or safeGet(entry, "Owned") == true
+		remaining = safeGet(entry, "Remaining")
+		if typeof(remaining) ~= "number" then remaining = safeGet(entry, "Stock") end
+		if typeof(remaining) ~= "number" then remaining = safeGet(entry, "Left") end
+		if typeof(remaining) ~= "number" then remaining = safeGet(entry, "Quantity") end
+		if typeof(remaining) ~= "number" then remaining = safeGet(entry, "Count") end
+		if typeof(remaining) ~= "number" then remaining = safeGet(entry, "Amount") end
+		maxStock = safeGet(entry, "MaxStock") or safeGet(entry, "Max") or safeGet(entry, "Limit") or safeGet(entry, "TotalStock")
+		serverBought = safeGet(entry, "Bought") or safeGet(entry, "Purchased")
+		entryPrice = safeGet(entry, "Price") or safeGet(entry, "Cost")
+		entryRarity = safeGet(entry, "Rarity") or safeGet(entry, "Tier") or safeGet(entry, "FoodRarity")
+		entryHidden = safeGet(entry, "Hidden") == true
+		entryRobux = safeGet(entry, "RobuxOnly") == true
+	end
+
+	if typeof(itemName) ~= "string" or itemName == "" then
+		return nil
+	end
+
+	local itemKey = Fn.getVendorItemKey(itemName)
+	local baseFood = Fn.lookupFoodInfo(itemName)
+	local mergedFood = {
+		Name = itemName,
+		Price = (typeof(entryPrice) == "number" and entryPrice)
+			or (typeof(baseFood) == "table" and (safeGet(baseFood, "Price") or safeGet(baseFood, "Cost")))
+			or 0,
+		Rarity = resolveRarityLabel(entryRarity)
+			or (typeof(baseFood) == "table" and resolveRarityLabel(safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity")))
+			or nil,
+		Hidden = entryHidden or (typeof(baseFood) == "table" and safeGet(baseFood, "Hidden") == true),
+		RobuxOnly = entryRobux or (typeof(baseFood) == "table" and safeGet(baseFood, "RobuxOnly") == true),
+	}
+
+	if State.vendorInitialStock[itemKey] == nil then
+		if typeof(maxStock) == "number" then
+			State.vendorInitialStock[itemKey] = maxStock
+		elseif typeof(remaining) == "number" then
+			State.vendorInitialStock[itemKey] = remaining
+		end
+	end
+
+	local avail
+	if soldOutFlag then
+		avail = 0
+	elseif typeof(remaining) == "number" then
+		avail = math.max(0, math.floor(remaining))
+	elseif typeof(maxStock) == "number" and typeof(serverBought) == "number" then
+		avail = math.max(0, math.floor(maxStock - serverBought))
+	elseif typeof(State.vendorInitialStock[itemKey]) == "number" then
+		avail = math.max(0, math.floor(State.vendorInitialStock[itemKey] - (State.vendorPurchasedCounts[itemKey] or 0)))
+	else
+		avail = 1
+	end
+
+	return {
+		key = key,
+		itemKey = itemKey,
+		name = itemName,
+		rawId = rawId,
+		food = mergedFood,
+		price = if typeof(mergedFood.Price) == "number" then mergedFood.Price else 0,
+		rank = Fn.getBalutRarityRank(mergedFood.Rarity),
+		avail = avail,
+	}
 end
 
 function Fn.fireEquipBestPets()
@@ -2853,7 +3277,7 @@ function Fn.installGameHooks()
 					Mod.origRevealWait = revealWaitFn
 				end
 				if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
-					if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled) then
+					if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
 						if not State.skipThrowEnabled then
 							task.wait(0.08)
 						else
@@ -2865,13 +3289,14 @@ function Fn.installGameHooks()
 							and canThrowAgain ~= false
 							and Fn.pickBestBalutTool() ~= nil then
 							Timers.lastAgainAt = os.clock()
-							Timers.onPadIdleSince = 0
-							Timers.rearmStartedAt = 0
-							ThrowMeta.rearmPhase = "idle"
-							State.rearmingThrowPad = false
+							resetThrowRearmState()
+							ThrowMeta.revealShownAt = 0
+							ThrowMeta.revealAgainTries = 0
 							return "again"
 						end
-						if State.autoGoBackEnabled or Fn.isThrowWorkActive() then
+						if State.autoGoBackEnabled or Fn.isThrowWorkActive() or State.vendorBusy then
+							ThrowMeta.revealShownAt = 0
+							ThrowMeta.revealAgainTries = 0
 							return "back"
 						end
 					end
@@ -2951,7 +3376,7 @@ function Fn.resetConfigToDefaults()
 	State.autoPresentEnabled = false
 	State.christmasBusy = false
 	State.autoBalutRainEnabled = false
-	State.rearmingThrowPad = false
+	resetThrowRearmState()
 
 	Fn.clearNav()
 	Fn.syncSkipSetting()
@@ -3052,6 +3477,7 @@ local function syncGameData()
 	if configsFolder then
 		local priorityTargets = {
 			{ key = "RemoteConfig", name = "RemoteConfig" },
+			{ key = "AreasConfig", name = "AreasConfig" },
 			{ key = "FoodConfig", name = "FoodConfig" },
 			{ key = "FoodRollConfig", name = "FoodRollConfig" },
 			{ key = "NightMarketConfig", name = "NightMarketConfig" },
@@ -3130,6 +3556,7 @@ local function syncGameData()
 		local throwFolder = clientFolder:FindFirstChild("Throw") or clientFolder:WaitForChild("Throw", 5)
 		if throwFolder then
 			local throwModules = {
+				{ key = "ThrowController", name = "ThrowController" },
 				{ key = "ThrowInput", name = "ThrowInput" },
 				{ key = "ThrowTimingBar", name = "ThrowTimingBar" },
 				{ key = "ThrowRevealChoices", name = "ThrowRevealChoices" },
@@ -3202,12 +3629,17 @@ local function cleanup()
 	State.autoBuyBalutsEnabled = false
 	State.autoNightVendorEnabled = false
 	State.vendorBusy = false
+	Fn.resetVendorSession("")
 	State.autoPresentEnabled = false
 	State.christmasBusy = false
 	State.autoBalutRainEnabled = false
-	State.rearmingThrowPad = false
+	resetThrowRearmState()
+	ThrowMeta.hookedThrowGui = nil
+	State.hookedThrowChoices = nil
 
-table.clear(SkipTrackSeenAt)
+	table.clear(SkipTrackSeenAt)
+	table.clear(ToolInfoCache)
+	table.clear(HookedChoiceButtons)
 	Fn.clearNav()
 	Fn.applyThrowSkipDurations(false)
 
@@ -3373,11 +3805,14 @@ do
 		Flag = "AutoThrow",
 		Callback = function(enabled)
 			State.autoThrowEnabled = enabled
-			Timers.onPadIdleSince = 0
 			Timers.lastAgainAt = 0
 			Timers.lastThrowActiveAt = 0
+			resetThrowRearmState()
 			if enabled then
 				Fn.enforceAllowedEquippedBalut()
+			else
+				Fn.stopWalk("Throw")
+				Fn.stopWalk("ThrowRearm")
 			end
 			Fn.updateStatusReadout(if enabled then "Auto Throw" else "Idle")
 		end,
@@ -3428,7 +3863,7 @@ do
 			Fn.syncSkipSetting()
 			if enabled then
 				Fn.accelerateActiveThrowTracks()
-				Fn.triggerThrowGuiAction()
+				Fn.triggerThrowGuiAction(false)
 			else
 				Fn.restoreIdleThrowCamera()
 			end
@@ -3506,6 +3941,8 @@ do
 				if selected ~= State.vendorMinRarity then
 					State.vendorMinRarity = selected
 					State.vendorNightDone = false
+					State.vendorRetryAfter = 0
+					State.vendorWaitCashTarget = math.huge
 				end
 			end
 		end,
@@ -3561,9 +3998,29 @@ do
 	})
 end
 
+local function handleNightStateTransition()
+	local isNight = Fn.isNightActive()
+	if State.vendorLastNightState == isNight then
+		return
+	end
+	State.vendorLastNightState = isNight
+	_nightVendorCache.at = 0
+	_nightVendorCache.missAt = 0
+	if isNight then
+		Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
+	else
+		State.vendorBusy = false
+		Fn.resetVendorSession("")
+		Fn.stopWalk("NightVendor")
+	end
+	Fn.enforceAllowedEquippedBalut()
+	Fn.updateStatusReadout()
+end
+
 do
 	Fn.setupUlanListeners()
 	syncGameData()
+	State.vendorLastNightState = Fn.isNightActive()
 
 	local heartbeatAccum = 0
 	trackConnection(RunService.Heartbeat, function(dt)
@@ -3581,11 +4038,11 @@ do
 		end
 		if State.skipThrowEnabled then
 			Fn.accelerateActiveThrowTracks()
-			Fn.triggerThrowGuiAction()
+			Fn.triggerThrowGuiAction(State.vendorBusy)
 			Fn.restoreIdleThrowCamera()
 		else
-			if State.autoGoBackEnabled then
-				Fn.triggerThrowGuiAction()
+			if State.autoGoBackEnabled or State.vendorBusy then
+				Fn.triggerThrowGuiAction(State.vendorBusy)
 			end
 			if State.sawThrowCamera then
 				Fn.restoreIdleThrowCamera()
@@ -3617,18 +4074,9 @@ do
 		end
 	end)
 
-	trackConnection(Workspace:GetAttributeChangedSignal("IsNight"), function()
-		_nightVendorCache.at = 0
-		if Fn.isNightActive() then
-			Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
-		else
-			State.vendorBusy = false
-			Fn.resetVendorSession("")
-			Fn.stopWalk("NightVendor")
-		end
-		Fn.enforceAllowedEquippedBalut()
-		Fn.updateStatusReadout()
-	end)
+	for _, holder in ipairs({ Workspace, ReplicatedStorage, Lighting }) do
+		trackConnection(holder:GetAttributeChangedSignal("IsNight"), handleNightStateTransition)
+	end
 
 	if LocalPlayer.Character then
 		Fn.bindCharacterWatchers(LocalPlayer.Character)
@@ -3639,11 +4087,9 @@ do
 		Fn.clearNav()
 		Fn.bindCharacterWatchers(newChar)
 		task.wait(0.4)
-		Timers.onPadIdleSince = 0
 		Timers.lastAgainAt = 0
 		Timers.lastThrowActiveAt = 0
-		Timers.rearmStartedAt = 0
-		State.rearmingThrowPad = false
+		resetThrowRearmState()
 	end)
 
 	task.defer(function()
@@ -3749,14 +4195,10 @@ task.spawn(function()
 		Fn.syncSkipSetting()
 
 		if Fn.hasActivePriorityOverride() then
-			Timers.onPadIdleSince = 0
-			Timers.rearmStartedAt = 0
-			ThrowMeta.rearmPhase = "idle"
-			ThrowMeta.rearmExitUntil = 0
-			State.rearmingThrowPad = false
+			resetThrowRearmState()
 			Fn.stopWalk("Throw")
 			Fn.stopWalk("ThrowRearm")
-			task.wait(0.3)
+			task.wait(0.2)
 			continue
 		end
 
@@ -3773,17 +4215,13 @@ task.spawn(function()
 				local pad = Fn.getThrowPad()
 
 				if not balutTool then
-					Timers.onPadIdleSince = 0
-					Timers.rearmStartedAt = 0
-					ThrowMeta.rearmPhase = "idle"
-					ThrowMeta.rearmExitUntil = 0
 					Fn.stopWalk("Throw")
 					if pad and Fn.isOnPad(pad, root.Position) then
 						local now = os.clock()
 						if not State.rearmingThrowPad then
 							State.rearmingThrowPad = true
 							Timers.rearmStartedAt = now
-						elseif (now - Timers.rearmStartedAt) >= 2.2 then
+						elseif (now - Timers.rearmStartedAt) >= 2.0 then
 							State.rearmDirIndex = (State.rearmDirIndex + 1) % 4
 							Timers.rearmStartedAt = now
 						end
@@ -3791,17 +4229,12 @@ task.spawn(function()
 						Fn.updateStatusReadout("Waiting for Balut")
 						Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad, character), 1.5, "ThrowRearm", 75)
 					else
-						State.rearmingThrowPad = false
-						Timers.rearmStartedAt = 0
+						resetThrowRearmState()
 						Fn.stopWalk("ThrowRearm")
 						Fn.updateStatusReadout("Waiting for Balut")
 					end
 				elseif OnPullUpBar.Value then
-					Timers.onPadIdleSince = 0
-					Timers.rearmStartedAt = 0
-					ThrowMeta.rearmPhase = "idle"
-					ThrowMeta.rearmExitUntil = 0
-					State.rearmingThrowPad = false
+					resetThrowRearmState()
 					Fn.stopWalk("Throw")
 					Fn.stopWalk("ThrowRearm")
 					if Mod.StopTraining then
@@ -3813,16 +4246,12 @@ task.spawn(function()
 					end
 					task.wait(0.4)
 				elseif not pad then
-					Timers.onPadIdleSince = 0
-					Timers.rearmStartedAt = 0
-					ThrowMeta.rearmPhase = "idle"
-					ThrowMeta.rearmExitUntil = 0
-					State.rearmingThrowPad = false
+					resetThrowRearmState()
 					Fn.stopWalk("Throw")
 					Fn.stopWalk("ThrowRearm")
 				else
 					local now = os.clock()
-					if balutTool.Parent ~= character and (now - Timers.lastEquipAt) >= 0.18 then
+					if balutTool.Parent ~= character and (now - Timers.lastEquipAt) >= 0.16 then
 						Timers.lastEquipAt = now
 						Fn.updateStatusReadout("Equipping " .. tostring(balutInfo.name))
 						pcall(function()
@@ -3831,13 +4260,15 @@ task.spawn(function()
 					end
 
 					local onPad = Fn.isOnPad(pad, root.Position)
-					local padTarget = Vector3.new(pad.Position.X, root.Position.Y, pad.Position.Z)
+					local padY = if math.abs(root.Position.Y - pad.Position.Y) <= 6 then root.Position.Y else (pad.Position.Y + pad.Size.Y * 0.5 + 2)
+					local padTarget = Vector3.new(pad.Position.X, padY, pad.Position.Z)
 
 					if not onPad then
 						Timers.onPadIdleSince = 0
 						if ThrowMeta.rearmPhase == "exiting" then
 							ThrowMeta.rearmPhase = "pause"
-							ThrowMeta.rearmExitUntil = now + 0.22
+							ThrowMeta.rearmExitUntil = now + (if State.skipThrowEnabled then 0.1 else 0.18)
+							ThrowMeta.rearmAttempts = 0
 							State.rearmingThrowPad = true
 							Fn.stopWalk("Throw")
 							Fn.stopWalk("ThrowRearm")
@@ -3848,17 +4279,13 @@ task.spawn(function()
 								Fn.stopWalk("ThrowRearm")
 								isWalkingStep = true
 							else
-								ThrowMeta.rearmPhase = "idle"
-								ThrowMeta.rearmExitUntil = 0
-								Timers.rearmStartedAt = 0
-								State.rearmingThrowPad = false
+								resetThrowRearmState()
 								isWalkingStep = true
 								Fn.updateStatusReadout("Walking to Pad")
 								Fn.stepWalkTo(padTarget, 2.0, "Throw", 70)
 							end
 						else
-							Timers.rearmStartedAt = 0
-							State.rearmingThrowPad = false
+							resetThrowRearmState()
 							Fn.stopWalk("ThrowRearm")
 							isWalkingStep = true
 							Fn.updateStatusReadout("Walking to Pad")
@@ -3867,33 +4294,37 @@ task.spawn(function()
 					else
 						Fn.stopWalk("Throw")
 						if ThrowMeta.rearmPhase == "pause" then
-							ThrowMeta.rearmPhase = "idle"
-							ThrowMeta.rearmExitUntil = 0
-							State.rearmingThrowPad = false
+							resetThrowRearmState()
 							Timers.onPadIdleSince = now
 						end
 						if Timers.onPadIdleSince == 0 then
 							Timers.onPadIdleSince = now
 						end
-						local rearmDelay = if State.skipThrowEnabled then 0.85 else 1.5
+						local rearmDelay = if State.skipThrowEnabled then 0.75 else 1.35
 						local canRearm = (now - Timers.onPadIdleSince) >= rearmDelay
 							and (now - Timers.lastAgainAt) >= rearmDelay
 							and (now - Timers.lastThrowActiveAt) >= rearmDelay
 
 						if ThrowMeta.rearmPhase == "exiting" then
-							if (now - Timers.rearmStartedAt) >= 2.2 then
-								ThrowMeta.rearmPhase = "idle"
-								State.rearmingThrowPad = false
+							if (now - Timers.rearmStartedAt) >= 2.0 then
+								ThrowMeta.rearmAttempts += 1
 								State.rearmDirIndex = (State.rearmDirIndex + 1) % 4
-								Timers.onPadIdleSince = now
-								Timers.rearmStartedAt = 0
-								Fn.stopWalk("ThrowRearm")
+								if ThrowMeta.rearmAttempts >= 4 then
+									resetThrowRearmState()
+									Timers.onPadIdleSince = now
+									Fn.stopWalk("ThrowRearm")
+								else
+									Timers.rearmStartedAt = now
+									isWalkingStep = true
+									Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad, character), 1.5, "ThrowRearm", 75)
+								end
 							else
 								isWalkingStep = true
 								Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad, character), 1.5, "ThrowRearm", 75)
 							end
 						elseif canRearm then
 							ThrowMeta.rearmPhase = "exiting"
+							ThrowMeta.rearmAttempts = 0
 							State.rearmingThrowPad = true
 							Timers.rearmStartedAt = now
 							isWalkingStep = true
@@ -3906,31 +4337,23 @@ task.spawn(function()
 				end
 			else
 				Timers.lastThrowActiveAt = os.clock()
-				Timers.onPadIdleSince = 0
-				Timers.rearmStartedAt = 0
-				ThrowMeta.rearmPhase = "idle"
-				ThrowMeta.rearmExitUntil = 0
-				State.rearmingThrowPad = false
+				resetThrowRearmState()
 				State.sawThrowCamera = true
 				Fn.stopWalk("Throw")
 				Fn.stopWalk("ThrowRearm")
 				if State.skipThrowEnabled then
 					Fn.accelerateActiveThrowTracks()
 				end
-				Fn.triggerThrowGuiAction()
+				Fn.triggerThrowGuiAction(false)
 				Fn.updateStatusReadout("Throwing (" .. tostring(throwPhase) .. ")")
 			end
 		else
-			Timers.onPadIdleSince = 0
-			Timers.rearmStartedAt = 0
-			ThrowMeta.rearmPhase = "idle"
-			ThrowMeta.rearmExitUntil = 0
-			State.rearmingThrowPad = false
+			resetThrowRearmState()
 			Fn.stopWalk("Throw")
 			Fn.stopWalk("ThrowRearm")
 			if throwPhase ~= "Idle" and State.skipThrowEnabled then
 				Fn.accelerateActiveThrowTracks()
-				Fn.triggerThrowGuiAction()
+				Fn.triggerThrowGuiAction(false)
 			end
 		end
 
@@ -4025,11 +4448,22 @@ end)
 
 task.spawn(function()
 	while isAlive() do
+		handleNightStateTransition()
+
 		if State.autoNightVendorEnabled and Fn.isNightActive() and not State.christmasBusy then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
 				task.wait(1.0)
+				continue
+			end
+
+			local now = os.clock()
+			local currentCash = Fn.getCash()
+			if now < State.vendorRetryAfter and currentCash < State.vendorWaitCashTarget then
+				State.vendorBusy = false
+				Fn.stopWalk("NightVendor")
+				task.wait(0.45)
 				continue
 			end
 
@@ -4039,9 +4473,18 @@ task.spawn(function()
 			local root = character and character:FindFirstChild("HumanoidRootPart")
 
 			if vendorRoot and root and humanoid and humanoid.Health > 0 then
+				State.vendorBusy = true
+				Fn.updateStatusReadout("Night Vendor")
+
+				local throwPhase = Fn.getThrowPhase()
+				if throwPhase ~= "Idle" then
+					Fn.stopWalk("NightVendor")
+					Fn.triggerThrowGuiAction(true)
+					task.wait(0.18)
+					continue
+				end
+
 				if OnPullUpBar.Value then
-					State.vendorBusy = true
-					Fn.updateStatusReadout("Night Vendor")
 					if Mod.StopTraining then
 						pcall(function()
 							Mod.StopTraining:FireServer()
@@ -4055,20 +4498,18 @@ task.spawn(function()
 
 				local rawCfgDist = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")
 				local cfgDist = if typeof(rawCfgDist) == "number" then rawCfgDist else 45
-				local buyDist = math.max(5, cfgDist - 6)
+				local buyDist = math.clamp(cfgDist - 6, 4, cfgDist)
 				local dist = (root.Position - vendorRoot.Position).Magnitude
 				if dist > buyDist then
-					State.vendorBusy = true
-					Fn.updateStatusReadout("Night Vendor")
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
-					task.wait(0.18)
+					task.wait(0.16)
 					continue
 				end
 
 				Fn.stopWalk("NightVendor")
 
-				if os.clock() - Timers.nightVendorCheck >= 1.25 then
-					Timers.nightVendorCheck = os.clock()
+				if now - Timers.nightVendorCheck >= 1.1 then
+					Timers.nightVendorCheck = now
 					local nmCfg = typeof(Mod.RemoteConfig) == "table" and (safeGet(Mod.RemoteConfig, "NightMarket") or safeGet(Mod.RemoteConfig, "Vendor"))
 					local infoDef = typeof(nmCfg) == "table" and (safeGet(nmCfg, "GetInfo") or safeGet(nmCfg, "Info") or safeGet(nmCfg, "VendorInfo"))
 					local buyDef = typeof(nmCfg) == "table" and (safeGet(nmCfg, "Buy") or safeGet(nmCfg, "VendorBuy"))
@@ -4076,15 +4517,196 @@ task.spawn(function()
 					local buyRemoteName = (typeof(buyDef) == "table" and safeGet(buyDef, "Name")) or "VendorBuy"
 
 					local infoOk, vendorInfo = Fn.invokeRemoteByName(infoRemoteName)
-					local unboughtMatchingRemaining = 0
 
-					if infoOk and typeof(vendorInfo) == "table" and vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
-						State.vendorBusy = true
-						Fn.updateStatusReadout("Night Vendor")
-						-- keep the existing `for _, entry in ipairs(vendorInfo.Items) do ... end` and `if unboughtMatchingRemaining == 0` block here
+					if infoOk and typeof(vendorInfo) == "table" then
+						if vendorInfo.Active == false then
+							State.vendorNightDone = true
+							State.vendorBusy = false
+							Fn.stopWalk("NightVendor")
+							continue
+						end
+
+						local restockKey = extractVendorRestockKey(vendorInfo)
+						if restockKey ~= "" and restockKey ~= State.vendorRestockKey then
+							if State.vendorRestockKey ~= "" then
+								table.clear(State.vendorPurchasedCounts)
+								table.clear(State.vendorInitialStock)
+								table.clear(State.vendorSoldOutItems)
+								table.clear(State.vendorFailCounts)
+								table.clear(State.vendorBuyArgModes)
+								State.vendorRetryAfter = 0
+								State.vendorWaitCashTarget = math.huge
+							end
+							State.vendorRestockKey = restockKey
+						end
+
+						if vendorInfo.Active and typeof(vendorInfo.Items) == "table" then
+							local candidates = {}
+							local unboughtMatchingRemaining = 0
+							local unaffordableMatching = 0
+							local minUnaffordablePrice = math.huge
+							local boughtAny = false
+
+							local function inspectEntry(k, entry)
+								local parsed = extractVendorEntryData(k, entry)
+								if not parsed then
+									return
+								end
+								if not Fn.shouldBuyVendorFood(parsed.food, parsed.name) then
+									return
+								end
+								if (State.vendorFailCounts[parsed.itemKey] or 0) >= 2 then
+									return
+								end
+								if parsed.avail <= 0 then
+									State.vendorSoldOutItems[parsed.name] = true
+									State.vendorSoldOutItems[parsed.itemKey] = true
+									return
+								end
+								table.insert(candidates, parsed)
+							end
+
+							if #vendorInfo.Items > 0 then
+								for i, entry in ipairs(vendorInfo.Items) do
+									inspectEntry(i, entry)
+								end
+							else
+								for k, entry in pairs(vendorInfo.Items) do
+									inspectEntry(k, entry)
+								end
+							end
+
+							table.sort(candidates, function(a, b)
+								if a.rank ~= b.rank then
+									return a.rank > b.rank
+								end
+								if a.price ~= b.price then
+									return a.price > b.price
+								end
+								return a.name < b.name
+							end)
+
+							for _, item in ipairs(candidates) do
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy then
+									break
+								end
+
+								local curRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+								if not curRoot or not vendorRoot.Parent or (curRoot.Position - vendorRoot.Position).Magnitude > (buyDist + 4) then
+									unboughtMatchingRemaining += 1
+									break
+								end
+
+								if State.vendorSoldOutItems[item.name] or State.vendorSoldOutItems[item.itemKey] then
+									continue
+								end
+
+								local left = item.avail
+								local attempts = 0
+								local maxAttempts = math.min(left, 25)
+								while attempts < maxAttempts and left > 0 do
+									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy then
+										break
+									end
+									local cashBefore = Fn.getCash()
+									if cashBefore < item.price then
+										unaffordableMatching += 1
+										if item.price < minUnaffordablePrice then
+											minUnaffordablePrice = item.price
+										end
+										break
+									end
+
+									local argMode = State.vendorBuyArgModes[item.itemKey] or "name"
+									local buyArg
+									if argMode == "key" and typeof(item.key) == "number" then
+										buyArg = item.key
+									elseif argMode == "id" and item.rawId ~= nil then
+										buyArg = item.rawId
+									else
+										buyArg = item.name
+									end
+
+									local buyOk, buyRes, buyMsg = Fn.invokeRemoteByName(buyRemoteName, buyArg)
+									task.wait(0.1)
+									local cashAfter = Fn.getCash()
+									local outcome = interpretVendorBuyResult(buyOk, buyRes, buyMsg, cashBefore, cashAfter)
+
+									if outcome == "invalid_arg" then
+										if argMode == "name" and item.rawId ~= nil and item.rawId ~= item.name then
+											State.vendorBuyArgModes[item.itemKey] = "id"
+											attempts += 1
+											continue
+										elseif argMode ~= "key" and typeof(item.key) == "number" then
+											State.vendorBuyArgModes[item.itemKey] = "key"
+											attempts += 1
+											continue
+										end
+										State.vendorFailCounts[item.itemKey] = (State.vendorFailCounts[item.itemKey] or 0) + 1
+										unboughtMatchingRemaining += 1
+										break
+									elseif outcome == "ok" then
+										boughtAny = true
+										attempts += 1
+										left -= 1
+										State.vendorPurchasedCounts[item.itemKey] = (State.vendorPurchasedCounts[item.itemKey] or 0) + 1
+										State.vendorFailCounts[item.itemKey] = 0
+										if left <= 0 then
+											State.vendorSoldOutItems[item.name] = true
+											State.vendorSoldOutItems[item.itemKey] = true
+										end
+									elseif outcome == "sold_out" then
+										State.vendorSoldOutItems[item.name] = true
+										State.vendorSoldOutItems[item.itemKey] = true
+										left = 0
+										break
+									elseif outcome == "no_cash" then
+										unaffordableMatching += 1
+										if item.price < minUnaffordablePrice then
+											minUnaffordablePrice = item.price
+										end
+										break
+									else
+										State.vendorFailCounts[item.itemKey] = (State.vendorFailCounts[item.itemKey] or 0) + 1
+										if (State.vendorFailCounts[item.itemKey] or 0) < 2 then
+											unboughtMatchingRemaining += 1
+										end
+										break
+									end
+								end
+							end
+
+							if boughtAny then
+								State.vendorRetryAfter = 0
+								State.vendorWaitCashTarget = math.huge
+								Timers.nightVendorCheck = os.clock() - 0.65
+								State.vendorBusy = true
+							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 then
+								State.vendorNightDone = true
+								State.vendorWaitCashTarget = math.huge
+								State.vendorBusy = false
+								Fn.stopWalk("NightVendor")
+							elseif unaffordableMatching > 0 and unboughtMatchingRemaining == 0 then
+								State.vendorWaitCashTarget = minUnaffordablePrice
+								State.vendorRetryAfter = os.clock() + 4.0
+								State.vendorBusy = false
+								Fn.stopWalk("NightVendor")
+							else
+								State.vendorWaitCashTarget = math.huge
+								State.vendorRetryAfter = os.clock() + 2.5
+								State.vendorBusy = false
+								Fn.stopWalk("NightVendor")
+							end
+						else
+							State.vendorRetryAfter = os.clock() + 2.5
+							State.vendorBusy = false
+							Fn.stopWalk("NightVendor")
+						end
+					else
+						State.vendorRetryAfter = os.clock() + 2.0
+						State.vendorBusy = false
+						Fn.stopWalk("NightVendor")
 					end
-
-					State.vendorBusy = false
 				end
 			else
 				State.vendorBusy = false
