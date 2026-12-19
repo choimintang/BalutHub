@@ -166,6 +166,9 @@ local State = {
 	autoOfflineEarningsEnabled = false,
 	offlineEarningsBusy = false,
 	offlineEarningsDone = false,
+	autoEventGamesEnabled = false,
+	eventGamesBusy = false,
+	belenCarryIdx = nil,
 	currentAction = "Idle",
 	hookedButton = nil,
 	resetConfigConfirming = false,
@@ -196,6 +199,7 @@ local Timers = {
 	dailyRewardsNextAt = 0,
 	simbangNextAt = 0,
 	offlineEarningsNextAt = 0,
+	eventGameNextAt = 0,
 }
 
 local UI = {
@@ -1179,7 +1183,7 @@ function Fn.hasInThrowOverride()
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
 		return true
 	end
-	return State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
+	return State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
 end
 
 function Fn.hasActivePriorityOverride()
@@ -4565,6 +4569,216 @@ function Fn.claimAfkPlaytimeRewards()
 	end
 end
 
+local function getActiveEventGameId()
+	local functional = Workspace:FindFirstChild("Functional")
+	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	for _, evId in ipairs({ "Bagyo", "BelenNight", "Biik", "Palayok" }) do
+		if (wsActive and wsActive:FindFirstChild(evId) ~= nil) or (rsActive and rsActive:FindFirstChild(evId) ~= nil) then
+			return evId
+		end
+	end
+	return nil
+end
+
+local function fireEventGameAction(eventId, action, arg)
+	local name = Fn.getRemoteName("EventGames", "Action", "EventGameAction")
+	if arg ~= nil then
+		return Fn.fireRemoteByName(name, eventId, action, arg)
+	end
+	return Fn.fireRemoteByName(name, eventId, action)
+end
+
+local function stepBagyo(root)
+	local cfg = Mod.BagyoConfig
+	local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(0, 2.1, 40)
+	local reach = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "REACH"))) or 7
+	local slots = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "SLOTS"))) or 16
+	local flatDist = ((root.Position - center) * Vector3.new(1, 0, 1)).Magnitude
+	if flatDist > reach then
+		Fn.stepWalkTo(Vector3.new(center.X, root.Position.Y, center.Z), math.max(3, reach - 2), "EventGame", 94)
+		return
+	end
+	Fn.stopWalk("EventGame")
+	for slot = 1, slots do
+		fireEventGameAction("Bagyo", "Take", slot)
+	end
+end
+
+local function stepBelenNight(root)
+	local cfg = Mod.BelenConfig
+	local spot = (typeof(cfg) == "table" and safeGet(cfg, "SPOT")) or Vector3.new(-78, 2.14, 8)
+	local pickDist = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "PICK_DISTANCE"))) or 8
+	local giveDist = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "GIVE_DISTANCE"))) or 16
+	local count = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "COUNT"))) or 12
+	local carrying = LocalPlayer:GetAttribute("BelenCarry")
+	if carrying ~= nil and carrying ~= false and carrying ~= "" and carrying ~= 0 then
+		local d = ((root.Position - spot) * Vector3.new(1, 0, 1)).Magnitude
+		if d > giveDist then
+			Fn.stepWalkTo(Vector3.new(spot.X, root.Position.Y, spot.Z), math.max(4, giveDist - 4), "EventGame", 94)
+		else
+			Fn.stopWalk("EventGame")
+			fireEventGameAction("BelenNight", "Give")
+		end
+		return
+	end
+	local placeFn = typeof(cfg) == "table" and safeGetFn(cfg, "Place")
+	if placeFn then
+		local serverNow = Workspace:GetServerTimeNow()
+		for idx = 1, count do
+			local ok, pos = pcall(placeFn, idx, 0, serverNow)
+			if ok and typeof(pos) == "Vector3" then
+				local d = ((root.Position - pos) * Vector3.new(1, 0, 1)).Magnitude
+				if d > pickDist then
+					Fn.stepWalkTo(Vector3.new(pos.X, root.Position.Y, pos.Z), math.max(3, pickDist - 2), "EventGame", 94)
+				else
+					Fn.stopWalk("EventGame")
+					fireEventGameAction("BelenNight", "Pick", idx)
+				end
+				return
+			end
+		end
+	end
+	fireEventGameAction("BelenNight", "Pick", 1)
+end
+
+local function stepBiik(root)
+	local cfg = Mod.BiikConfig
+	local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(3000, 300, 1400)
+	local reach = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "REACH"))) or 8.5
+	local penRadius = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "PEN_RADIUS"))) or 10.5
+	local pens = (typeof(cfg) == "table" and safeGet(cfg, "PENS")) or { Vector3.new(-46, 0, 0), Vector3.new(46, 0, 0) }
+	local carrying = LocalPlayer:GetAttribute("BiikCarry")
+	if carrying ~= nil and carrying ~= false and carrying ~= "" and carrying ~= 0 then
+		local bestPen = nil
+		local bestDist = math.huge
+		if typeof(pens) == "table" then
+			for _, offset in ipairs(pens) do
+				if typeof(offset) == "Vector3" then
+					local penPos = center + offset
+					local d = ((root.Position - penPos) * Vector3.new(1, 0, 1)).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestPen = penPos
+					end
+				end
+			end
+		end
+		if bestPen and bestDist > penRadius then
+			Fn.stepWalkTo(Vector3.new(bestPen.X, root.Position.Y, bestPen.Z), math.max(3, penRadius - 3), "EventGame", 94)
+		else
+			Fn.stopWalk("EventGame")
+		end
+		return
+	end
+	local flatDist = ((root.Position - center) * Vector3.new(1, 0, 1)).Magnitude
+	if flatDist > reach then
+		Fn.stepWalkTo(Vector3.new(center.X, root.Position.Y, center.Z), math.max(3, reach - 2), "EventGame", 94)
+		return
+	end
+	Fn.stopWalk("EventGame")
+	fireEventGameAction("Biik", "Grab")
+end
+
+local function stepPalayok(root)
+	local cfg = Mod.PalayokConfig
+	local reach = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "REACH"))) or 4.8
+	local scene = Workspace:FindFirstChild("PalayokScene")
+	local potsFolder = scene and scene:FindFirstChild("Pots")
+	if not potsFolder then
+		local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(0, 2.36, 9.5)
+		if ((root.Position - center) * Vector3.new(1, 0, 1)).Magnitude > reach then
+			Fn.stepWalkTo(Vector3.new(center.X, root.Position.Y, center.Z), math.max(2, reach - 1), "EventGame", 94)
+		else
+			Fn.stopWalk("EventGame")
+			fireEventGameAction("Palayok", "Swing")
+		end
+		return
+	end
+	local bestPot = nil
+	local bestScore = math.huge
+	for _, pot in ipairs(potsFolder:GetChildren()) do
+		if pot:GetAttribute("Broken") ~= true then
+			local pos = if pot:IsA("BasePart") then pot.Position elseif pot:IsA("Model") then pot:GetPivot().Position else nil
+			if pos then
+				local d = ((root.Position - pos) * Vector3.new(1, 0, 1)).Magnitude
+				local isGold = pot:GetAttribute("Golden") == true
+				local score = if isGold then d * 0.25 else d
+				if score < bestScore then
+					bestScore = score
+					bestPot = pos
+				end
+			end
+		end
+	end
+	if not bestPot then
+		Fn.stopWalk("EventGame")
+		return
+	end
+	if ((root.Position - bestPot) * Vector3.new(1, 0, 1)).Magnitude > reach then
+		Fn.stepWalkTo(Vector3.new(bestPot.X, root.Position.Y, bestPot.Z), math.max(2, reach - 1.2), "EventGame", 94)
+		return
+	end
+	Fn.stopWalk("EventGame")
+	fireEventGameAction("Palayok", "Swing")
+end
+
+function Fn.runEventGamesStep()
+	if not isAlive() or not State.autoEventGamesEnabled or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy then
+		if State.eventGamesBusy then
+			State.eventGamesBusy = false
+			Fn.stopWalk("EventGame")
+		end
+		return false
+	end
+	local evId = getActiveEventGameId()
+	if not evId then
+		if State.eventGamesBusy then
+			State.eventGamesBusy = false
+			Fn.stopWalk("EventGame")
+		end
+		return false
+	end
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (character and humanoid and root and humanoid.Health > 0) then
+		return false
+	end
+	local now = os.clock()
+	if now < (Timers.eventGameNextAt or 0) then
+		return true
+	end
+	State.eventGamesBusy = true
+	Fn.updateStatusReadout("Event: " .. evId)
+	if Fn.getThrowPhase() ~= "Idle" then
+		Fn.abortAimStance()
+		Fn.triggerThrowGuiAction(true)
+		return true
+	end
+	Fn.stopWalk("BalutRain")
+	Fn.stopWalk("NightVendor")
+	Fn.stopWalk("Throw")
+	Fn.stopWalk("ThrowRearm")
+	Fn.stopWalk("Bench")
+	Fn.stopWalk("Roll")
+	if Fn.isOnPullUpBar() then
+		Fn.stopPullUpBar()
+		task.wait(0.35)
+	end
+	Timers.eventGameNextAt = now + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 else 0.4)
+	if evId == "Bagyo" then
+		pcall(stepBagyo, root)
+	elseif evId == "BelenNight" then
+		pcall(stepBelenNight, root)
+	elseif evId == "Biik" then
+		pcall(stepBiik, root)
+	elseif evId == "Palayok" then
+		pcall(stepPalayok, root)
+	end
+	return true
+end
+
 local installedHooks = {}
 function Fn.installGameHooks()
 	local waitForPressFn = typeof(Mod.ThrowInput) == "table" and safeGetFn(Mod.ThrowInput, "WaitForPress")
@@ -5038,9 +5252,13 @@ function Fn.resetConfigToDefaults()
 	State.autoOfflineEarningsEnabled = false
 	State.offlineEarningsBusy = false
 	State.offlineEarningsDone = false
+	State.autoEventGamesEnabled = false
+	State.eventGamesBusy = false
+	State.belenCarryIdx = nil
 	Timers.dailyRewardsNextAt = 0
 	Timers.simbangNextAt = 0
 	Timers.offlineEarningsNextAt = 0
+	Timers.eventGameNextAt = 0
 	resetThrowRearmState()
 
 	Fn.clearNav()
@@ -5070,6 +5288,7 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.autoSimbangGabiToggle, val = false },
 		{ ctrl = UI.controls.autoAguinaldoToggle, val = false },
 		{ ctrl = UI.controls.autoOfflineEarningsToggle, val = false },
+		{ ctrl = UI.controls.autoEventGamesToggle, val = false },
 		{ ctrl = UI.controls.antiAfkToggle, val = true },
 	}
 
@@ -5195,7 +5414,7 @@ local function syncGameData()
 
 		local eventsFolder = configsFolder:FindFirstChild("Events")
 		if eventsFolder then
-			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig", "PaskoConfig" }) do
+			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig", "PaskoConfig", "BagyoConfig", "BelenConfig", "BiikConfig", "PalayokConfig" }) do
 				local evMod = eventsFolder:FindFirstChild(evName)
 				if evMod and evMod:IsA("ModuleScript") then
 					local ok, res = pcall(dynRequire, evMod)
@@ -5828,6 +6047,21 @@ do
 			State.autoBalutRainEnabled = enabled
 			if not enabled then
 				Fn.stopWalk("BalutRain")
+			end
+		end,
+	})
+
+	UI.controls.autoEventGamesToggle = Tabs.events:CreateToggle({
+		Name = "Auto Event Games",
+		CurrentValue = false,
+		Flag = "AutoEventGames",
+		Callback = function(enabled)
+			State.autoEventGamesEnabled = enabled
+			if not enabled then
+				State.eventGamesBusy = false
+				Fn.stopWalk("EventGame")
+			else
+				Timers.eventGameNextAt = 0
 			end
 		end,
 	})
@@ -6869,6 +7103,17 @@ task.spawn(function()
 			end
 		end
 		task.wait(if ready then 0.4 else 0.75)
+	end
+end)
+
+task.spawn(function()
+	while isAlive() do
+		local active = false
+		if State.autoEventGamesEnabled then
+			local ok, res = pcall(Fn.runEventGamesStep)
+			active = ok and res == true
+		end
+		task.wait(if active then 0.15 else 0.6)
 	end
 end)
 
