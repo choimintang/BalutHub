@@ -1805,7 +1805,9 @@ end
 
 function Fn.getDiscountedBalutPrice(basePrice)
 	local discountVal = PlayerData and PlayerData:FindFirstChild("FoodRollDiscount")
-	local level = if discountVal and discountVal:IsA("ValueBase") then discountVal.Value else 1
+	local level = if discountVal and discountVal:IsA("ValueBase") and typeof(discountVal.Value) == "number"
+		then math.max(1, math.floor(discountVal.Value))
+		else 1
 	if typeof(Mod.FoodRollConfig) == "table" and typeof(Mod.FoodRollConfig.GetPrice) == "function" then
 		local ok, res = pcall(Mod.FoodRollConfig.GetPrice, basePrice, level)
 		if ok and typeof(res) == "number" then
@@ -1847,7 +1849,8 @@ function Fn.getAvailableRollUpgrade()
 			local levels = safeGet(uDef, "Levels")
 			local valObj = if typeof(dataKey) == "string" then PlayerData:FindFirstChild(dataKey) else nil
 			if valObj and valObj:IsA("ValueBase") and typeof(valObj.Value) == "number" and typeof(levels) == "table" then
-				local nextDef = safeGet(levels, math.floor(valObj.Value) + 1)
+				local curLevel = math.max(1, math.floor(valObj.Value))
+				local nextDef = safeGet(levels, curLevel + 1)
 				local cost = typeof(nextDef) == "table" and safeGet(nextDef, "Cost")
 				if typeof(cost) == "number" and cost > 0 and cash >= cost then
 					return statKey, cost
@@ -6409,9 +6412,11 @@ task.spawn(function()
 			else
 				local rawMaxDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_DISTANCE")
 				local stationRange = if typeof(rawMaxDist) == "number" and rawMaxDist > 12 then math.min(rawMaxDist - 8, 37) else Data.ROLL_STATION_RANGE
-				if (root.Position - stationPos).Magnitude > stationRange then
+				local walkStopRange = math.max(4, stationRange - 6)
+				local flatDist = (Vector3.new(root.Position.X - stationPos.X, 0, root.Position.Z - stationPos.Z)).Magnitude
+				if flatDist > stationRange or math.abs(root.Position.Y - stationPos.Y) > 8.0 then
 					Fn.updateStatusReadout(if allowBuy then "Walking to Buy" else "Walking to Upgrade")
-					Fn.stepWalkTo(stationPos, stationRange, "Roll", 55)
+					Fn.stepWalkTo(stationPos, walkStopRange, "Roll", 55)
 					task.wait(0.18)
 				else
 					Fn.stopWalk("Roll")
@@ -6443,26 +6448,54 @@ task.spawn(function()
 					end
 
 					if ok and typeof(rollResult) == "table" and typeof(rollResult.Results) == "table" then
-						for slotIndex, slotResult in ipairs(rollResult.Results) do
-							if not isAlive() or not Fn.isBuyBalutsWorkActive() then
-								break
-							end
+						local rawMaxSlots = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_SLOTS")
+						local maxSlots = math.max(if typeof(rawMaxSlots) == "number" and rawMaxSlots > 0 then math.floor(rawMaxSlots) else 6, #rollResult.Results)
+						local buyCandidates = {}
+						for slotIndex = 1, maxSlots do
+							local slotResult = rollResult.Results[slotIndex]
 							if typeof(slotResult) == "table" and not slotResult.Owned and typeof(slotResult.Name) == "string" then
 								local food = Fn.lookupFoodInfo(slotResult.Name)
-								if food and Fn.shouldBuyRolledFood(food, slotResult) then
-									local rawPrice = safeGet(food, "Price") or safeGet(slotResult, "Price")
+								local target = if typeof(food) == "table" then food else slotResult
+								if Fn.shouldBuyRolledFood(target, slotResult) then
+									local rawPrice = safeGet(target, "Price") or safeGet(slotResult, "Price")
 									local price = Fn.getDiscountedBalutPrice(if typeof(rawPrice) == "number" then rawPrice else 0)
-									if Fn.getCash() >= price then
-										if Mod.BuyRolledFood then
-											pcall(function()
-												Mod.BuyRolledFood:InvokeServer(slotIndex)
-											end)
-										else
-											Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Buy", "BuyRolledFood"), slotIndex)
-										end
-										task.wait(0.08)
-									end
+									local rawRarity = safeGet(target, "Rarity")
+										or safeGet(target, "Tier")
+										or safeGet(target, "FoodRarity")
+										or safeGet(slotResult, "Rarity")
+										or safeGet(slotResult, "Tier")
+									local rarity = resolveRarityLabel(rawRarity)
+									local rank = if rarity then Fn.getBalutRarityRank(rarity) else 1
+									table.insert(buyCandidates, {
+										slotIndex = slotIndex,
+										rank = rank,
+										price = price,
+									})
 								end
+							end
+						end
+						table.sort(buyCandidates, function(a, b)
+							if a.rank ~= b.rank then
+								return a.rank > b.rank
+							end
+							if a.price ~= b.price then
+								return a.price > b.price
+							end
+							return a.slotIndex < b.slotIndex
+						end)
+						for _, candidate in ipairs(buyCandidates) do
+							if not isAlive() or not Fn.isBuyBalutsWorkActive() or Fn.hasActivePriorityOverride() then
+								break
+							end
+							if Fn.getCash() >= candidate.price then
+								if Mod.BuyRolledFood then
+									pcall(function()
+										Mod.BuyRolledFood:InvokeServer(candidate.slotIndex)
+									end)
+								else
+									Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Buy", "BuyRolledFood"), candidate.slotIndex)
+								end
+								task.wait(0.08)
 							end
 						end
 
