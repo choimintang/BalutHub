@@ -144,6 +144,13 @@ local State = {
 	santaWishLastSlot = nil,
 	santaWishNextTryAt = 0,
 	santaWishHandInDone = false,
+	autoDailyRewardsEnabled = false,
+	dailyRewardsBusy = false,
+	autoSimbangGabiEnabled = false,
+	simbangBusy = false,
+	autoAguinaldoEnabled = false,
+	aguinaldoBusy = false,
+	aguinaldoNextAt = 0,
 	currentAction = "Idle",
 	hookedButton = nil,
 	resetConfigConfirming = false,
@@ -171,6 +178,8 @@ local Timers = {
 	rearmStartedAt = 0,
 	lastEquipAt = 0,
 	lastEventCutsceneSkip = 0,
+	dailyRewardsNextAt = 0,
+	simbangNextAt = 0,
 }
 
 local UI = {
@@ -1134,7 +1143,7 @@ function Fn.hasInThrowOverride()
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
 		return true
 	end
-	return State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
+	return State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
 end
 
 function Fn.hasActivePriorityOverride()
@@ -4074,6 +4083,292 @@ function Fn.runSantaWishStep()
 	return stepOk, stepReason
 end
 
+local RewardWatchStarted = false
+
+local function bindRewardValue(inst)
+	if not (inst and inst:IsA("ValueBase")) then
+		return
+	end
+	if inst.Name == "DailyRewardStreak" or inst.Name == "DailyRewardLastClaimAt" or inst.Name == "BestArea" then
+		trackConnection(inst.Changed, function()
+			Timers.dailyRewardsNextAt = 0
+		end)
+	elseif inst.Name == "SimbangGabiCount" or inst.Name == "SimbangGabiLastDay" then
+		trackConnection(inst.Changed, function()
+			Timers.simbangNextAt = 0
+		end)
+	end
+end
+
+function Fn.getPaskoEventId()
+	local evId = typeof(Mod.PaskoConfig) == "table" and safeGet(Mod.PaskoConfig, "EVENT_ID")
+	if typeof(evId) == "string" and evId ~= "" then
+		return evId
+	end
+	return "PaskongPinoy"
+end
+
+function Fn.isPaskoSimbangActive()
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	return rsActive ~= nil and rsActive:FindFirstChild(Fn.getPaskoEventId()) ~= nil
+end
+
+function Fn.isPaskoWorldActive()
+	local evId = Fn.getPaskoEventId()
+	local functional = Workspace:FindFirstChild("Functional")
+	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+	if wsActive and wsActive:FindFirstChild(evId) ~= nil then
+		return true
+	end
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	return rsActive ~= nil and rsActive:FindFirstChild(evId) ~= nil
+end
+
+function Fn.bindRewardWatchers()
+	if RewardWatchStarted then
+		return
+	end
+	RewardWatchStarted = true
+	if PlayerData then
+		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "SimbangGabiCount", "SimbangGabiLastDay" }) do
+			bindRewardValue(PlayerData:FindFirstChild(name))
+		end
+		trackConnection(PlayerData.ChildAdded, bindRewardValue)
+	end
+	local function hookActiveEvents(folder)
+		if not folder then
+			return
+		end
+		trackConnection(folder.ChildAdded, function(child)
+			if child.Name == Fn.getPaskoEventId() then
+				Timers.simbangNextAt = 0
+			end
+		end)
+	end
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	if rsActive then
+		hookActiveEvents(rsActive)
+	else
+		trackConnection(ReplicatedStorage.ChildAdded, function(child)
+			if child.Name == "ActiveEvents" then
+				hookActiveEvents(child)
+			end
+		end)
+	end
+end
+
+function Fn.runDailyRewardsCheck()
+	if not isAlive() or not State.autoDailyRewardsEnabled or State.dailyRewardsBusy then
+		return false
+	end
+	if os.clock() < Timers.dailyRewardsNextAt then
+		return false
+	end
+	State.dailyRewardsBusy = true
+	local claimed = false
+	pcall(function()
+		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("DailyRewards", "GetStatus", "GetDailyRewardsStatus"))
+		if ok and typeof(status) == "table" then
+			if status.CanClaim == true and typeof(status.Day) == "number" then
+				local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("DailyRewards", "Claim", "ClaimDailyReward"), status.Day)
+				if claimOk and claimRes then
+					claimed = true
+					notify("Daily Rewards", "Claimed Day " .. tostring(status.Day) .. " reward.", 2.5)
+				end
+				Timers.dailyRewardsNextAt = os.clock() + 5
+			elseif typeof(status.SecondsUntilClaim) == "number" then
+				Timers.dailyRewardsNextAt = os.clock() + math.clamp(status.SecondsUntilClaim + 1, 5, 300)
+			else
+				Timers.dailyRewardsNextAt = os.clock() + 30
+			end
+		else
+			Timers.dailyRewardsNextAt = os.clock() + 15
+		end
+	end)
+	State.dailyRewardsBusy = false
+	return claimed
+end
+
+function Fn.runSimbangGabiCheck()
+	if not isAlive() or not State.autoSimbangGabiEnabled or State.simbangBusy then
+		return false
+	end
+	if not Fn.isPaskoSimbangActive() then
+		return false
+	end
+	if os.clock() < Timers.simbangNextAt then
+		return false
+	end
+	State.simbangBusy = true
+	local claimed = false
+	pcall(function()
+		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "SimbangStatus", "SimbangGabiStatus"))
+		if ok and typeof(status) == "table" then
+			if status.Done == true then
+				Timers.simbangNextAt = os.clock() + 300
+			elseif status.CanClaim == true and typeof(status.Day) == "number" then
+				local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "SimbangClaim", "SimbangGabiClaim"), status.Day)
+				if claimOk and claimRes then
+					claimed = true
+					notify("Simbang Gabi", "Claimed Night " .. tostring(status.Day) .. " gift.", 2.5)
+				end
+				Timers.simbangNextAt = os.clock() + 5
+			elseif typeof(status.SecondsUntilClaim) == "number" then
+				Timers.simbangNextAt = os.clock() + math.clamp(status.SecondsUntilClaim + 1, 5, 300)
+			else
+				Timers.simbangNextAt = os.clock() + 30
+			end
+		else
+			Timers.simbangNextAt = os.clock() + 15
+		end
+	end)
+	State.simbangBusy = false
+	return claimed
+end
+
+function Fn.isAguinaldoReady()
+	return State.autoAguinaldoEnabled
+		and not State.christmasBusy
+		and not State.santaWishBusy
+		and not Fn.isUlanActive()
+		and Fn.isNightActive()
+		and Fn.isPaskoWorldActive()
+		and os.clock() >= State.aguinaldoNextAt
+		and typeof(Mod.PaskoConfig) == "table"
+		and safeGetFn(Mod.PaskoConfig, "CarolerSpot") ~= nil
+end
+
+local function getNearestCarolerPos(rootPos)
+	local spotFn = typeof(Mod.PaskoConfig) == "table" and safeGetFn(Mod.PaskoConfig, "CarolerSpot")
+	if not spotFn then
+		return nil, math.huge
+	end
+	local carolersCfg = safeGet(Mod.PaskoConfig, "CAROLERS")
+	local members = if typeof(carolersCfg) == "table" and typeof(carolersCfg.Members) == "number"
+		then math.max(1, math.floor(carolersCfg.Members))
+		else 5
+	local serverNow = Workspace:GetServerTimeNow()
+	local bestPos = nil
+	local bestDist = math.huge
+	for idx = 0, members - 1 do
+		local ok, pos = pcall(spotFn, serverNow, idx)
+		if ok and typeof(pos) == "Vector3" then
+			local dist = ((rootPos - pos) * Vector3.new(1, 0, 1)).Magnitude
+			if dist < bestDist then
+				bestDist = dist
+				bestPos = pos
+			end
+		end
+	end
+	return bestPos, bestDist
+end
+
+function Fn.runAguinaldoStep()
+	if not isAlive() or State.aguinaldoBusy or not Fn.isAguinaldoReady() then
+		return false
+	end
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (character and humanoid and root and humanoid.Health > 0) then
+		return false
+	end
+	local aguinaldoCfg = typeof(Mod.PaskoConfig) == "table" and safeGet(Mod.PaskoConfig, "AGUINALDO")
+	local radius = if typeof(aguinaldoCfg) == "table" and typeof(aguinaldoCfg.Radius) == "number" and aguinaldoCfg.Radius > 0
+		then aguinaldoCfg.Radius
+		else 12
+	local defaultCd = if typeof(aguinaldoCfg) == "table" and typeof(aguinaldoCfg.Cooldown) == "number" and aguinaldoCfg.Cooldown > 0
+		then aguinaldoCfg.Cooldown
+		else 600
+	local stopDist = math.max(3, radius - 3)
+
+	State.aguinaldoBusy = true
+	local claimed = false
+	local okStep = pcall(function()
+		local exitDeadline = os.clock() + 3.0
+		while Fn.getThrowPhase() ~= "Idle" and os.clock() < exitDeadline do
+			if not isAlive() or not Fn.isAguinaldoReady() then
+				return
+			end
+			Fn.abortAimStance()
+			Fn.triggerThrowGuiAction(true)
+			task.wait(0.2)
+		end
+		if Fn.getThrowPhase() ~= "Idle" then
+			State.aguinaldoNextAt = os.clock() + 2
+			return
+		end
+
+		Fn.stopWalk("NightVendor")
+		Fn.stopWalk("Throw")
+		Fn.stopWalk("ThrowRearm")
+		Fn.stopWalk("Bench")
+		Fn.stopWalk("Roll")
+
+		if Fn.stopPullUpBar() then
+			task.wait(0.45)
+		end
+
+		local arrived = false
+		local walkDeadline = os.clock() + 30
+		while os.clock() < walkDeadline do
+			if not isAlive() or not Fn.isAguinaldoReady() then
+				return
+			end
+			character = LocalPlayer.Character
+			humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not (character and humanoid and root and humanoid.Health > 0) then
+				task.wait(0.15)
+				continue
+			end
+			local pos, flatDist = getNearestCarolerPos(root.Position)
+			if not pos then
+				break
+			end
+			if flatDist <= stopDist then
+				arrived = true
+				break
+			end
+			Fn.updateStatusReadout("Aguinaldo")
+			Fn.stepWalkTo(Vector3.new(pos.X, root.Position.Y, pos.Z), stopDist, "Aguinaldo", 85)
+			task.wait(0.1)
+		end
+
+		Fn.stopWalk("Aguinaldo")
+		if not arrived then
+			State.aguinaldoNextAt = os.clock() + 4
+			return
+		end
+
+		local ok, res = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "Aguinaldo", "PaskoAguinaldo"))
+		if ok and typeof(res) == "table" then
+			if res.Ok then
+				local cd = if typeof(res.Cooldown) == "number" and res.Cooldown > 0 then res.Cooldown else defaultCd
+				State.aguinaldoNextAt = os.clock() + cd
+				claimed = true
+				notify("Aguinaldo", "Claimed Aguinaldo from carolers.", 2.5)
+			elseif typeof(res.Wait) == "number" and res.Wait > 0 then
+				State.aguinaldoNextAt = os.clock() + res.Wait
+			else
+				State.aguinaldoNextAt = os.clock() + 3
+			end
+		else
+			State.aguinaldoNextAt = os.clock() + 5
+		end
+	end)
+
+	Fn.stopWalk("Aguinaldo")
+	if State.currentAction == "Aguinaldo" then
+		Fn.updateStatusReadout("Idle")
+	end
+	if not okStep then
+		State.aguinaldoNextAt = os.clock() + 5
+	end
+	State.aguinaldoBusy = false
+	return claimed
+end
+
 function Fn.claimAfkPlaytimeRewards()
 	Fn.pingServerActive()
 	if os.clock() - Timers.afkClaim >= 6 then
@@ -4583,6 +4878,15 @@ function Fn.resetConfigToDefaults()
 	State.santaWishLastSlot = nil
 	State.santaWishNextTryAt = 0
 	State.santaWishHandInDone = false
+	State.autoDailyRewardsEnabled = false
+	State.dailyRewardsBusy = false
+	State.autoSimbangGabiEnabled = false
+	State.simbangBusy = false
+	State.autoAguinaldoEnabled = false
+	State.aguinaldoBusy = false
+	State.aguinaldoNextAt = 0
+	Timers.dailyRewardsNextAt = 0
+	Timers.simbangNextAt = 0
 	resetThrowRearmState()
 
 	Fn.clearNav()
@@ -4608,6 +4912,9 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.autoSantaWishToggle, val = false },
 		{ ctrl = UI.controls.santaWishSkipFavToggle, val = true },
 		{ ctrl = UI.controls.santaWishAllowBaseToggle, val = false },
+		{ ctrl = UI.controls.autoDailyRewardsToggle, val = false },
+		{ ctrl = UI.controls.autoSimbangGabiToggle, val = false },
+		{ ctrl = UI.controls.autoAguinaldoToggle, val = false },
 		{ ctrl = UI.controls.antiAfkToggle, val = true },
 	}
 
@@ -4733,7 +5040,7 @@ local function syncGameData()
 
 		local eventsFolder = configsFolder:FindFirstChild("Events")
 		if eventsFolder then
-			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig" }) do
+			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig", "PaskoConfig" }) do
 				local evMod = eventsFolder:FindFirstChild(evName)
 				if evMod and evMod:IsA("ModuleScript") then
 					local ok, res = pcall(dynRequire, evMod)
@@ -4908,6 +5215,7 @@ local function syncGameData()
 
 	Fn.setupUlanListeners()
 	Fn.setupVendorListeners()
+	Fn.bindRewardWatchers()
 	Fn.startSantaWatcher()
 end
 
@@ -4935,6 +5243,15 @@ local function cleanup()
 	State.santaWishLastSlot = nil
 	State.santaWishNextTryAt = 0
 	State.santaWishHandInDone = false
+	State.autoDailyRewardsEnabled = false
+	State.dailyRewardsBusy = false
+	State.autoSimbangGabiEnabled = false
+	State.simbangBusy = false
+	State.autoAguinaldoEnabled = false
+	State.aguinaldoBusy = false
+	State.aguinaldoNextAt = 0
+	Timers.dailyRewardsNextAt = 0
+	Timers.simbangNextAt = 0
 	resetThrowRearmState()
 	ThrowMeta.hookedThrowGui = nil
 	State.hookedThrowChoices = nil
@@ -5112,6 +5429,20 @@ do
 			if enabled and not State.santaWishBusy then
 				Timers.equipBest = os.clock()
 				Fn.fireEquipBestPets()
+			end
+		end,
+	})
+
+	Tabs.main:CreateSection("Rewards")
+
+	UI.controls.autoDailyRewardsToggle = Tabs.main:CreateToggle({
+		Name = "Auto Daily Rewards",
+		CurrentValue = false,
+		Flag = "AutoDailyRewards",
+		Callback = function(enabled)
+			State.autoDailyRewardsEnabled = enabled
+			if enabled then
+				Timers.dailyRewardsNextAt = 0
 			end
 		end,
 	})
@@ -5375,6 +5706,34 @@ do
 		end,
 	})
 
+	Tabs.events:CreateSection("Paskong Pinoy")
+
+	UI.controls.autoSimbangGabiToggle = Tabs.events:CreateToggle({
+		Name = "Auto Simbang Gabi",
+		CurrentValue = false,
+		Flag = "AutoSimbangGabi",
+		Callback = function(enabled)
+			State.autoSimbangGabiEnabled = enabled
+			if enabled then
+				Timers.simbangNextAt = 0
+			end
+		end,
+	})
+
+	UI.controls.autoAguinaldoToggle = Tabs.events:CreateToggle({
+		Name = "Auto Aguinaldo",
+		CurrentValue = false,
+		Flag = "AutoAguinaldo",
+		Callback = function(enabled)
+			State.autoAguinaldoEnabled = enabled
+			if enabled then
+				State.aguinaldoNextAt = 0
+			else
+				Fn.stopWalk("Aguinaldo")
+			end
+		end,
+	})
+
 	Tabs.settings:CreateSection("System")
 
 	UI.controls.antiAfkToggle = Tabs.settings:CreateToggle({
@@ -5456,7 +5815,7 @@ do
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
 		end
-		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.vendorBusy then
+		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.vendorBusy then
 			Fn.skipEventCutscene()
 		end
 		if Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
@@ -5998,7 +6357,7 @@ task.spawn(function()
 		Fn.setupVendorListeners()
 		handleNightStateTransition()
 
-		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not State.santaWishBusy and not Fn.isUlanActive() then
+		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not State.santaWishBusy and not State.aguinaldoBusy and not Fn.isUlanActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
@@ -6128,7 +6487,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or State.vendorNightDone then
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or State.vendorNightDone then
 									break
 								end
 
@@ -6146,7 +6505,7 @@ task.spawn(function()
 								local attempts = 0
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
-									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or State.vendorNightDone then
+									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or State.vendorNightDone then
 										break
 									end
 									local cashBefore = Fn.getCash()
@@ -6272,6 +6631,31 @@ task.spawn(function()
 			end
 		end
 		task.wait(if active then 0.4 else 0.75)
+	end
+end)
+
+task.spawn(function()
+	while isAlive() do
+		if State.autoDailyRewardsEnabled then
+			pcall(Fn.runDailyRewardsCheck)
+		end
+		if State.autoSimbangGabiEnabled then
+			pcall(Fn.runSimbangGabiCheck)
+		end
+		task.wait(1.0)
+	end
+end)
+
+task.spawn(function()
+	while isAlive() do
+		local ready = false
+		if State.autoAguinaldoEnabled then
+			ready = Fn.isAguinaldoReady()
+			if ready then
+				pcall(Fn.runAguinaldoStep)
+			end
+		end
+		task.wait(if ready then 0.4 else 0.75)
 	end
 end)
 
