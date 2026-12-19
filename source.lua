@@ -4804,9 +4804,9 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 		local downAt = if typeof(downUntil) == "number" then downUntil else 0
 		if downAt <= serverNow then
 			local okInfo, info = pcall(getFn, eventId, slot, hitTime)
-			if okInfo and typeof(info) == "table" and info.Visible == true then
-				local points = if typeof(info.Points) == "number" then info.Points elseif eventId == "ParolParade" and info.Gold == true then 5 else 1
-				local ends = if typeof(info.Ends) == "number" then info.Ends else math.huge
+				if okInfo and typeof(info) == "table" and info.Visible == true then
+					local points = if typeof(info.Points) == "number" then info.Points elseif eventId == "ParolParade" and info.Gold == true then 5 elseif eventId == "NocheBuena" and info.Gold == true then 3 else 1
+					local ends = if typeof(info.Ends) == "number" then info.Ends else math.huge
 				if points > bestPoints or (points == bestPoints and ends < bestEnds) then
 					bestSlot = slot
 					bestPoints = points
@@ -4818,7 +4818,39 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 	return bestSlot, if bestPoints > 0 then bestPoints else 0
 end
 
+local function findEventHudLeaveButton()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+	for _, sg in ipairs(playerGui:GetChildren()) do
+		if sg:IsA("ScreenGui") and sg.Enabled and string.sub(sg.Name, 1, 9) == "EventHud_" then
+			for _, child in ipairs(sg:GetChildren()) do
+				if child.Name == "Action" and child:IsA("GuiObject") and child.Visible then
+					local btn = child:FindFirstChildWhichIsA("TextButton", true)
+					local main = btn and btn:FindFirstChild("Main")
+					local label = main and main:FindFirstChild("TextLabel")
+					if btn and label and label:IsA("TextLabel") then
+						local upper = string.upper(label.Text)
+						if upper == "LEAVE" or string.sub(upper, 1, 7) == "LEAVE [" then
+							return btn
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function exitPadThrow()
+	local leaveBtn = findEventHudLeaveButton()
+	if leaveBtn then
+		local okClick = pcall(fireGuiButton, leaveBtn, false)
+		if okClick then
+			return
+		end
+	end
 	local okSel, selObj = pcall(function()
 		if GuiService then
 			return GuiService.SelectedObject
@@ -4840,18 +4872,6 @@ local function exitPadThrow()
 				end)
 			end)
 		end)
-	end
-	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-	if playerGui then
-		for _, desc in ipairs(playerGui:GetDescendants()) do
-			if desc:IsA("TextButton") and desc.Visible and desc.Text == "LEAVE" then
-				local sg = desc:FindFirstAncestorOfClass("ScreenGui")
-				if sg and sg.Enabled and string.find(string.lower(sg.Name), "rayfield", 1, true) == nil then
-					fireGuiButton(desc, false)
-					break
-				end
-			end
-		end
 	end
 end
 
