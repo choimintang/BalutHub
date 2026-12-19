@@ -760,7 +760,7 @@ local function parseConfigTable(modName, cfg)
 		extractFoodEntriesFromTable(cfg, 0, {})
 	end
 
-	if lower:find("throwconfig") then
+	if lower == "throwconfig" then
 		local sections = safeGet(cfg, "TIMING_SECTIONS")
 		if typeof(sections) == "table" and #sections > 0 then
 			Data.PERFECT_SECTION = #sections
@@ -1300,16 +1300,16 @@ function Fn.fireRemoteByName(remoteName, ...)
 	if typeof(remoteName) ~= "string" or remoteName == "" then
 		return false
 	end
-	local args = { ... }
+	local args = table.pack(...)
 	local re = NetFolder:FindFirstChild("RE/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
 	if re and re:IsA("RemoteEvent") then
 		return pcall(function()
-			re:FireServer(table.unpack(args))
+			re:FireServer(table.unpack(args, 1, args.n))
 		end)
 	end
 	if Mod.NetModule and typeof(Mod.NetModule.RemoteEvent) == "function" then
 		local okMod = pcall(function()
-			Mod.NetModule:RemoteEvent(remoteName):FireServer(table.unpack(args))
+			Mod.NetModule:RemoteEvent(remoteName):FireServer(table.unpack(args, 1, args.n))
 		end)
 		if okMod then
 			return true
@@ -4581,10 +4581,10 @@ local function getActiveEventGameId()
 	return nil
 end
 
-local function fireEventGameAction(eventId, action, arg)
+local function fireEventGameAction(eventId, action, ...)
 	local name = Fn.getRemoteName("EventGames", "Action", "EventGameAction")
-	if arg ~= nil then
-		return Fn.fireRemoteByName(name, eventId, action, arg)
+	if select("#", ...) > 0 then
+		return Fn.fireRemoteByName(name, eventId, action, ...)
 	end
 	return Fn.fireRemoteByName(name, eventId, action)
 end
@@ -5414,7 +5414,7 @@ local function syncGameData()
 
 		local eventsFolder = configsFolder:FindFirstChild("Events")
 		if eventsFolder then
-			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig", "PaskoConfig", "BagyoConfig", "BelenConfig", "BiikConfig", "PalayokConfig" }) do
+			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig", "PaskoConfig", "BagyoConfig", "BelenConfig", "BiikConfig", "PalayokConfig", "TargetThrowConfig" }) do
 				local evMod = eventsFolder:FindFirstChild(evName)
 				if evMod and evMod:IsA("ModuleScript") then
 					local ok, res = pcall(dynRequire, evMod)
@@ -6212,7 +6212,7 @@ do
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
 		end
-		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.vendorBusy then
+		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.autoEventGamesEnabled or State.vendorBusy then
 			Fn.skipEventCutscene()
 		end
 		if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
