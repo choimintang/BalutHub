@@ -108,6 +108,7 @@ local State = {
 	antiAfkEnabled = true,
 	autoEquipPetsEnabled = false,
 	autoThrowEnabled = false,
+	autoThrowWhenNightEnabled = false,
 	dayMaxRarity = "Common",
 	nightUseBestBalut = true,
 	autoGoBackEnabled = true,
@@ -162,6 +163,7 @@ local Timers = {
 	ulanPoll = 0,
 	rearmStartedAt = 0,
 	lastEquipAt = 0,
+	lastEventCutsceneSkip = 0,
 }
 
 local UI = {
@@ -1163,8 +1165,22 @@ function Fn.isNightActive()
 	return false
 end
 
+function Fn.isNightThrowOverrideActive()
+	return State.autoThrowWhenNightEnabled == true and Fn.isNightActive()
+end
+
+function Fn.isAfkThrowWindowOpen(now)
+	if not State.fullAfkEnabled then
+		return true
+	end
+	if Fn.isNightThrowOverrideActive() and State.afkPhase == "Throw" then
+		return true
+	end
+	return State.afkPhaseEnd > (now or os.clock())
+end
+
 function Fn.shouldUseNightBestBalut()
-	return Fn.isNightActive() and State.nightUseBestBalut == true
+	return Fn.isNightActive() and (State.nightUseBestBalut == true or State.autoThrowWhenNightEnabled == true)
 end
 
 function Fn.updateStatusReadout(actionOverride)
@@ -2117,6 +2133,24 @@ function Fn.restoreIdleThrowCamera()
 	end
 end
 
+function Fn.skipEventCutscene()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local gui = playerGui and playerGui:FindFirstChild("EventCutscene")
+	if not gui then
+		return false
+	end
+	local skipBtn = gui:FindFirstChild("Skip")
+	if skipBtn and skipBtn:IsA("GuiButton") and skipBtn.Visible then
+		local now = os.clock()
+		if now - (Timers.lastEventCutsceneSkip or 0) >= 0.25 then
+			Timers.lastEventCutsceneSkip = now
+			fireGuiButton(skipBtn, false)
+			return true
+		end
+	end
+	return false
+end
+
 function Fn.triggerThrowGuiAction(forceGoBack)
 	local throwGui, choices = getThrowGuiAndChoices()
 	if not (throwGui and throwGui.Enabled and choices and choices.Visible) then
@@ -2144,7 +2178,7 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 	local canChainAgain = (not forceGoBack)
 		and Fn.isThrowWorkActive()
 		and not Fn.hasInThrowOverride()
-		and (not State.fullAfkEnabled or State.afkPhaseEnd > now)
+		and Fn.isAfkThrowWindowOpen(now)
 		and (Fn.pickBestBalutTool() ~= nil)
 
 	local maxWait = if State.skipThrowEnabled then 3.0 else 4.0
@@ -2435,7 +2469,7 @@ function Fn.isThrowWorkActive()
 	if State.fullAfkEnabled then
 		return State.afkPhase == "Throw"
 	end
-	return State.autoThrowEnabled
+	return State.autoThrowEnabled or Fn.isNightThrowOverrideActive()
 end
 
 function Fn.enforceAllowedEquippedBalut(charOverride)
@@ -3740,7 +3774,7 @@ function Fn.installGameHooks()
 			local t = os.clock()
 			local work = Fn.isThrowWorkActive()
 			local prio = Fn.hasInThrowOverride()
-			local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > t
+			local afkOk = Fn.isAfkThrowWindowOpen(t)
 			local hasTool = Fn.pickBestBalutTool() ~= nil
 			if not (work and not prio and afkOk and hasTool and (not requireCanAgain or canThrowAgain ~= false)) then
 				return false
@@ -3769,7 +3803,7 @@ function Fn.installGameHooks()
 						end
 						local work = Fn.isThrowWorkActive()
 						local prio = Fn.hasInThrowOverride()
-						local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+						local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
 						local hasTool = Fn.pickBestBalutTool() ~= nil
 						if work and not prio and afkOk and canThrowAgain ~= false and hasTool then
 							if Fn.waitThrowCooldown(true, canThrowAgain) then
@@ -3804,7 +3838,7 @@ function Fn.installGameHooks()
 					Mod.origNextFood = nextFoodFn
 				end
 				if writeHookField(Mod.ThrowRevealChoices, "NextFood", function(currentFoodName)
-					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() and (not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()) then
+					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() and Fn.isAfkThrowWindowOpen(os.clock()) then
 						local bestTool, bestInfo = Fn.pickBestBalutTool()
 						if bestTool and bestInfo then
 							return bestInfo.name
@@ -3860,7 +3894,7 @@ function Fn.installGameHooks()
 					end
 					local work = Fn.isThrowWorkActive()
 					local prio = Fn.hasInThrowOverride()
-					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+					local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
 						if Fn.waitThrowCooldown(false, true) then
@@ -3912,7 +3946,7 @@ function Fn.installGameHooks()
 					end
 					local work = Fn.isThrowWorkActive()
 					local prio = Fn.hasInThrowOverride()
-					local afkOk = not State.fullAfkEnabled or State.afkPhaseEnd > os.clock()
+					local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
 					local hasTool = Fn.pickBestBalutTool() ~= nil
 					if isAlive() and work and not prio and afkOk and hasTool then
 						if Fn.waitThrowCooldown(false, true) then
@@ -4009,6 +4043,7 @@ function Fn.resetConfigToDefaults()
 	State.antiAfkEnabled = true
 	State.autoEquipPetsEnabled = false
 	State.autoThrowEnabled = false
+	State.autoThrowWhenNightEnabled = false
 	State.dayMaxRarity = "Common"
 	State.nightUseBestBalut = true
 	State.autoGoBackEnabled = true
@@ -4036,6 +4071,7 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.afkThrowSecondsSlider, val = 30 },
 		{ ctrl = UI.controls.autoEquipPetsToggle, val = false },
 		{ ctrl = UI.controls.autoThrowToggle, val = false },
+		{ ctrl = UI.controls.autoThrowWhenNightToggle, val = false },
 		{ ctrl = UI.controls.nightBestBalutToggle, val = true },
 		{ ctrl = UI.controls.autoGoBackToggle, val = true },
 		{ ctrl = UI.controls.skipThrowToggle, val = false },
@@ -4353,6 +4389,7 @@ local function cleanup()
 	State.afkPhaseEnd = 0
 	State.autoEquipPetsEnabled = false
 	State.autoThrowEnabled = false
+	State.autoThrowWhenNightEnabled = false
 	State.autoGoBackEnabled = false
 	State.skipThrowEnabled = false
 	State.appliedSkipActive = false
@@ -4570,6 +4607,33 @@ do
 		end,
 	})
 
+	UI.controls.autoThrowWhenNightToggle = Tabs.farm:CreateToggle({
+		Name = "Auto Throw When Night",
+		CurrentValue = false,
+		Flag = "AutoThrowWhenNight",
+		Callback = function(enabled)
+			State.autoThrowWhenNightEnabled = enabled
+			if enabled and Fn.isNightActive() then
+				Timers.lastAgainAt = 0
+				Timers.lastThrowActiveAt = 0
+				Timers.lastThrowStartAt = 0
+				Timers.lastThrowCdAt = 0
+				ThrowMeta.lastPhase = "Idle"
+				resetThrowRearmState()
+				Fn.enforceAllowedEquippedBalut()
+				Fn.updateStatusReadout("Auto Throw (Night)")
+			elseif not enabled and not Fn.isThrowWorkActive() then
+				resetThrowRearmState()
+				Fn.stopWalk("Throw")
+				Fn.stopWalk("ThrowRearm")
+				Fn.updateStatusReadout("Idle")
+			else
+				Fn.enforceAllowedEquippedBalut()
+				Fn.updateStatusReadout()
+			end
+		end,
+	})
+
 	UI.dropdowns.dayMaxRarity = Tabs.farm:CreateDropdown({
 		Name = "Day Max Rarity",
 		Options = Data.BALUT_RARITY_ORDER,
@@ -4775,13 +4839,32 @@ local function handleNightStateTransition()
 	_nightVendorCache.missAt = 0
 	if isNight then
 		Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
-	elseif Fn.getVendorRemainingSeconds() <= 0 then
-		State.vendorBusy = false
-		Fn.resetVendorSession("")
-		Fn.stopWalk("NightVendor")
+		if State.autoThrowWhenNightEnabled then
+			Timers.lastAgainAt = 0
+			Timers.lastThrowActiveAt = 0
+			Timers.lastThrowStartAt = 0
+			Timers.lastThrowCdAt = 0
+			ThrowMeta.lastPhase = "Idle"
+			resetThrowRearmState()
+		end
+	else
+		if Fn.getVendorRemainingSeconds() <= 0 then
+			State.vendorBusy = false
+			Fn.resetVendorSession("")
+			Fn.stopWalk("NightVendor")
+		end
+		if not Fn.isThrowWorkActive() then
+			resetThrowRearmState()
+			Fn.stopWalk("Throw")
+			Fn.stopWalk("ThrowRearm")
+		end
 	end
 	Fn.enforceAllowedEquippedBalut()
-	Fn.updateStatusReadout()
+	if not isNight and not Fn.isThrowWorkActive() and State.currentAction == "Auto Throw (Night)" then
+		Fn.updateStatusReadout("Idle")
+	else
+		Fn.updateStatusReadout()
+	end
 end
 
 do
@@ -4802,6 +4885,9 @@ do
 
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
+		end
+		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.vendorBusy then
+			Fn.skipEventCutscene()
 		end
 		if Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
 			local nowClk = os.clock()
@@ -4940,27 +5026,49 @@ task.spawn(function()
 			end
 
 			local currentPhase = sequence[phaseIdx]
-			if currentPhase == "Throw" and Fn.pickBestBalutTool() == nil then
+			local nightThrowMode = Fn.isNightThrowOverrideActive()
+			if nightThrowMode and Fn.pickBestBalutTool() ~= nil then
+				phaseIdx = 3
+				currentPhase = "Throw"
+			elseif currentPhase == "Throw" and Fn.pickBestBalutTool() == nil then
 				phaseIdx = (phaseIdx % #sequence) + 1
 				continue
 			end
 
+			local holdNightThrow = nightThrowMode and currentPhase == "Throw"
 			local phaseDur = getPhaseDuration(currentPhase)
 			local phaseStart = os.clock()
 			State.afkPhase = currentPhase
-			State.afkPhaseEnd = phaseStart + phaseDur
-			Fn.updateStatusReadout("Full AFK: " .. currentPhase)
+			State.afkPhaseEnd = if holdNightThrow then 0 else (phaseStart + phaseDur)
+			Fn.updateStatusReadout(if holdNightThrow then "Full AFK: Night Throw" else ("Full AFK: " .. currentPhase))
 
 			local interrupted = false
-			while isAlive() and State.fullAfkEnabled and (os.clock() - phaseStart) < phaseDur do
+			while isAlive() and State.fullAfkEnabled do
 				if Fn.hasActivePriorityOverride() then
 					interrupted = true
 					break
 				end
-				if currentPhase == "Throw" and Fn.pickBestBalutTool() == nil then
-					if Fn.getThrowPhase() == "Idle" then
+				local nightNow = Fn.isNightThrowOverrideActive()
+				if currentPhase == "Bench" and nightNow and Fn.pickBestBalutTool() ~= nil then
+					interrupted = true
+					break
+				end
+				if currentPhase == "Throw" then
+					if Fn.pickBestBalutTool() == nil then
+						if Fn.getThrowPhase() == "Idle" then
+							break
+						end
+					elseif nightNow then
+						State.afkPhaseEnd = 0
+						holdNightThrow = true
+						task.wait(0.35)
+						continue
+					elseif holdNightThrow then
 						break
 					end
+				end
+				if (os.clock() - phaseStart) >= phaseDur then
+					break
 				end
 				task.wait(0.35)
 			end
@@ -5174,7 +5282,7 @@ task.spawn(function()
 							Fn.stepWalkTo(Fn.getThrowPadRearmPoint(pad, character), 1.5, "ThrowRearm", 75)
 						else
 							Fn.stopWalk("ThrowRearm")
-							Fn.updateStatusReadout(if State.fullAfkEnabled then "Full AFK: Throw" else "Auto Throw")
+							Fn.updateStatusReadout(if State.fullAfkEnabled then (if Fn.isNightThrowOverrideActive() then "Full AFK: Night Throw" else "Full AFK: Throw") elseif Fn.isNightThrowOverrideActive() and not State.autoThrowEnabled then "Auto Throw (Night)" else "Auto Throw")
 						end
 					end
 				end
