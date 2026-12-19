@@ -764,6 +764,20 @@ local function parseConfigTable(modName, cfg)
 		table.clear(Mod.throwTimerSnapshots)
 		captureThrowTimerSnapshots(cfg)
 	end
+
+	if lower == "pullupbarconfig" then
+		local x2Boost = safeGet(cfg, "X2Boost")
+		local retryDelay = typeof(x2Boost) == "table" and safeGet(x2Boost, "RETRY_DELAY")
+		if typeof(retryDelay) == "number" and retryDelay > 0 then
+			Data.X2_RETRY_DELAY = retryDelay
+		end
+		local ringOff = safeGet(cfg, "RANGE_RING_HEIGHT_OFFSET")
+		if typeof(ringOff) == "number" then
+			Data.BENCH_RING_Y_OFFSET = ringOff
+		end
+		Cache.benchTargetPos = nil
+		Cache.benchTriggerRadius = nil
+	end
 end
 
 local function refreshDropdownOptions()
@@ -1406,17 +1420,46 @@ function Fn.pingServerActive()
 end
 
 function Fn.isOnPullUpBar()
-	return OnPullUpBar ~= nil and OnPullUpBar.Value == true
+	local rawName = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "ON_PULL_UP_BAR_VALUE")
+	local valName = if typeof(rawName) == "string" and rawName ~= "" then rawName else "OnPullUpBar"
+	if not OnPullUpBar or not OnPullUpBar.Parent or OnPullUpBar.Name ~= valName then
+		PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
+		OnPullUpBar = PlayerData and PlayerData:FindFirstChild(valName)
+	end
+	return OnPullUpBar ~= nil and OnPullUpBar:IsA("ValueBase") and OnPullUpBar.Value == true
 end
 
 function Fn.isPullUpBarX2Active()
-	return PullUpBarX2Active ~= nil and PullUpBarX2Active.Value == true
+	local rawName = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "X2_ACTIVE_VALUE")
+	local valName = if typeof(rawName) == "string" and rawName ~= "" then rawName else "PullUpBarX2Active"
+	if not PullUpBarX2Active or not PullUpBarX2Active.Parent or PullUpBarX2Active.Name ~= valName then
+		PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
+		PullUpBarX2Active = PlayerData and PlayerData:FindFirstChild(valName)
+	end
+	return PullUpBarX2Active ~= nil and PullUpBarX2Active:IsA("ValueBase") and PullUpBarX2Active.Value == true
+end
+
+function Fn.isOnBench()
+	if Fn.isOnPullUpBar() then
+		return true
+	end
+	local character = LocalPlayer.Character
+	local benchAttr = character and character:GetAttribute("BenchPress")
+	return benchAttr ~= nil and benchAttr ~= false
 end
 
 function Fn.stopPullUpBar()
-	if not Fn.isOnPullUpBar() then
+	if not Fn.isOnBench() then
 		return false
 	end
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.Sit then
+		pcall(function()
+			humanoid.Sit = false
+		end)
+	end
+	Fn.enforceBenchShiftUnlock(character)
 	if Mod.StopTraining then
 		local ok = pcall(function()
 			Mod.StopTraining:FireServer()
@@ -1464,6 +1507,7 @@ local Nav = {
 	lastProgressAt = 0,
 	lastJumpAt = 0,
 	lastRecomputeAt = 0,
+	avoidSide = 0,
 	navGen = 0,
 }
 
@@ -1482,6 +1526,7 @@ function Fn.clearNav()
 	Nav.lastProgressPos = nil
 	Nav.lastProgressAt = 0
 	Nav.lastRecomputeAt = 0
+	Nav.avoidSide = 0
 end
 
 function Fn.stopWalk(owner)
@@ -1527,17 +1572,101 @@ local function computeAgentPath(fromPos, toPos)
 end
 
 local function hasClearLineOfSight(character, fromPos, toPos)
-	local delta = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
-	if delta.Magnitude <= 2.5 then
+	local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+	if flat.Magnitude <= 3.0 then
 		return true
 	end
+	local dir = flat.Unit * math.max(0.5, flat.Magnitude - 2.5)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { character }
 	params.IgnoreWater = true
-	local origin = fromPos + Vector3.new(0, 1.5, 0)
-	local hit = Workspace:Raycast(origin, delta, params)
+	local origin = fromPos + Vector3.new(0, 2.5, 0)
+	local hit = Workspace:Raycast(origin, dir, params)
 	return hit == nil or not hit.Instance.CanCollide
+end
+
+local function computeStartWaypointIndex(wps, curPos)
+	local idx = 1
+	local count = #wps
+	if count <= 1 then
+		return idx
+	end
+	for i = 1, count - 1 do
+		local wp = wps[i].Position
+		local nextWp = wps[i + 1].Position
+		local toCur = Vector3.new(curPos.X - wp.X, 0, curPos.Z - wp.Z)
+		if math.abs(wp.Y - curPos.Y) <= 6.5 then
+			if toCur.Magnitude <= 5.0 then
+				idx = i + 1
+			else
+				local seg = Vector3.new(nextWp.X - wp.X, 0, nextWp.Z - wp.Z)
+				if seg.Magnitude > 0.5 then
+					local segDir = seg.Unit
+					local proj = toCur:Dot(segDir)
+					local distPerp = (toCur - segDir * proj).Magnitude
+					if proj >= 0.5 and distPerp <= 6.0 then
+						idx = i + 1
+					else
+						break
+					end
+				else
+					break
+				end
+			end
+		else
+			break
+		end
+	end
+	return idx
+end
+
+local function applyBenchAvoidance(rootPos, desiredPos, goalPos)
+	if Nav.owner == "Bench" or Nav.owner == "BenchExit" or typeof(Fn.getBenchTargetPosition) ~= "function" then
+		return desiredPos
+	end
+	local benchPos = Fn.getBenchTargetPosition()
+	if not benchPos or math.abs(rootPos.Y - benchPos.Y) > 10.0 then
+		return desiredPos
+	end
+	local trigR = if typeof(Fn.getBenchTriggerRadius) == "function" then Fn.getBenchTriggerRadius() else 7.5
+	local avoidR = trigR + 2.5
+	local p = Vector3.new(rootPos.X, 0, rootPos.Z)
+	local d = Vector3.new(desiredPos.X, 0, desiredPos.Z)
+	local g = Vector3.new(goalPos.X, 0, goalPos.Z)
+	local b = Vector3.new(benchPos.X, 0, benchPos.Z)
+	if (g - b).Magnitude <= trigR + 1.0 then
+		Nav.avoidSide = 0
+		return desiredPos
+	end
+	local activeR = if (g - b).Magnitude <= avoidR then (trigR + 1.25) else avoidR
+	local seg = d - p
+	local segLen = seg.Magnitude
+	if segLen < 0.5 then
+		return desiredPos
+	end
+	local segDir = seg / segLen
+	if (p - b).Magnitude < activeR and (p - b):Dot(segDir) > 0 then
+		return desiredPos
+	end
+	local t = math.clamp((b - p):Dot(segDir) / segLen, 0, 1)
+	local closest = p + seg * t
+	local distToSeg = (b - closest).Magnitude
+	if distToSeg >= activeR then
+		if distToSeg >= activeR + 3.0 then
+			Nav.avoidSide = 0
+		end
+		return desiredPos
+	end
+	if Nav.avoidSide == 0 then
+		local cross = seg.X * (b.Z - p.Z) - seg.Z * (b.X - p.X)
+		Nav.avoidSide = if cross >= 0 then 1 else -1
+	end
+	local perp = if Nav.avoidSide > 0
+		then Vector3.new(segDir.Z, 0, -segDir.X)
+		else Vector3.new(-segDir.Z, 0, segDir.X)
+	local detour = b + perp * (activeR + 1.5)
+	return Vector3.new(detour.X, desiredPos.Y, detour.Z)
 end
 
 local function dispatchAsyncPath(gen, fromPos, toPos)
@@ -1553,20 +1682,15 @@ local function dispatchAsyncPath(gen, fromPos, toPos)
 		Nav.computing = false
 		Nav.lastRecomputeAt = os.clock()
 		if wps and #wps > 0 then
+			local curChar = LocalPlayer.Character
+			local curRoot = curChar and curChar:FindFirstChild("HumanoidRootPart")
+			local refPos = if curRoot then curRoot.Position else fromPos
 			Nav.waypoints = wps
-			local startIdx = 1
-			if #wps > 1 then
-				local d1 = (Vector3.new(wps[1].Position.X, 0, wps[1].Position.Z) - Vector3.new(fromPos.X, 0, fromPos.Z)).Magnitude
-				if d1 <= 4.0 then
-					startIdx = 2
-				end
-			end
-			Nav.index = startIdx
+			Nav.index = computeStartWaypointIndex(wps, refPos)
 		else
 			table.clear(Nav.waypoints)
 			Nav.index = 1
 		end
-		Nav.lastMoveIssuedAt = 0
 	end)
 end
 
@@ -1626,7 +1750,7 @@ task.spawn(function()
 				while Nav.index < #Nav.waypoints do
 					local wp = Nav.waypoints[Nav.index]
 					local horiz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
-					if horiz <= 4.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6.5 then
+					if horiz <= 5.0 and math.abs(root.Position.Y - wp.Position.Y) <= 6.5 then
 						Nav.index += 1
 					else
 						break
@@ -1639,7 +1763,16 @@ task.spawn(function()
 						Nav.lastJumpAt = now
 						humanoid.Jump = true
 					end
-					desiredMovePos = wp.Position
+					if Nav.index == #Nav.waypoints then
+						local lastHoriz = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
+						if lastHoriz <= 5.5 and math.abs(root.Position.Y - wp.Position.Y) <= 6.5 then
+							desiredMovePos = goal
+						else
+							desiredMovePos = wp.Position
+						end
+					else
+						desiredMovePos = wp.Position
+					end
 				end
 			else
 				desiredMovePos = goal
@@ -1649,6 +1782,7 @@ task.spawn(function()
 			end
 
 			if desiredMovePos then
+				desiredMovePos = applyBenchAvoidance(root.Position, desiredMovePos, goal)
 				local targetChanged = (Nav.lastMoveTarget == nil) or ((Nav.lastMoveTarget - desiredMovePos).Magnitude > 0.75)
 				if targetChanged or (now - Nav.lastMoveIssuedAt >= 1.8) then
 					Nav.lastMoveTarget = desiredMovePos
@@ -1691,10 +1825,15 @@ function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 		return false
 	end
 
+	local goalFlatShift = if Nav.goalPos
+		then Vector3.new(Nav.goalPos.X - targetPos.X, 0, Nav.goalPos.Z - targetPos.Z).Magnitude
+		else math.huge
+	local goalYShift = if Nav.goalPos then math.abs(Nav.goalPos.Y - targetPos.Y) else math.huge
 	local goalShifted = (not Nav.active)
 		or (Nav.owner ~= reqOwner)
 		or (Nav.goalPos == nil)
-		or ((Nav.goalPos - targetPos).Magnitude > 4.5)
+		or (goalFlatShift > 4.5)
+		or (goalYShift > 10.0)
 
 	Nav.owner = reqOwner
 	Nav.priority = reqPriority
@@ -1712,8 +1851,9 @@ function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 		Nav.lastMoveTarget = nil
 		Nav.lastProgressPos = root.Position
 		Nav.lastProgressAt = now
+		Nav.avoidSide = 0
 
-		if (root.Position - targetPos).Magnitude > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos) then
+		if flatDist > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos) then
 			dispatchAsyncPath(Nav.navGen, root.Position, targetPos)
 		end
 	end
@@ -1753,30 +1893,162 @@ function Fn.getPullUpBarMarker()
 	end)
 end
 
-function Fn.getBenchTargetPosition()
-	local barMarker = Fn.getPullUpBarMarker()
-	if barMarker then
-		local pos = barMarker.Position
-		return Vector3.new(pos.X, pos.Y + Data.BENCH_RING_Y_OFFSET, pos.Z)
-	end
-	local plot = Fn.getOwnPlot()
-	if plot then
-		local barFolder = plot:FindFirstChild("ClientPullUpBar")
-		if barFolder then
-			for _, model in ipairs(barFolder:GetChildren()) do
-				if model:IsA("Model") then
-					local mat = model:FindFirstChild("Mat")
-					if mat and mat:IsA("BasePart") then
-						return mat.Position
+function Fn.getBenchTriggerRadius()
+	return cacheGet("benchTriggerRadius", 2.0, function()
+		local rawRadius = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "TRIGGER_RADIUS")
+		if typeof(rawRadius) == "number" and rawRadius > 0 then
+			return rawRadius
+		end
+		local plot = Fn.getOwnPlot()
+		local setup = plot and plot:FindFirstChild("ClientPullUpBarSetup")
+		local ring = setup and setup:FindFirstChild("PullUpRangeRing")
+		if ring and ring:IsA("Model") then
+			local okPiv, piv = pcall(function()
+				return ring:GetPivot()
+			end)
+			if okPiv and typeof(piv) == "CFrame" then
+				local maxR = 0
+				for _, child in ipairs(ring:GetChildren()) do
+					if child:IsA("BasePart") then
+						local localPos = piv:PointToObjectSpace(child.Position)
+						local r = Vector3.new(localPos.X, 0, localPos.Z).Magnitude
+						if r > maxR then
+							maxR = r
+						end
 					end
-					if model.PrimaryPart then
-						return model.PrimaryPart.Position
+				end
+				if maxR > 0 then
+					return maxR
+				end
+			end
+		end
+		return 7.5
+	end)
+end
+
+function Fn.getBenchTargetPosition()
+	return cacheGet("benchTargetPos", 1.5, function()
+		local barMarker = Fn.getPullUpBarMarker()
+		if barMarker then
+			local getBarCf = typeof(Mod.PullUpBarConfig) == "table" and safeGetFn(Mod.PullUpBarConfig, "GetBarCFrame")
+			local rawOff = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "RANGE_RING_HEIGHT_OFFSET")
+			local yOff = if typeof(rawOff) == "number" then rawOff else Data.BENCH_RING_Y_OFFSET
+			if getBarCf then
+				local okCf, barCf = pcall(getBarCf, barMarker.CFrame)
+				if okCf and typeof(barCf) == "CFrame" then
+					return Vector3.new(barCf.Position.X, barMarker.Position.Y + yOff, barCf.Position.Z)
+				end
+			end
+		end
+		local plot = Fn.getOwnPlot()
+		if plot then
+			local setup = plot:FindFirstChild("ClientPullUpBarSetup")
+			local ring = setup and setup:FindFirstChild("PullUpRangeRing")
+			if ring and ring:IsA("Model") then
+				local okPiv, piv = pcall(function()
+					return ring:GetPivot()
+				end)
+				if okPiv and typeof(piv) == "CFrame" then
+					return piv.Position
+				end
+			end
+		end
+		if barMarker then
+			local pos = barMarker.Position
+			return Vector3.new(pos.X, pos.Y + Data.BENCH_RING_Y_OFFSET, pos.Z)
+		end
+		if plot then
+			local barFolder = plot:FindFirstChild("ClientPullUpBar")
+			if barFolder then
+				for _, model in ipairs(barFolder:GetChildren()) do
+					if model:IsA("Model") then
+						local mat = model:FindFirstChild("Mat")
+						if mat and mat:IsA("BasePart") then
+							return mat.Position
+						end
+						if model.PrimaryPart then
+							return model.PrimaryPart.Position
+						end
 					end
 				end
 			end
 		end
+		return nil
+	end)
+end
+
+function Fn.exitBenchAndStepOff(owner, towardPos, shouldKeep)
+	if not Fn.isOnBench() then
+		return false
 	end
-	return nil
+	if owner then
+		Fn.stopWalk(owner)
+	end
+	Fn.stopWalk("Bench")
+	Fn.stopPullUpBar()
+	local exitDeadline = os.clock() + 1.2
+	local lastRetry = os.clock()
+	while isAlive() and Fn.isOnBench() and os.clock() < exitDeadline do
+		if shouldKeep and not shouldKeep() then
+			break
+		end
+		if (os.clock() - lastRetry) >= 0.3 then
+			lastRetry = os.clock()
+			Fn.stopPullUpBar()
+		end
+		task.wait(0.1)
+	end
+	Fn.enforceBenchShiftUnlock()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and humanoid.Sit then
+		pcall(function()
+			humanoid.Sit = false
+		end)
+	end
+	if Fn.isOnBench() then
+		return false
+	end
+	local benchPos = Fn.getBenchTargetPosition()
+	local clearDist = Fn.getBenchTriggerRadius() + 2.5
+	local targetDist = clearDist + 1.5
+	if benchPos and humanoid and root and humanoid.Health > 0 and math.abs(root.Position.Y - benchPos.Y) <= 10.0 then
+		local flatToBench = Vector3.new(root.Position.X - benchPos.X, 0, root.Position.Z - benchPos.Z)
+		if flatToBench.Magnitude < clearDist then
+			local away = flatToBench
+			if away.Magnitude < 0.5 and towardPos then
+				away = Vector3.new(towardPos.X - benchPos.X, 0, towardPos.Z - benchPos.Z)
+			end
+			if away.Magnitude < 0.5 then
+				away = Vector3.new(0, 0, 1)
+			end
+			local exitPos = Vector3.new(benchPos.X, root.Position.Y, benchPos.Z) + away.Unit * targetDist
+			local stepDeadline = os.clock() + 1.2
+			while isAlive() and os.clock() < stepDeadline do
+				if shouldKeep and not shouldKeep() then
+					break
+				end
+				local curChar = LocalPlayer.Character
+				local curRoot = curChar and curChar:FindFirstChild("HumanoidRootPart")
+				local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+				if not (curRoot and curHum and curHum.Health > 0) then
+					break
+				end
+				if Vector3.new(curRoot.Position.X - benchPos.X, 0, curRoot.Position.Z - benchPos.Z).Magnitude >= clearDist then
+					break
+				end
+				if Fn.isOnBench() then
+					Fn.stopPullUpBar()
+				else
+					Fn.stepWalkTo(Vector3.new(exitPos.X, curRoot.Position.Y, exitPos.Z), 2.0, "BenchExit", 88)
+				end
+				task.wait(0.08)
+			end
+			Fn.stopWalk("BenchExit")
+		end
+	end
+	return true
 end
 
 function Fn.getRollStationPosition()
@@ -3206,6 +3478,14 @@ function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
 			break
 		end
 
+		if Fn.isOnBench() then
+			Fn.exitBenchAndStepOff("Santa", targetPart.Position, function()
+				return State.autoPresentEnabled and not Fn.isUlanActive()
+			end)
+			task.wait(0.08)
+			continue
+		end
+
 		local goal = Vector3.new(targetPart.Position.X, root.Position.Y, targetPart.Position.Z)
 		Fn.updateStatusReadout("Auto Present")
 		if Fn.stepWalkTo(goal, stopRange, "Santa", 95) then
@@ -3300,8 +3580,10 @@ function Fn.collectChristmasWorldTargets()
 		Fn.stopWalk("Bench")
 		Fn.stopWalk("Roll")
 
-		if Fn.stopPullUpBar() then
-			task.wait(0.45)
+		if Fn.isOnBench() then
+			Fn.exitBenchAndStepOff("Santa", nil, function()
+				return State.autoPresentEnabled and not Fn.isUlanActive()
+			end)
 		end
 
 		local rawActDist = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "ACTIVATION_DISTANCE")
@@ -3489,6 +3771,8 @@ end
 
 local ActiveUlanDrops = {}
 local UlanCatchTimes = {}
+local ulanPolling = false
+local lastUlanDropKey = nil
 local HookedUlanRemotes = setmetatable({}, { __mode = "k" })
 local UlanDropHooked = false
 local UlanCaughtHooked = false
@@ -3660,6 +3944,7 @@ function Fn.catchUlanDrops()
 
 	if not isUlanEventRunning() then
 		table.clear(ActiveUlanDrops)
+		lastUlanDropKey = nil
 		Fn.stopWalk("BalutRain")
 		return 0
 	end
@@ -3672,9 +3957,11 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
-	if Fn.isOnPullUpBar() then
-		Fn.stopPullUpBar()
-		task.wait(0.4)
+	if Fn.isOnBench() then
+		Fn.exitBenchAndStepOff("BalutRain", nil, function()
+			return State.autoBalutRainEnabled
+		end)
+		return 0
 	end
 
 	local now = Workspace:GetServerTimeNow()
@@ -3689,23 +3976,32 @@ function Fn.catchUlanDrops()
 
 	local pollInterval = if hasAny then 2.0 else 0.75
 	local pollStart = os.clock()
-	if pollStart - Timers.ulanPoll >= pollInterval then
+	if not ulanPolling and pollStart - Timers.ulanPoll >= pollInterval then
+		ulanPolling = true
 		Timers.ulanPoll = pollStart
-		local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
-		if ok and typeof(drops) == "table" then
-			local validKeys = {}
-			for _, tuple in ipairs(drops) do
-				if typeof(tuple) == "table" and tuple[1] ~= nil and typeof(tuple[2]) == "Vector3" then
-					validKeys[tostring(tuple[1])] = true
-					registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
+		task.spawn(function()
+			pcall(function()
+				local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
+				if not isAlive() or not State.autoBalutRainEnabled or not isUlanEventRunning() then
+					return
 				end
-			end
-			for k, drop in pairs(ActiveUlanDrops) do
-				if not validKeys[k] and (typeof(drop) ~= "table" or (drop.seenAt or 0) < pollStart) then
-					ActiveUlanDrops[k] = nil
+				if ok and typeof(drops) == "table" then
+					local validKeys = {}
+					for _, tuple in ipairs(drops) do
+						if typeof(tuple) == "table" and tuple[1] ~= nil and typeof(tuple[2]) == "Vector3" then
+							validKeys[tostring(tuple[1])] = true
+							registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
+						end
+					end
+					for k, drop in pairs(ActiveUlanDrops) do
+						if not validKeys[k] and (typeof(drop) ~= "table" or (drop.seenAt or 0) < pollStart) then
+							ActiveUlanDrops[k] = nil
+						end
+					end
 				end
-			end
-		end
+			end)
+			ulanPolling = false
+		end)
 	end
 
 	local pickupRadius = getUlanConfigValues()
@@ -3724,8 +4020,21 @@ function Fn.catchUlanDrops()
 	local maxPerSec = if typeof(rawMaxRate) == "number" and rawMaxRate > 0 then math.floor(rawMaxRate) else 8
 	local caught = 0
 	local bestDrop = nil
+	local bestKey = nil
 	local bestLanded = false
 	local bestScore = math.huge
+	local curDrop = lastUlanDropKey and ActiveUlanDrops[lastUlanDropKey]
+	local curLanded = false
+	local curScore = math.huge
+	if typeof(curDrop) == "table" and typeof(curDrop.pos) == "Vector3" and typeof(curDrop.goneAt) == "number" and now < curDrop.goneAt then
+		local curFlat = ((root.Position - curDrop.pos) * Vector3.new(1, 0, 1)).Magnitude
+		local curPrio = ULAN_TIER_PRIORITY[tostring(curDrop.tierId)] or 5
+		curLanded = now >= curDrop.landsAt
+		curScore = curFlat + (curPrio * 8)
+	else
+		curDrop = nil
+		lastUlanDropKey = nil
+	end
 
 	for k, drop in pairs(ActiveUlanDrops) do
 		if now >= drop.goneAt then
@@ -3743,6 +4052,7 @@ function Fn.catchUlanDrops()
 			bestLanded = isLanded
 			bestScore = score
 			bestDrop = drop
+			bestKey = k
 		end
 
 		if now >= drop.landsAt and flatDist <= catchRadius and yDiff < 12 and (root.Position - drop.pos).Magnitude <= catchRadius then
@@ -3758,6 +4068,14 @@ function Fn.catchUlanDrops()
 			end
 		end
 	end
+
+	if curDrop and ActiveUlanDrops[lastUlanDropKey] ~= nil and bestDrop ~= curDrop then
+		if (curLanded and not bestLanded) or (curLanded == bestLanded and curScore <= bestScore + 10) then
+			bestDrop = curDrop
+			bestKey = lastUlanDropKey
+		end
+	end
+	lastUlanDropKey = if bestDrop and ActiveUlanDrops[bestKey] ~= nil then bestKey else nil
 
 	if bestDrop and typeof(bestDrop.pos) == "Vector3" then
 		Fn.updateStatusReadout("Balut Rain")
@@ -5788,6 +6106,7 @@ local function syncGameData()
 			{ key = "NightMarketConfig", name = "NightMarketConfig" },
 			{ key = "InventoryConfig", name = "InventoryConfig" },
 			{ key = "AnimalsConfig", name = "AnimalsConfig" },
+			{ key = "PullUpBarConfig", name = "PullUpBarConfig" },
 		}
 
 		for _, item in ipairs(priorityTargets) do
@@ -6735,7 +7054,9 @@ do
 			end
 			if Fn.isOnPullUpBar() then
 				Fn.stopWalk("Bench")
-				if State.autoBenchEnabled or State.fullAfkEnabled then
+				local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
+				local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+				if Fn.isBenchWorkActive() and not Fn.hasActivePriorityOverride() and not buyBlocking and not throwBlocking then
 					Fn.tryClickX2()
 				end
 			end
@@ -6744,7 +7065,12 @@ do
 
 	if PullUpBarX2Active then
 		trackConnection(PullUpBarX2Active.Changed, function()
-			if isAlive() and not Fn.isPullUpBarX2Active() and (State.autoBenchEnabled or State.fullAfkEnabled) then
+			if not isAlive() or Fn.isPullUpBarX2Active() then
+				return
+			end
+			local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
+			local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+			if Fn.isBenchWorkActive() and not Fn.hasActivePriorityOverride() and not buyBlocking and not throwBlocking then
 				Fn.tryClickX2()
 			end
 		end)
@@ -6904,18 +7230,22 @@ task.spawn(function()
 			Fn.fireEquipBestPets()
 		end
 		if Fn.isBenchWorkActive() then
-			if Fn.isOnPullUpBar() then
+			local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
+			local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+			local prioBlocking = Fn.hasActivePriorityOverride()
+			if Fn.isOnBench() then
 				Fn.stopWalk("Bench")
-				Fn.ensureButtonHooked()
-				Fn.tryClickX2()
-			elseif not Fn.hasActivePriorityOverride() then
-				local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
-				local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+				if not prioBlocking and not buyBlocking and not throwBlocking then
+					Fn.ensureButtonHooked()
+					Fn.tryClickX2()
+				end
+			elseif not prioBlocking then
 				if not buyBlocking and not throwBlocking then
 					local benchPos = Fn.getBenchTargetPosition()
 					if benchPos then
+						local benchStop = math.max(2, math.min(4, Fn.getBenchTriggerRadius() - 2.0))
 						Fn.updateStatusReadout(if State.fullAfkEnabled then "Full AFK: Bench" else "Auto Bench")
-						Fn.stepWalkTo(benchPos, 4, "Bench", 50)
+						Fn.stepWalkTo(benchPos, benchStop, "Bench", 50)
 					else
 						Fn.stopWalk("Bench")
 					end
@@ -7157,9 +7487,11 @@ task.spawn(function()
 			if not (humanoid and root and humanoid.Health > 0 and stationPos) then
 				Fn.stopWalk("Roll")
 				task.wait(0.35)
-			elseif Fn.isOnPullUpBar() then
-				Fn.stopPullUpBar()
-				task.wait(0.4)
+			elseif Fn.isOnBench() then
+				Fn.exitBenchAndStepOff("Roll", stationPos, function()
+					return not Fn.hasActivePriorityOverride() and (Fn.isBuyBalutsWorkActive() or State.autoUpgradeRollEnabled)
+				end)
+				task.wait(0.12)
 			else
 				local rawMaxDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_DISTANCE")
 				local rawBuyDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "BUY_PROMPT_DISTANCE")
