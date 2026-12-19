@@ -151,6 +151,9 @@ local State = {
 	autoAguinaldoEnabled = false,
 	aguinaldoBusy = false,
 	aguinaldoNextAt = 0,
+	autoOfflineEarningsEnabled = false,
+	offlineEarningsBusy = false,
+	offlineEarningsDone = false,
 	currentAction = "Idle",
 	hookedButton = nil,
 	resetConfigConfirming = false,
@@ -180,6 +183,7 @@ local Timers = {
 	lastEventCutsceneSkip = 0,
 	dailyRewardsNextAt = 0,
 	simbangNextAt = 0,
+	offlineEarningsNextAt = 0,
 }
 
 local UI = {
@@ -4097,6 +4101,10 @@ local function bindRewardValue(inst)
 		trackConnection(inst.Changed, function()
 			Timers.simbangNextAt = 0
 		end)
+	elseif inst.Name == "TutorialCompleted" then
+		trackConnection(inst.Changed, function()
+			Timers.offlineEarningsNextAt = 0
+		end)
 	end
 end
 
@@ -4130,7 +4138,7 @@ function Fn.bindRewardWatchers()
 	end
 	RewardWatchStarted = true
 	if PlayerData then
-		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "SimbangGabiCount", "SimbangGabiLastDay" }) do
+		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "SimbangGabiCount", "SimbangGabiLastDay", "TutorialCompleted" }) do
 			bindRewardValue(PlayerData:FindFirstChild(name))
 		end
 		trackConnection(PlayerData.ChildAdded, bindRewardValue)
@@ -4366,6 +4374,105 @@ function Fn.runAguinaldoStep()
 		State.aguinaldoNextAt = os.clock() + 5
 	end
 	State.aguinaldoBusy = false
+	return claimed
+end
+
+local function getOfflineRemoteName(key)
+	local rc = typeof(Mod.RemoteConfig) == "table" and Mod.RemoteConfig or nil
+	local section = rc and typeof(rc.OfflineEarnings) == "table" and rc.OfflineEarnings or nil
+	local entry = section and typeof(section[key]) == "table" and section[key] or nil
+	if entry and typeof(entry.Name) == "string" and entry.Name ~= "" then
+		return entry.Name
+	end
+	local ok, mod = pcall(function()
+		local shared = ReplicatedStorage:FindFirstChild("Shared")
+		local configs = shared and shared:FindFirstChild("Configs")
+		local rcInst = configs and configs:FindFirstChild("RemoteConfig")
+		if rcInst and rcInst:IsA("ModuleScript") then
+			return require(rcInst)
+		end
+		return nil
+	end)
+	if ok and typeof(mod) == "table" then
+		local sec = typeof(mod.OfflineEarnings) == "table" and mod.OfflineEarnings or nil
+		local ent = sec and typeof(sec[key]) == "table" and sec[key] or nil
+		if ent and typeof(ent.Name) == "string" and ent.Name ~= "" then
+			return ent.Name
+		end
+	end
+	return nil
+end
+
+local function formatOfflineReward(cashVal, secsVal)
+	local cashNum = typeof(cashVal) == "number" and cashVal or 0
+	local secsNum = typeof(secsVal) == "number" and secsVal or 0
+	local cashText = tostring(math.floor(cashNum))
+	local secsText = tostring(math.floor(secsNum)) .. "s"
+	pcall(function()
+		local shared = ReplicatedStorage:FindFirstChild("Shared")
+		local pkgs = shared and shared:FindFirstChild("Packages")
+		local nfMod = pkgs and pkgs:FindFirstChild("NumberFormat")
+		local tfMod = pkgs and pkgs:FindFirstChild("TimeFormat")
+		if nfMod and nfMod:IsA("ModuleScript") then
+			local nf = require(nfMod)
+			if typeof(nf) == "table" and typeof(nf.Format) == "function" then
+				cashText = nf.Format(cashNum)
+			end
+		end
+		if tfMod and tfMod:IsA("ModuleScript") then
+			local tf = require(tfMod)
+			if typeof(tf) == "table" and typeof(tf.FormatDuration) == "function" then
+				secsText = tf.FormatDuration(secsNum)
+			end
+		end
+	end)
+	return cashText, secsText
+end
+
+function Fn.runOfflineEarningsCheck()
+	if not isAlive() or not State.autoOfflineEarningsEnabled or State.offlineEarningsBusy or State.offlineEarningsDone then
+		return false
+	end
+	if os.clock() < Timers.offlineEarningsNextAt then
+		return false
+	end
+	local tut = PlayerData and PlayerData:FindFirstChild("TutorialCompleted")
+	if tut and tut:IsA("BoolValue") and not tut.Value then
+		Timers.offlineEarningsNextAt = os.clock() + 10
+		return false
+	end
+	local statusName = getOfflineRemoteName("GetStatus")
+	local claimName = getOfflineRemoteName("Claim")
+	if not statusName or not claimName then
+		Timers.offlineEarningsNextAt = os.clock() + 30
+		return false
+	end
+	State.offlineEarningsBusy = true
+	local claimed = false
+	local okCall = pcall(function()
+		local statusOk, status = Fn.invokeRemoteByName(statusName)
+		if not statusOk then
+			Timers.offlineEarningsNextAt = os.clock() + 15
+		elseif typeof(status) ~= "table" then
+			State.offlineEarningsDone = true
+		elseif typeof(status.Cash) == "number" and status.Cash <= 0 then
+			State.offlineEarningsDone = true
+		else
+			local claimOk, claimRes = Fn.invokeRemoteByName(claimName)
+			if claimOk and claimRes ~= false then
+				State.offlineEarningsDone = true
+				claimed = true
+				local cashText, secsText = formatOfflineReward(status.Cash, status.Seconds)
+				notify("Offline Earnings", "Claimed +" .. cashText .. " Cash (" .. secsText .. ").", 3)
+			else
+				Timers.offlineEarningsNextAt = os.clock() + 10
+			end
+		end
+	end)
+	if not okCall then
+		Timers.offlineEarningsNextAt = os.clock() + 15
+	end
+	State.offlineEarningsBusy = false
 	return claimed
 end
 
@@ -4885,8 +4992,12 @@ function Fn.resetConfigToDefaults()
 	State.autoAguinaldoEnabled = false
 	State.aguinaldoBusy = false
 	State.aguinaldoNextAt = 0
+	State.autoOfflineEarningsEnabled = false
+	State.offlineEarningsBusy = false
+	State.offlineEarningsDone = false
 	Timers.dailyRewardsNextAt = 0
 	Timers.simbangNextAt = 0
+	Timers.offlineEarningsNextAt = 0
 	resetThrowRearmState()
 
 	Fn.clearNav()
@@ -4915,6 +5026,7 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.autoDailyRewardsToggle, val = false },
 		{ ctrl = UI.controls.autoSimbangGabiToggle, val = false },
 		{ ctrl = UI.controls.autoAguinaldoToggle, val = false },
+		{ ctrl = UI.controls.autoOfflineEarningsToggle, val = false },
 		{ ctrl = UI.controls.antiAfkToggle, val = true },
 	}
 
@@ -5250,8 +5362,12 @@ local function cleanup()
 	State.autoAguinaldoEnabled = false
 	State.aguinaldoBusy = false
 	State.aguinaldoNextAt = 0
+	State.autoOfflineEarningsEnabled = false
+	State.offlineEarningsBusy = false
+	State.offlineEarningsDone = false
 	Timers.dailyRewardsNextAt = 0
 	Timers.simbangNextAt = 0
+	Timers.offlineEarningsNextAt = 0
 	resetThrowRearmState()
 	ThrowMeta.hookedThrowGui = nil
 	State.hookedThrowChoices = nil
@@ -5443,6 +5559,19 @@ do
 			State.autoDailyRewardsEnabled = enabled
 			if enabled then
 				Timers.dailyRewardsNextAt = 0
+			end
+		end,
+	})
+
+	UI.controls.autoOfflineEarningsToggle = Tabs.main:CreateToggle({
+		Name = "Auto Offline Earnings",
+		CurrentValue = false,
+		Flag = "AutoOfflineEarnings",
+		Callback = function(enabled)
+			State.autoOfflineEarningsEnabled = enabled
+			if enabled then
+				State.offlineEarningsDone = false
+				Timers.offlineEarningsNextAt = 0
 			end
 		end,
 	})
@@ -6641,6 +6770,9 @@ task.spawn(function()
 		end
 		if State.autoSimbangGabiEnabled then
 			pcall(Fn.runSimbangGabiCheck)
+		end
+		if State.autoOfflineEarningsEnabled and not State.offlineEarningsDone then
+			pcall(Fn.runOfflineEarningsCheck)
 		end
 		task.wait(1.0)
 	end
