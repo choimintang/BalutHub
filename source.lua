@@ -51,14 +51,12 @@ end
 local SharedFolder = ReplicatedStorage:WaitForChild("Shared", 10)
 local dataLoadedAttr = "DataLoaded"
 local bootWaitTimeout = 10
-local loadedDataConfig = nil
 do
 	local configsFolder = SharedFolder and SharedFolder:WaitForChild("Configs", 10)
 	local dataConfigMod = configsFolder and configsFolder:FindFirstChild("DataConfig", true)
 	if dataConfigMod and dataConfigMod:IsA("ModuleScript") then
 		local okCfg, cfg = pcall(require, dataConfigMod)
 		if okCfg and typeof(cfg) == "table" then
-			loadedDataConfig = cfg
 			if typeof(cfg.DATA_LOADED_ATTRIBUTE) == "string" and cfg.DATA_LOADED_ATTRIBUTE ~= "" then
 				dataLoadedAttr = cfg.DATA_LOADED_ATTRIBUTE
 			end
@@ -331,7 +329,6 @@ local function normalizeFoodKey(name)
 end
 
 local Mod = {
-	DataConfig = loadedDataConfig,
 	RequestX2 = NetFolder:FindFirstChild("RE/RequestPullUpBarX2Boost"),
 	StopTraining = NetFolder:FindFirstChild("RE/RequestPullUpBarStopTraining"),
 	RollFood = NetFolder:FindFirstChild("RF/RollFood"),
@@ -952,17 +949,15 @@ local function fireGuiButton(btn, useAlt)
 		end
 	end
 
-	if not fired then
+	if not fired and VirtualInputManager and GuiService then
 		pcall(function()
-			local vim = game:GetService("VirtualInputManager")
-			local guiService = game:GetService("GuiService")
-			local inset = guiService:GetGuiInset()
+			local inset = GuiService:GetGuiInset()
 			local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
 			local offsetY = if screenGui and screenGui.IgnoreGuiInset then 0 else inset.Y
 			local pos = btn.AbsolutePosition + (btn.AbsoluteSize * 0.5)
 			local x, y = pos.X, pos.Y + offsetY
-			vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-			vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 		end)
 	end
 end
@@ -1281,22 +1276,22 @@ function Fn.invokeRemoteByName(remoteName, ...)
 	if typeof(remoteName) ~= "string" or remoteName == "" then
 		return false, nil, nil
 	end
-	local args = { ... }
+	local args = table.pack(...)
 	local rf = NetFolder:FindFirstChild("RF/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
 	if rf and rf:IsA("RemoteFunction") then
-		local packed = table.pack(pcall(rf.InvokeServer, rf, table.unpack(args)))
+		local packed = table.pack(pcall(rf.InvokeServer, rf, table.unpack(args, 1, args.n)))
 		return packed[1], packed[2], packed[3]
 	end
 	local re = NetFolder:FindFirstChild("RE/" .. remoteName) or NetFolder:FindFirstChild(remoteName)
 	if re and re:IsA("RemoteEvent") then
 		local ok = pcall(function()
-			re:FireServer(table.unpack(args))
+			re:FireServer(table.unpack(args, 1, args.n))
 		end)
 		return ok, nil, nil
 	end
 	if Mod.NetModule and typeof(Mod.NetModule.Invoke) == "function" then
 		local packed = table.pack(pcall(function()
-			return Mod.NetModule:Invoke(remoteName, table.unpack(args))
+			return Mod.NetModule:Invoke(remoteName, table.unpack(args, 1, args.n))
 		end))
 		if packed[1] then
 			return true, packed[2], packed[3]
@@ -2677,6 +2672,7 @@ end
 local _nightVendorCache = { part = nil, prompt = nil, at = 0, missAt = 0 }
 local HookedVendorRemotes = setmetatable({}, { __mode = "k" })
 local VendorWatchStarted = false
+local VendorChangedHooked = false
 
 function Fn.getVendorRemainingSeconds()
 	local rem = Workspace:GetAttribute("VendorRemainingSeconds")
@@ -2763,10 +2759,16 @@ function Fn.isNightVendorActive()
 end
 
 function Fn.setupVendorListeners()
-	local changedEv = NetFolder:FindFirstChild("RE/VendorChanged") or NetFolder:FindFirstChild("VendorChanged")
-	if changedEv and changedEv:IsA("RemoteEvent") and not HookedVendorRemotes[changedEv] then
-		HookedVendorRemotes[changedEv] = true
-		trackConnection(changedEv.OnClientEvent, function()
+	if VendorChangedHooked and VendorWatchStarted then
+		return
+	end
+	if not VendorChangedHooked then
+		local changedEv = NetFolder:FindFirstChild("RE/VendorChanged") or NetFolder:FindFirstChild("VendorChanged")
+		if changedEv and changedEv:IsA("RemoteEvent") then
+			VendorChangedHooked = true
+			if not HookedVendorRemotes[changedEv] then
+				HookedVendorRemotes[changedEv] = true
+				trackConnection(changedEv.OnClientEvent, function()
 			if not isAlive() then
 				return
 			end
@@ -2777,8 +2779,10 @@ function Fn.setupVendorListeners()
 			Fn.resetVendorSession("changed_" .. tostring(math.floor(os.clock())))
 			State.vendorBusy = false
 			Timers.nightVendorCheck = 0
-			Fn.stopWalk("NightVendor")
-		end)
+					Fn.stopWalk("NightVendor")
+				end)
+			end
+		end
 	end
 	if VendorWatchStarted then
 		return
@@ -3371,6 +3375,8 @@ end
 local ActiveUlanDrops = {}
 local UlanCatchTimes = {}
 local HookedUlanRemotes = setmetatable({}, { __mode = "k" })
+local UlanDropHooked = false
+local UlanCaughtHooked = false
 local ULAN_TIER_PRIORITY = {
 	Bahaghari = 1,
 	Regalo = 2,
@@ -3463,25 +3469,38 @@ local function discoverUlanRemotes()
 end
 
 function Fn.setupUlanListeners()
+	if UlanDropHooked and UlanCaughtHooked then
+		return
+	end
 	local rem = discoverUlanRemotes()
-	local dropEv = NetFolder:FindFirstChild("RE/" .. rem.drop) or NetFolder:FindFirstChild(rem.drop)
-	if dropEv and dropEv:IsA("RemoteEvent") and not HookedUlanRemotes[dropEv] then
-		HookedUlanRemotes[dropEv] = true
-		trackConnection(dropEv.OnClientEvent, function(id, pos, tierId, landsAt)
-			if isAlive() then
-				registerUlanDrop(id, pos, tierId, landsAt)
+	if not UlanDropHooked then
+		local dropEv = NetFolder:FindFirstChild("RE/" .. rem.drop) or NetFolder:FindFirstChild(rem.drop)
+		if dropEv and dropEv:IsA("RemoteEvent") then
+			UlanDropHooked = true
+			if not HookedUlanRemotes[dropEv] then
+				HookedUlanRemotes[dropEv] = true
+				trackConnection(dropEv.OnClientEvent, function(id, pos, tierId, landsAt)
+					if isAlive() then
+						registerUlanDrop(id, pos, tierId, landsAt)
+					end
+				end)
 			end
-		end)
+		end
 	end
 
-	local caughtEv = NetFolder:FindFirstChild("RE/" .. rem.caught) or NetFolder:FindFirstChild(rem.caught)
-	if caughtEv and caughtEv:IsA("RemoteEvent") and not HookedUlanRemotes[caughtEv] then
-		HookedUlanRemotes[caughtEv] = true
-		trackConnection(caughtEv.OnClientEvent, function(id)
-			if isAlive() then
-				removeUlanDropById(id)
+	if not UlanCaughtHooked then
+		local caughtEv = NetFolder:FindFirstChild("RE/" .. rem.caught) or NetFolder:FindFirstChild(rem.caught)
+		if caughtEv and caughtEv:IsA("RemoteEvent") then
+			UlanCaughtHooked = true
+			if not HookedUlanRemotes[caughtEv] then
+				HookedUlanRemotes[caughtEv] = true
+				trackConnection(caughtEv.OnClientEvent, function(id)
+					if isAlive() then
+						removeUlanDropById(id)
+					end
+				end)
 			end
-		end)
+		end
 	end
 end
 
@@ -3509,7 +3528,7 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
-	if State.christmasBusy or State.santaWishBusy then
+	if State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy then
 		Fn.stopWalk("BalutRain")
 		return 0
 	end
@@ -3904,10 +3923,12 @@ local function findSantaWishPrompt(spotPos, talkDist, ev)
 		for _, desc in ipairs(container:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") and desc.Enabled then
 				local pos = getSantaWishPromptWorldPos(desc)
-				local dist = if pos then (pos - spotPos).Magnitude else 0
-				if dist <= bestDist then
-					bestPrompt = desc
-					bestDist = dist
+				if pos then
+					local dist = (pos - spotPos).Magnitude
+					if dist <= bestDist then
+						bestPrompt = desc
+						bestDist = dist
+					end
 				end
 			end
 		end
@@ -5026,17 +5047,20 @@ function Fn.installGameHooks()
 		end
 		if writeHookField(Mod.ThrowInput, "WaitForPress", function(...)
 			if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
-				Timers.lastThrowCdAt = os.clock()
 				local character = LocalPlayer.Character
 				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
 				if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
 					Fn.enforceAllowedEquippedBalut(character)
 					task.wait(0.05)
+					if not isAlive() or not Fn.isThrowWorkActive() or Fn.hasInThrowOverride() then
+						return Mod.origWaitForPress(...)
+					end
 					heldTool = character and character:FindFirstChildWhichIsA("Tool")
 					if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
 						return Mod.origWaitForPress(...)
 					end
 				end
+				Timers.lastThrowCdAt = os.clock()
 				if State.skipThrowEnabled then
 					task.wait()
 				else
@@ -5176,6 +5200,7 @@ function Fn.installGameHooks()
 		end
 	end
 
+	if not Fn.waitThrowCooldown then
 	Fn.waitThrowCooldown = function(requireCanAgain, canThrowAgain)
 		local cd = (typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)) or 3
 		if cd < 0 then
@@ -5204,6 +5229,7 @@ function Fn.installGameHooks()
 			task.wait(math.min(0.1, deadline - t))
 		end
 		return false
+	end
 	end
 
 	if typeof(Mod.ThrowRevealChoices) == "table" then
@@ -6600,6 +6626,9 @@ do
 	end)
 
 	task.defer(function()
+		pcall(function()
+			Rayfield:LoadConfiguration()
+		end)
 		if State.fullAfkEnabled then
 			State.antiAfkEnabled = true
 			pcall(function()
@@ -6608,9 +6637,6 @@ do
 				end
 			end)
 		end
-		pcall(function()
-			Rayfield:LoadConfiguration()
-		end)
 		Fn.enforceBenchShiftUnlock()
 		Fn.enforceAllowedEquippedBalut()
 		Fn.syncSkipSetting()
@@ -6665,6 +6691,7 @@ task.spawn(function()
 
 			local interrupted = false
 			while isAlive() and State.fullAfkEnabled do
+				Fn.claimAfkPlaytimeRewards()
 				if Fn.hasActivePriorityOverride() then
 					interrupted = true
 					break
@@ -7083,7 +7110,7 @@ task.spawn(function()
 		Fn.setupVendorListeners()
 		handleNightStateTransition()
 
-		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not State.santaWishBusy and not State.aguinaldoBusy and not Fn.isUlanActive() then
+		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not State.santaWishBusy and not State.aguinaldoBusy and not State.eventGamesBusy and not Fn.isUlanActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
@@ -7205,7 +7232,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or State.vendorNightDone then
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
 									break
 								end
 
@@ -7224,7 +7251,7 @@ task.spawn(function()
 								local attempts = 0
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
-									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or Fn.isUlanActive() or State.vendorNightDone then
+									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
 										break
 									end
 									local cashBefore = Fn.getCash()
