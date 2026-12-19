@@ -1641,9 +1641,9 @@ task.spawn(function()
 					end
 					desiredMovePos = wp.Position
 				end
-			elseif not Nav.computing then
+			else
 				desiredMovePos = goal
-				if now - Nav.lastRecomputeAt >= 1.4 and distToGoal > 9.5 then
+				if not Nav.computing and now - Nav.lastRecomputeAt >= 1.4 and distToGoal > 9.5 then
 					dispatchAsyncPath(Nav.navGen, root.Position, goal)
 				end
 			end
@@ -3212,7 +3212,7 @@ function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
 			Fn.stopWalk("Santa")
 			return true
 		end
-		task.wait(0.1)
+		task.wait(0.05)
 	end
 
 	Fn.stopWalk("Santa")
