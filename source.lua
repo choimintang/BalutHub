@@ -4573,7 +4573,7 @@ local function getActiveEventGameId()
 	local functional = Workspace:FindFirstChild("Functional")
 	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
 	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
-	for _, evId in ipairs({ "Bagyo", "BelenNight", "Biik", "Palayok" }) do
+	for _, evId in ipairs({ "Bagyo", "BelenNight", "Biik", "Palayok", "NocheBuena", "ParolParade" }) do
 		if (wsActive and wsActive:FindFirstChild(evId) ~= nil) or (rsActive and rsActive:FindFirstChild(evId) ~= nil) then
 			return evId
 		end
@@ -4723,6 +4723,123 @@ local function stepPalayok(root)
 	fireEventGameAction("Palayok", "Swing")
 end
 
+local function getTargetThrowSafePos(cfg, root)
+	local pad = Fn.getThrowPad()
+	local canThrowFn = safeGetFn(cfg, "CanThrowFrom")
+	if pad then
+		local targetY = if math.abs(root.Position.Y - pad.Position.Y) <= 6 then root.Position.Y else (pad.Position.Y + 4)
+		local padExit = Vector3.new(pad.Position.X, targetY, pad.Position.Z + pad.Size.Z * 0.5 + 5)
+		if not canThrowFn then
+			return padExit
+		end
+		local okExit, validExit = pcall(canThrowFn, padExit)
+		if okExit and validExit == true then
+			return padExit
+		end
+	end
+	local rawCenter = safeGet(cfg, "CENTER")
+	local center = if typeof(rawCenter) == "Vector3" then rawCenter else Vector3.new(-2, 2, -80)
+	local rawMinZ = tonumber(safeGet(cfg, "MIN_Z"))
+	local minZ = rawMinZ or -52
+	return Vector3.new(center.X, root.Position.Y, math.max(minZ + 6, center.Z + 34))
+end
+
+local function pickTargetThrowSlot(eventId, cfg, activeFolder)
+	local modes = safeGet(cfg, "MODES")
+	local mode = typeof(modes) == "table" and safeGet(modes, eventId)
+	local slots = typeof(mode) == "table" and tonumber(safeGet(mode, "Slots"))
+	local getFn = safeGetFn(cfg, "Get")
+	if not slots or slots < 1 or not getFn then
+		return nil, 0
+	end
+	local okNow, serverNow = pcall(function()
+		return Workspace:GetServerTimeNow()
+	end)
+	if not okNow or typeof(serverNow) ~= "number" then
+		return nil, 0
+	end
+	local rawIntro = tonumber(safeGet(cfg, "INTRO"))
+	local intro = rawIntro or 8
+	local startedAt = activeFolder:GetAttribute("StartedAt")
+	if typeof(startedAt) ~= "number" or (serverNow - startedAt) < intro then
+		return nil, 0
+	end
+	local rawFlight = tonumber(safeGet(cfg, "FLIGHT"))
+	local flight = rawFlight or 0.8
+	local hitTime = serverNow + flight
+	local bestSlot = nil
+	local bestPoints = -1
+	local bestEnds = math.huge
+	for slot = 1, math.floor(slots) do
+		local downUntil = activeFolder:GetAttribute("Down" .. slot)
+		local downAt = if typeof(downUntil) == "number" then downUntil else 0
+		if downAt <= serverNow then
+			local okInfo, info = pcall(getFn, eventId, slot, hitTime)
+			if okInfo and typeof(info) == "table" and info.Visible == true then
+				local points = if typeof(info.Points) == "number" then info.Points else 1
+				local ends = if typeof(info.Ends) == "number" then info.Ends else math.huge
+				if points > bestPoints or (points == bestPoints and ends < bestEnds) then
+					bestSlot = slot
+					bestPoints = points
+					bestEnds = ends
+				end
+			end
+		end
+	end
+	return bestSlot, if bestPoints > 0 then bestPoints else 0
+end
+
+local function stepTargetThrow(eventId, character, humanoid, root)
+	local cfg = Mod.TargetThrowConfig
+	if typeof(cfg) ~= "table" then
+		Fn.stopWalk("EventGame")
+		return
+	end
+	local functional = Workspace:FindFirstChild("Functional")
+	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+	local activeFolder = wsActive and wsActive:FindFirstChild(eventId)
+	if not activeFolder then
+		Fn.stopWalk("EventGame")
+		return
+	end
+	local pad = Fn.getThrowPad()
+	local onPad = pad ~= nil and Fn.isOnPad(pad, root.Position)
+	local canThrowFn = safeGetFn(cfg, "CanThrowFrom")
+	local canThrow = true
+	if canThrowFn then
+		local okCan, resCan = pcall(canThrowFn, root.Position)
+		canThrow = okCan and resCan == true
+	end
+	if onPad or not canThrow then
+		Fn.stepWalkTo(getTargetThrowSafePos(cfg, root), 2.5, "EventGame", 94)
+		return
+	end
+	Fn.stopWalk("EventGame")
+	local heldTool = character:FindFirstChildWhichIsA("Tool")
+	if not (heldTool and Fn.isBalutTool(heldTool)) then
+		local bestTool = Fn.pickBestBalutTool()
+		if bestTool and bestTool.Parent ~= character then
+			local nowClk = os.clock()
+			if (nowClk - Timers.lastEquipAt) >= 0.16 then
+				Timers.lastEquipAt = nowClk
+				pcall(function()
+					humanoid:EquipTool(bestTool)
+				end)
+				Timers.eventGameNextAt = nowClk + 0.2
+				return
+			end
+		end
+	end
+	local slot = pickTargetThrowSlot(eventId, cfg, activeFolder)
+	if not slot then
+		return
+	end
+	local rawCd = tonumber(safeGet(cfg, "COOLDOWN"))
+	local cooldown = rawCd or 1
+	local sent = fireEventGameAction(eventId, "Throw", slot, true)
+	Timers.eventGameNextAt = os.clock() + (if sent then (math.max(cooldown, 1) + 0.2) else 0.5)
+end
+
 function Fn.runEventGamesStep()
 	if not isAlive() or not State.autoEventGamesEnabled or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy then
 		if State.eventGamesBusy then
@@ -4766,7 +4883,7 @@ function Fn.runEventGamesStep()
 		Fn.stopPullUpBar()
 		task.wait(0.35)
 	end
-	Timers.eventGameNextAt = now + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 else 0.4)
+	Timers.eventGameNextAt = now + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 elseif evId == "NocheBuena" or evId == "ParolParade" then 0.25 else 0.4)
 	if evId == "Bagyo" then
 		pcall(stepBagyo, root)
 	elseif evId == "BelenNight" then
@@ -4775,6 +4892,8 @@ function Fn.runEventGamesStep()
 		pcall(stepBiik, root)
 	elseif evId == "Palayok" then
 		pcall(stepPalayok, root)
+	elseif evId == "NocheBuena" or evId == "ParolParade" then
+		pcall(stepTargetThrow, evId, character, humanoid, root)
 	end
 	return true
 end
@@ -5609,9 +5728,13 @@ local function cleanup()
 	State.autoOfflineEarningsEnabled = false
 	State.offlineEarningsBusy = false
 	State.offlineEarningsDone = false
+	State.autoEventGamesEnabled = false
+	State.eventGamesBusy = false
+	State.belenCarryIdx = nil
 	Timers.dailyRewardsNextAt = 0
 	Timers.simbangNextAt = 0
 	Timers.offlineEarningsNextAt = 0
+	Timers.eventGameNextAt = 0
 	resetThrowRearmState()
 	ThrowMeta.hookedThrowGui = nil
 	State.hookedThrowChoices = nil
