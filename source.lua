@@ -646,7 +646,7 @@ local function parseConfigTable(modName, cfg)
 	end
 	local lower = string.lower(modName)
 
-	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") then
+	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") and not lower:find("ulan") then
 		local foodUpdated = false
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
 			local order = safeGet(cfg, orderKey)
@@ -2971,6 +2971,7 @@ function Fn.fireEquipBestPets()
 end
 
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
+local FailedSantaUntil = setmetatable({}, { __mode = "k" })
 local HookedSantaFolders = setmetatable({}, { __mode = "k" })
 local SantaWatcherStarted = false
 local SantaWakeSignal = false
@@ -3015,9 +3016,11 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 	local rawLifetime = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "LIFETIME")
 	local lifetime = if typeof(rawLifetime) == "number" then rawLifetime else 45
 	local now = Workspace:GetServerTimeNow()
+	local clockNow = os.clock()
 
 	for _, child in ipairs(santaFolder:GetChildren()) do
-		if child:IsA("BasePart") and (not sessionSkipped or not sessionSkipped[child]) and not Fn.isSantaGiftOpened(child) then
+		local retryAt = FailedSantaUntil[child]
+		if child:IsA("BasePart") and (not sessionSkipped or not sessionSkipped[child]) and (not retryAt or clockNow >= retryAt) and not Fn.isSantaGiftOpened(child) then
 			local landTime = Fn.getSantaGiftLandTime(child)
 			if landTime == 0 or now < landTime + lifetime + 2 then
 				local prompt = child:FindFirstChildOfClass("ProximityPrompt") or child:FindFirstChildWhichIsA("ProximityPrompt", true)
@@ -3122,6 +3125,7 @@ function Fn.collectChristmasWorldTargets()
 
 	pcall(function()
 		if Fn.getThrowPhase() ~= "Idle" then
+			Fn.abortAimStance()
 			Fn.triggerThrowGuiAction(true)
 			task.wait(0.2)
 		end
@@ -3203,9 +3207,11 @@ function Fn.collectChristmasWorldTargets()
 					collected += 1
 				else
 					sessionSkipped[target.part] = true
+					FailedSantaUntil[target.part] = os.clock() + 5
 				end
 			else
 				sessionSkipped[target.part] = true
+				FailedSantaUntil[target.part] = os.clock() + 5
 			end
 		end
 	end)
@@ -3397,6 +3403,7 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 	if Fn.getThrowPhase() ~= "Idle" then
+		Fn.abortAimStance()
 		Fn.triggerThrowGuiAction(true)
 		return 0
 	end
@@ -3486,7 +3493,7 @@ function Fn.catchUlanDrops()
 			bestDrop = drop
 		end
 
-		if now >= (drop.landsAt - 0.1) and flatDist <= catchRadius and yDiff < 16 then
+		if now >= drop.landsAt and flatDist <= catchRadius and yDiff < 12 and (root.Position - drop.pos).Magnitude <= catchRadius then
 			if #UlanCatchTimes < maxPerSec and clk - (drop.lastAsk or 0) >= 0.25 then
 				table.insert(UlanCatchTimes, clk)
 				drop.lastAsk = clk
@@ -4150,7 +4157,7 @@ local function syncGameData()
 		for _, child in ipairs(configsFolder:GetDescendants()) do
 			if child:IsA("ModuleScript") then
 				local cl = string.lower(child.Name)
-				if (cl:find("food") or cl:find("balut") or cl:find("seed")) and not cl:find("roll") and Mod[child.Name] == nil then
+				if (cl:find("food") or cl:find("balut") or cl:find("seed")) and not cl:find("roll") and not cl:find("ulan") and Mod[child.Name] == nil then
 					local ok, res = pcall(dynRequire, child)
 					if ok and typeof(res) == "table" then
 						Mod[child.Name] = res
@@ -4778,8 +4785,6 @@ local function handleNightStateTransition()
 end
 
 do
-	Fn.setupUlanListeners()
-	Fn.setupVendorListeners()
 	syncGameData()
 	State.vendorLastNightState = Fn.isNightActive()
 	State.vendorLastRemaining = Fn.getVendorRemainingSeconds()
@@ -5569,10 +5574,12 @@ end)
 
 task.spawn(function()
 	while isAlive() do
+		local active = false
 		if State.autoBalutRainEnabled then
+			active = isUlanEventRunning()
 			pcall(Fn.catchUlanDrops)
 		end
-		task.wait(0.4)
+		task.wait(if active then 0.15 else 0.4)
 	end
 end)
 
