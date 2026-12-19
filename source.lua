@@ -134,7 +134,6 @@ local State = {
 	vendorMinRarity = "Rare",
 	vendorBusy = false,
 	vendorNightDone = false,
-	vendorSessionKey = "",
 	vendorRestockKey = "",
 	vendorPurchasedCounts = {},
 	vendorInitialStock = {},
@@ -911,7 +910,7 @@ local function resetThrowMetaIfRespawned()
 end
 
 function Fn.forceRecoverStuckThrow(phase)
-	if phase == "Playing" or phase == "Reveal" then
+	if phase == "Playing" or phase == "Reveal" or phase == "Revealing" then
 		local finishName = Fn.getRemoteName("Throw", "Finish", nil)
 		if finishName then
 			Fn.fireRemoteByName(finishName, nil)
@@ -943,11 +942,11 @@ function Fn.forceRecoverStuckThrow(phase)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local restoreFn = typeof(Mod.ThrowCamera) == "table" and safeGetFn(Mod.ThrowCamera, "Restore")
-	if restoreFn then
+	if restoreFn and hum then
 		pcall(restoreFn, hum)
 	end
 	local unlockFn = typeof(Mod.ThrowPlayer) == "table" and safeGetFn(Mod.ThrowPlayer, "Unlock")
-	if unlockFn then
+	if unlockFn and root then
 		pcall(unlockFn, root)
 	end
 	local holdFn = typeof(Mod.HideHUDController) == "table" and safeGetFn(Mod.HideHUDController, "SetHold")
@@ -976,7 +975,7 @@ end
 
 local function fireGuiButton(btn, useAlt)
 	if not (btn and btn:IsA("GuiButton") and btn.Visible) then
-		return
+		return false
 	end
 	local primarySig = if useAlt then btn.MouseButton1Click else btn.Activated
 	local secondarySig = if useAlt then btn.Activated else btn.MouseButton1Click
@@ -1008,7 +1007,7 @@ local function fireGuiButton(btn, useAlt)
 	end
 
 	if not fired and VirtualInputManager and GuiService then
-		pcall(function()
+		local okClick = pcall(function()
 			local inset = GuiService:GetGuiInset()
 			local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
 			local offsetY = if screenGui and screenGui.IgnoreGuiInset then 0 else inset.Y
@@ -1017,7 +1016,11 @@ local function fireGuiButton(btn, useAlt)
 			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
 			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 		end)
+		if okClick then
+			fired = true
+		end
 	end
+	return fired
 end
 
 local function getThrowGuiAndChoices()
@@ -2080,7 +2083,6 @@ function Fn.resetVendorSession(sessionKey)
 	table.clear(State.vendorSoldOutItems)
 	table.clear(State.vendorFailCounts)
 	State.vendorNightDone = false
-	State.vendorSessionKey = sessionKey or ""
 	State.vendorRestockKey = ""
 	State.vendorRetryAfter = 0
 	State.vendorWaitCashTarget = math.huge
@@ -2417,7 +2419,9 @@ function Fn.getBalutToolInfo(tool)
 			elseif child:IsA("TextLabel") and child.Text ~= "" then
 				local cleanText = string.lower(child.Text:gsub("<[^>]+>", ""))
 				for _, kw in ipairs(Data.rarityKeywordsDesc) do
-					if cleanText:find(kw.lower, 1, true) then
+					local esc = kw.lower:gsub("([^%w])", "%%%1")
+					local pat = (if kw.lower:match("^%w") then "%f[%w]" else "") .. esc .. (if kw.lower:match("%w$") then "%f[%W]" else "")
+					if cleanText:find(pat) then
 						rarity = kw.name
 						break
 					end
@@ -2432,7 +2436,9 @@ function Fn.getBalutToolInfo(tool)
 	if not rarity then
 		local searchStr = string.lower(foodName .. " " .. toolName .. " " .. (tool.ToolTip or ""))
 		for _, kw in ipairs(Data.rarityKeywordsDesc) do
-			if searchStr:find(kw.lower, 1, true) then
+			local esc = kw.lower:gsub("([^%w])", "%%%1")
+			local pat = (if kw.lower:match("^%w") then "%f[%w]" else "") .. esc .. (if kw.lower:match("%w$") then "%f[%W]" else "")
+			if searchStr:find(pat) then
 				rarity = kw.name
 				break
 			end
@@ -3224,9 +3230,8 @@ function Fn.triggerSantaPrompt(part, prompt, attempt)
 	end)
 
 	if attempt == 1 and typeof(fireproximityprompt) == "function" then
-		pcall(fireproximityprompt, prompt)
-		task.wait(0.15)
-		if Fn.isSantaGiftOpened(part) then
+		local okFire = pcall(fireproximityprompt, prompt)
+		if okFire then
 			return true
 		end
 	end
@@ -4924,8 +4929,8 @@ end
 local function exitPadThrow()
 	local leaveBtn = findEventHudLeaveButton()
 	if leaveBtn then
-		local okClick = pcall(fireGuiButton, leaveBtn, false)
-		if okClick then
+		local okClick, fired = pcall(fireGuiButton, leaveBtn, false)
+		if okClick and fired then
 			return
 		end
 	end
@@ -5042,6 +5047,9 @@ function Fn.runEventGamesStep()
 		if State.eventGamesBusy then
 			State.eventGamesBusy = false
 			Fn.stopWalk("EventGame")
+			if string.sub(State.currentAction, 1, 7) == "Event: " then
+				Fn.updateStatusReadout("Idle")
+			end
 		end
 		return false
 	end
@@ -5050,6 +5058,9 @@ function Fn.runEventGamesStep()
 		if State.eventGamesBusy then
 			State.eventGamesBusy = false
 			Fn.stopWalk("EventGame")
+			if string.sub(State.currentAction, 1, 7) == "Event: " then
+				Fn.updateStatusReadout("Idle")
+			end
 		end
 		return false
 	end
@@ -5411,9 +5422,7 @@ function Fn.installGameHooks()
 						end)
 					end
 					if typeof(Mod.ThrowState) == "table" then
-						pcall(function()
-							Mod.ThrowState.Phase = "Reveal"
-						end)
+						writeHookField(Mod.ThrowState, "Phase", "Reveal")
 					end
 					task.wait(0.05)
 					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
@@ -5462,9 +5471,7 @@ function Fn.installGameHooks()
 						end)
 					end
 					if typeof(Mod.ThrowState) == "table" then
-						pcall(function()
-							Mod.ThrowState.Phase = "Reveal"
-						end)
+						writeHookField(Mod.ThrowState, "Phase", "Reveal")
 					end
 					task.wait(0.05)
 					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
@@ -5504,9 +5511,7 @@ function Fn.installGameHooks()
 		if writeHookField(Mod.BalutHatch, "Play", function(...)
 			if isAlive() and State.skipThrowEnabled then
 				if typeof(Mod.ThrowState) == "table" then
-					pcall(function()
-						Mod.ThrowState.Phase = "Reveal"
-					end)
+					writeHookField(Mod.ThrowState, "Phase", "Reveal")
 				end
 				local stopFn = safeGetFn(Mod.BalutHatch, "Stop")
 				if stopFn then
@@ -5703,8 +5708,8 @@ end
 
 local function syncGameData()
 	local dynRequire = require
-	local configsFolder = SharedFolder:FindFirstChild("Configs")
-	local packagesFolder = SharedFolder:FindFirstChild("Packages")
+	local configsFolder = SharedFolder and SharedFolder:FindFirstChild("Configs")
+	local packagesFolder = SharedFolder and SharedFolder:FindFirstChild("Packages")
 
 	if packagesFolder then
 		local netMod = packagesFolder:FindFirstChild("Net")
@@ -6049,16 +6054,14 @@ local function cleanup()
 		end
 	end
 
-	table.clear(ThrowPadOverrides)
-	table.clear(installedHooks)
 	if typeof(Mod.SkipSetting) == "table" then
-		if Mod.origSkipIsEnabled then
+		if installedHooks.SkipSetting_IsEnabled then
 			writeHookField(Mod.SkipSetting, "IsEnabled", Mod.origSkipIsEnabled)
 		end
-		if Mod.origSkipPressed then
+		if installedHooks.SkipSetting_Pressed then
 			writeHookField(Mod.SkipSetting, "Pressed", Mod.origSkipPressed)
 		end
-		if Mod.origSkipScale then
+		if installedHooks.SkipSetting_Scale then
 			writeHookField(Mod.SkipSetting, "Scale", Mod.origSkipScale)
 		end
 		local setFn = safeGetFn(Mod.SkipSetting, "SetEnabled")
@@ -6068,6 +6071,8 @@ local function cleanup()
 			end)
 		end
 	end
+	table.clear(ThrowPadOverrides)
+	table.clear(installedHooks)
 
 	if State.sawThrowCamera then
 		local cam = Workspace.CurrentCamera
@@ -7113,12 +7118,16 @@ task.spawn(function()
 					if upKey and (os.clock() - Timers.upgradeRoll >= 1.2) then
 						Timers.upgradeRoll = os.clock()
 						Fn.updateStatusReadout("Upgrading " .. tostring(upKey))
+						local upOk, upRes = false, nil
 						if Mod.UpgradeFoodRoll then
-							pcall(function()
-								Mod.UpgradeFoodRoll:InvokeServer(upKey)
+							upOk, upRes = pcall(function()
+								return Mod.UpgradeFoodRoll:InvokeServer(upKey)
 							end)
 						else
-							Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll"), upKey)
+							upOk, upRes = Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll"), upKey)
+						end
+						if not upOk or upRes == false then
+							Timers.upgradeRoll = os.clock() + 4.0
 						end
 						task.wait(0.12)
 					end
@@ -7238,6 +7247,7 @@ task.spawn(function()
 				local throwPhase = Fn.getThrowPhase()
 				if throwPhase ~= "Idle" then
 					Fn.stopWalk("NightVendor")
+					Fn.abortAimStance()
 					Fn.triggerThrowGuiAction(true)
 					task.wait(0.18)
 					continue
