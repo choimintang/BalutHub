@@ -21,6 +21,7 @@ if not Rayfield then
 	return { loaded = false }
 end
 
+local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ContextActionService = game:GetService("ContextActionService")
@@ -116,6 +117,7 @@ local State = {
 	rearmingThrowPad = false,
 	autoBenchEnabled = false,
 	autoBuyBalutsEnabled = false,
+	autoUpgradeRollEnabled = false,
 	buyMinRarity = "Rare",
 	autoNightVendorEnabled = false,
 	vendorMinRarity = "Rare",
@@ -127,10 +129,10 @@ local State = {
 	vendorInitialStock = {},
 	vendorSoldOutItems = {},
 	vendorFailCounts = {},
-	vendorBuyArgModes = {},
 	vendorRetryAfter = 0,
 	vendorWaitCashTarget = math.huge,
 	vendorLastNightState = nil,
+	vendorLastRemaining = 0,
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
@@ -154,6 +156,7 @@ local Timers = {
 	lastThrowActiveAt = 0,
 	lastThrowStartAt = 0,
 	revealChoice = 0,
+	upgradeRoll = 0,
 	nightVendorCheck = 0,
 	santaWorld = 0,
 	ulanPoll = 0,
@@ -275,6 +278,7 @@ local Mod = {
 	StopTraining = NetFolder:FindFirstChild("RE/RequestPullUpBarStopTraining"),
 	RollFood = NetFolder:FindFirstChild("RF/RollFood"),
 	BuyRolledFood = NetFolder:FindFirstChild("RF/BuyRolledFood"),
+	UpgradeFoodRoll = NetFolder:FindFirstChild("RF/UpgradeFoodRoll"),
 	throwTimerSnapshots = {},
 }
 
@@ -1738,6 +1742,49 @@ function Fn.getDiscountedBalutPrice(basePrice)
 	return basePrice
 end
 
+local ROLL_UPGRADE_DATA_KEYS = {
+	Luck = "FoodRollLuck",
+	Speed = "FoodRollSpeed",
+	Slots = "FoodRollSlots",
+	Discount = "FoodRollDiscount",
+}
+
+local ROLL_UPGRADE_DEFAULT_ORDER = {
+	"Luck",
+	"Speed",
+	"Slots",
+	"Discount",
+}
+
+function Fn.getAvailableRollUpgrade()
+	if not PlayerData or typeof(Mod.FoodRollConfig) ~= "table" then
+		return nil, nil
+	end
+	local upgrades = safeGet(Mod.FoodRollConfig, "Upgrades")
+	if typeof(upgrades) ~= "table" then
+		return nil, nil
+	end
+	local rawOrder = safeGet(Mod.FoodRollConfig, "UpgradeOrder")
+	local order = if typeof(rawOrder) == "table" and #rawOrder > 0 then rawOrder else ROLL_UPGRADE_DEFAULT_ORDER
+	local cash = Fn.getCash()
+	for _, statKey in ipairs(order) do
+		local uDef = safeGet(upgrades, statKey)
+		if typeof(uDef) == "table" then
+			local dataKey = safeGet(uDef, "DataKey") or ROLL_UPGRADE_DATA_KEYS[statKey]
+			local levels = safeGet(uDef, "Levels")
+			local valObj = if typeof(dataKey) == "string" then PlayerData:FindFirstChild(dataKey) else nil
+			if valObj and valObj:IsA("ValueBase") and typeof(valObj.Value) == "number" and typeof(levels) == "table" then
+				local nextDef = safeGet(levels, math.floor(valObj.Value) + 1)
+				local cost = typeof(nextDef) == "table" and safeGet(nextDef, "Cost")
+				if typeof(cost) == "number" and cost > 0 and cash >= cost then
+					return statKey, cost
+				end
+			end
+		end
+	end
+	return nil, nil
+end
+
 function Fn.lookupFoodInfo(foodName)
 	if typeof(foodName) ~= "string" or foodName == "" then
 		return nil
@@ -1896,7 +1943,6 @@ function Fn.resetVendorSession(sessionKey)
 	table.clear(State.vendorInitialStock)
 	table.clear(State.vendorSoldOutItems)
 	table.clear(State.vendorFailCounts)
-	table.clear(State.vendorBuyArgModes)
 	State.vendorNightDone = false
 	State.vendorSessionKey = sessionKey or ""
 	State.vendorRestockKey = ""
@@ -2521,6 +2567,21 @@ function Fn.getThrowPadRearmPoint(pad, character)
 end
 
 local _nightVendorCache = { part = nil, prompt = nil, at = 0, missAt = 0 }
+local HookedVendorRemotes = setmetatable({}, { __mode = "k" })
+local VendorWatchStarted = false
+
+function Fn.getVendorRemainingSeconds()
+	local rem = Workspace:GetAttribute("VendorRemainingSeconds")
+	if typeof(rem) == "number" then
+		return rem
+	end
+	return 0
+end
+
+function Fn.isVendorWindowOpen()
+	return Fn.isNightActive() or Fn.getVendorRemainingSeconds() > 0
+end
+
 function Fn.findNightVendorRoot()
 	local now = os.clock()
 	if _nightVendorCache.part and _nightVendorCache.prompt and (now - _nightVendorCache.at) < 5 then
@@ -2528,7 +2589,7 @@ function Fn.findNightVendorRoot()
 			return _nightVendorCache.part, _nightVendorCache.prompt
 		end
 	end
-	if not Fn.isNightActive() then
+	if not Fn.isVendorWindowOpen() then
 		return nil, nil
 	end
 	if (now - _nightVendorCache.missAt) < 5.0 then
@@ -2538,24 +2599,44 @@ function Fn.findNightVendorRoot()
 	local promptName = if typeof(rawPrompt) == "string" and rawPrompt ~= "" then rawPrompt else "VendorPrompt"
 	local foundPart, foundPrompt = nil, nil
 	pcall(function()
-		for _, obj in ipairs(Workspace:GetDescendants()) do
-			if obj:IsA("ProximityPrompt") and obj.Name == promptName then
-				local parent = obj.Parent
-				if parent and parent:IsA("BasePart") then
-					foundPart = parent
-					foundPrompt = obj
-					break
-				elseif parent and parent:IsA("Model") then
-					local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+		for _, rig in ipairs(CollectionService:GetTagged("VendorRig")) do
+			if rig:IsA("Model") and rig:IsDescendantOf(Workspace) then
+				local prompt = rig:FindFirstChild(promptName, true)
+				if prompt and prompt:IsA("ProximityPrompt") then
+					local parent = prompt.Parent
+					local root = if parent and parent:IsA("BasePart")
+						then parent
+						else (rig.PrimaryPart or rig:FindFirstChild("HumanoidRootPart") or rig:FindFirstChildWhichIsA("BasePart"))
 					if root then
 						foundPart = root
-						foundPrompt = obj
+						foundPrompt = prompt
 						break
 					end
 				end
 			end
 		end
 	end)
+	if not (foundPart and foundPrompt) then
+		pcall(function()
+			for _, obj in ipairs(Workspace:GetDescendants()) do
+				if obj:IsA("ProximityPrompt") and obj.Name == promptName then
+					local parent = obj.Parent
+					if parent and parent:IsA("BasePart") then
+						foundPart = parent
+						foundPrompt = obj
+						break
+					elseif parent and parent:IsA("Model") then
+						local root = parent.PrimaryPart or parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChildWhichIsA("BasePart")
+						if root then
+							foundPart = root
+							foundPrompt = obj
+							break
+						end
+					end
+				end
+			end
+		end)
+	end
 	if foundPart and foundPrompt then
 		_nightVendorCache.part = foundPart
 		_nightVendorCache.prompt = foundPrompt
@@ -2570,7 +2651,64 @@ function Fn.findNightVendorRoot()
 end
 
 function Fn.isNightVendorActive()
-	return Fn.isNightActive() and State.autoNightVendorEnabled and not State.vendorNightDone
+	return Fn.isVendorWindowOpen() and State.autoNightVendorEnabled and not State.vendorNightDone
+end
+
+function Fn.setupVendorListeners()
+	local changedEv = NetFolder:FindFirstChild("RE/VendorChanged") or NetFolder:FindFirstChild("VendorChanged")
+	if changedEv and changedEv:IsA("RemoteEvent") and not HookedVendorRemotes[changedEv] then
+		HookedVendorRemotes[changedEv] = true
+		trackConnection(changedEv.OnClientEvent, function()
+			if not isAlive() then
+				return
+			end
+			_nightVendorCache.part = nil
+			_nightVendorCache.prompt = nil
+			_nightVendorCache.at = 0
+			_nightVendorCache.missAt = 0
+			Fn.resetVendorSession("changed_" .. tostring(math.floor(os.clock())))
+			State.vendorBusy = false
+			Timers.nightVendorCheck = 0
+			Fn.stopWalk("NightVendor")
+		end)
+	end
+	if VendorWatchStarted then
+		return
+	end
+	VendorWatchStarted = true
+	State.vendorLastRemaining = Fn.getVendorRemainingSeconds()
+	trackConnection(Workspace:GetAttributeChangedSignal("VendorRemainingSeconds"), function()
+		if not isAlive() then
+			return
+		end
+		local rem = Fn.getVendorRemainingSeconds()
+		local prev = State.vendorLastRemaining or 0
+		State.vendorLastRemaining = rem
+		if prev <= 0 and rem > 0 then
+			_nightVendorCache.part = nil
+			_nightVendorCache.prompt = nil
+			_nightVendorCache.at = 0
+			_nightVendorCache.missAt = 0
+			Fn.resetVendorSession("vendor_" .. tostring(math.floor(os.clock())))
+			Timers.nightVendorCheck = 0
+		elseif prev > 0 and rem <= 0 and not Fn.isNightActive() then
+			State.vendorBusy = false
+			Fn.resetVendorSession("")
+			Fn.stopWalk("NightVendor")
+		end
+	end)
+	trackConnection(CollectionService:GetInstanceAddedSignal("VendorRig"), function()
+		_nightVendorCache.at = 0
+		_nightVendorCache.missAt = 0
+	end)
+	trackConnection(CollectionService:GetInstanceRemovedSignal("VendorRig"), function(inst)
+		if _nightVendorCache.part and (inst == _nightVendorCache.part or _nightVendorCache.part:IsDescendantOf(inst)) then
+			_nightVendorCache.part = nil
+			_nightVendorCache.prompt = nil
+			_nightVendorCache.at = 0
+			_nightVendorCache.missAt = 0
+		end
+	end)
 end
 
 local function extractVendorRestockKey(vendorInfo)
@@ -2641,6 +2779,51 @@ local function interpretVendorBuyResult(ok, res, msg, cashBefore, cashAfter)
 		return "ok"
 	end
 	return "fail"
+end
+
+local function findVendorResponseItem(vendorTable, targetName)
+	local items = safeGet(vendorTable, "Items")
+	if typeof(items) ~= "table" then
+		return nil
+	end
+	local targetKey = Fn.getVendorItemKey(targetName)
+	for _, entry in pairs(items) do
+		if typeof(entry) == "table" then
+			local ename = safeGet(entry, "Name")
+			if typeof(ename) == "string" and Fn.getVendorItemKey(ename) == targetKey then
+				return entry
+			end
+		end
+	end
+	return nil
+end
+
+local function interpretVendorBuyResponse(ok, res, msg, itemName, prevLeft, cashBefore, cashAfter)
+	if ok and typeof(res) == "table" and typeof(safeGet(res, "Items")) == "table" then
+		if safeGet(res, "Active") == false then
+			return "inactive", 0
+		end
+		local updated = findVendorResponseItem(res, itemName)
+		if typeof(updated) == "table" then
+			local newStock = safeGet(updated, "Stock")
+			if typeof(newStock) == "number" then
+				local cleanStock = math.max(0, math.floor(newStock))
+				if cleanStock < prevLeft then
+					return "ok", cleanStock
+				end
+				if cleanStock <= 0 then
+					return "sold_out", 0
+				end
+				if cashAfter < cashBefore then
+					return "ok", cleanStock
+				end
+				return "fail", cleanStock
+			end
+		elseif cashAfter < cashBefore then
+			return "ok", 0
+		end
+	end
+	return interpretVendorBuyResult(ok, res, msg, cashBefore, cashAfter), nil
 end
 
 local function extractVendorEntryData(key, entry)
@@ -3788,6 +3971,7 @@ function Fn.resetConfigToDefaults()
 	State.skipThrowEnabled = false
 	State.autoBenchEnabled = false
 	State.autoBuyBalutsEnabled = false
+	State.autoUpgradeRollEnabled = false
 	State.buyMinRarity = "Rare"
 	State.autoNightVendorEnabled = false
 	State.vendorMinRarity = "Rare"
@@ -3813,6 +3997,7 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.skipThrowToggle, val = false },
 		{ ctrl = UI.controls.autoBenchToggle, val = false },
 		{ ctrl = UI.controls.autoBuyBalutsToggle, val = false },
+		{ ctrl = UI.controls.autoUpgradeRollToggle, val = false },
 		{ ctrl = UI.controls.autoNightVendorToggle, val = false },
 		{ ctrl = UI.controls.autoPresentToggle, val = false },
 		{ ctrl = UI.controls.autoBalutRainToggle, val = false },
@@ -3918,10 +4103,12 @@ local function syncGameData()
 		local stopName = Fn.getRemoteName("PullUpBar", "RequestStopTraining", "RequestPullUpBarStopTraining")
 		local rollName = Fn.getRemoteName("Food", "Roll", "RollFood")
 		local buyName = Fn.getRemoteName("Food", "Buy", "BuyRolledFood")
+		local upgradeName = Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll")
 		Mod.RequestX2 = Mod.RequestX2 or NetFolder:FindFirstChild("RE/" .. x2Name) or NetFolder:FindFirstChild(x2Name)
 		Mod.StopTraining = Mod.StopTraining or NetFolder:FindFirstChild("RE/" .. stopName) or NetFolder:FindFirstChild(stopName)
 		Mod.RollFood = Mod.RollFood or NetFolder:FindFirstChild("RF/" .. rollName) or NetFolder:FindFirstChild(rollName)
 		Mod.BuyRolledFood = Mod.BuyRolledFood or NetFolder:FindFirstChild("RF/" .. buyName) or NetFolder:FindFirstChild(buyName)
+		Mod.UpgradeFoodRoll = Mod.UpgradeFoodRoll or NetFolder:FindFirstChild("RF/" .. upgradeName) or NetFolder:FindFirstChild(upgradeName)
 
 		for _, child in ipairs(configsFolder:GetDescendants()) do
 			if child:IsA("ModuleScript") then
@@ -4112,6 +4299,7 @@ local function syncGameData()
 	end)
 
 	Fn.setupUlanListeners()
+	Fn.setupVendorListeners()
 	Fn.startSantaWatcher()
 end
 
@@ -4126,6 +4314,7 @@ local function cleanup()
 	State.appliedSkipActive = false
 	State.autoBenchEnabled = false
 	State.autoBuyBalutsEnabled = false
+	State.autoUpgradeRollEnabled = false
 	State.autoNightVendorEnabled = false
 	State.vendorBusy = false
 	Fn.resetVendorSession("")
@@ -4432,6 +4621,18 @@ do
 		end,
 	})
 
+	UI.controls.autoUpgradeRollToggle = Tabs.shop:CreateToggle({
+		Name = "Auto Upgrade Roll Machine",
+		CurrentValue = false,
+		Flag = "AutoUpgradeFoodRoll",
+		Callback = function(enabled)
+			State.autoUpgradeRollEnabled = enabled
+			if not enabled then
+				Fn.stopWalk("Roll")
+			end
+		end,
+	})
+
 	Tabs.shop:CreateSection("Night Vendor")
 
 	UI.controls.autoNightVendorToggle = Tabs.shop:CreateToggle({
@@ -4529,7 +4730,7 @@ local function handleNightStateTransition()
 	_nightVendorCache.missAt = 0
 	if isNight then
 		Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
-	else
+	elseif Fn.getVendorRemainingSeconds() <= 0 then
 		State.vendorBusy = false
 		Fn.resetVendorSession("")
 		Fn.stopWalk("NightVendor")
@@ -4540,8 +4741,10 @@ end
 
 do
 	Fn.setupUlanListeners()
+	Fn.setupVendorListeners()
 	syncGameData()
 	State.vendorLastNightState = Fn.isNightActive()
+	State.vendorLastRemaining = Fn.getVendorRemainingSeconds()
 
 	local heartbeatAccum = 0
 	trackConnection(RunService.Heartbeat, function(dt)
@@ -4973,7 +5176,12 @@ task.spawn(function()
 		end
 
 		local allowBuy = Fn.isBuyBalutsWorkActive() and (if State.fullAfkEnabled then not Fn.isThrowWorkActive() else (not Fn.isThrowWorkActive() or Fn.pickBestBalutTool() == nil))
-		if allowBuy then
+		local upKey = nil
+		if State.autoUpgradeRollEnabled and (not State.fullAfkEnabled or State.afkPhase == "Buy") then
+			upKey = Fn.getAvailableRollUpgrade()
+		end
+		local allowUpgrade = upKey ~= nil and (allowBuy or (not Fn.isThrowWorkActive() and not Fn.isBenchWorkActive()))
+		if allowBuy or allowUpgrade then
 			local character = LocalPlayer.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 			local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -4986,12 +5194,30 @@ task.spawn(function()
 				Fn.stopPullUpBar()
 				task.wait(0.4)
 			else
-				if (root.Position - stationPos).Magnitude > Data.ROLL_STATION_RANGE then
-					Fn.updateStatusReadout("Walking to Buy")
-					Fn.stepWalkTo(stationPos, Data.ROLL_STATION_RANGE, "Roll", 55)
+				local rawMaxDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_DISTANCE")
+				local stationRange = if typeof(rawMaxDist) == "number" and rawMaxDist > 12 then math.min(rawMaxDist - 8, 37) else Data.ROLL_STATION_RANGE
+				if (root.Position - stationPos).Magnitude > stationRange then
+					Fn.updateStatusReadout(if allowBuy then "Walking to Buy" else "Walking to Upgrade")
+					Fn.stepWalkTo(stationPos, stationRange, "Roll", 55)
 					task.wait(0.18)
 				else
 					Fn.stopWalk("Roll")
+					if upKey and (os.clock() - Timers.upgradeRoll >= 1.2) then
+						Timers.upgradeRoll = os.clock()
+						Fn.updateStatusReadout("Upgrading " .. tostring(upKey))
+						if Mod.UpgradeFoodRoll then
+							pcall(function()
+								Mod.UpgradeFoodRoll:InvokeServer(upKey)
+							end)
+						else
+							Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll"), upKey)
+						end
+						task.wait(0.12)
+					end
+					if not allowBuy then
+						task.wait(0.25)
+						continue
+					end
 					Fn.updateStatusReadout(if State.fullAfkEnabled then "Full AFK: Buy" else "Auto Buy Baluts")
 
 					local ok, rollResult = false, nil
@@ -5044,9 +5270,10 @@ end)
 
 task.spawn(function()
 	while isAlive() do
+		Fn.setupVendorListeners()
 		handleNightStateTransition()
 
-		if State.autoNightVendorEnabled and Fn.isNightActive() and not State.christmasBusy and not Fn.isUlanActive() then
+		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not Fn.isUlanActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
@@ -5088,7 +5315,7 @@ task.spawn(function()
 
 				local rawCfgDist = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")
 				local cfgDist = if typeof(rawCfgDist) == "number" then rawCfgDist else 45
-				local buyDist = math.clamp(cfgDist - 6, 4, cfgDist)
+				local buyDist = math.clamp(cfgDist - 8, 4, cfgDist)
 				local dist = (root.Position - vendorRoot.Position).Magnitude
 				if dist > buyDist then
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
@@ -5100,13 +5327,7 @@ task.spawn(function()
 
 				if now - Timers.nightVendorCheck >= 1.1 then
 					Timers.nightVendorCheck = now
-					local nmCfg = typeof(Mod.RemoteConfig) == "table" and (safeGet(Mod.RemoteConfig, "NightMarket") or safeGet(Mod.RemoteConfig, "Vendor"))
-					local infoDef = typeof(nmCfg) == "table" and (safeGet(nmCfg, "GetInfo") or safeGet(nmCfg, "Info") or safeGet(nmCfg, "VendorInfo"))
-					local buyDef = typeof(nmCfg) == "table" and (safeGet(nmCfg, "Buy") or safeGet(nmCfg, "VendorBuy"))
-					local infoRemoteName = (typeof(infoDef) == "table" and safeGet(infoDef, "Name")) or "VendorInfo"
-					local buyRemoteName = (typeof(buyDef) == "table" and safeGet(buyDef, "Name")) or "VendorBuy"
-
-					local infoOk, vendorInfo = Fn.invokeRemoteByName(infoRemoteName)
+					local infoOk, vendorInfo = Fn.invokeRemoteByName("VendorInfo")
 
 					if infoOk and typeof(vendorInfo) == "table" then
 						if vendorInfo.Active == false then
@@ -5123,7 +5344,6 @@ task.spawn(function()
 								table.clear(State.vendorInitialStock)
 								table.clear(State.vendorSoldOutItems)
 								table.clear(State.vendorFailCounts)
-								table.clear(State.vendorBuyArgModes)
 								State.vendorRetryAfter = 0
 								State.vendorWaitCashTarget = math.huge
 							end
@@ -5142,6 +5362,10 @@ task.spawn(function()
 								local parsed = extractVendorEntryData(k, entry)
 								if not parsed then
 									return
+								end
+								if parsed.hasStock and parsed.avail > 0 then
+									State.vendorSoldOutItems[parsed.name] = nil
+									State.vendorSoldOutItems[parsed.itemKey] = nil
 								end
 								if not Fn.shouldBuyVendorFood(parsed.food, parsed.name) then
 									return
@@ -5179,7 +5403,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy or Fn.isUlanActive() then
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or Fn.isUlanActive() or State.vendorNightDone then
 									break
 								end
 
@@ -5197,7 +5421,7 @@ task.spawn(function()
 								local attempts = 0
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
-									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isNightActive() or State.christmasBusy or Fn.isUlanActive() then
+									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or Fn.isUlanActive() or State.vendorNightDone then
 										break
 									end
 									local cashBefore = Fn.getCash()
@@ -5209,42 +5433,23 @@ task.spawn(function()
 										break
 									end
 
-									local canUseKey = typeof(item.key) == "number" or (typeof(item.key) == "string" and item.key ~= "" and item.key ~= item.name and item.key ~= item.rawId)
-									local argMode = State.vendorBuyArgModes[item.itemKey] or "name"
-									local buyArg
-									if argMode == "key" and canUseKey then
-										buyArg = item.key
-									elseif argMode == "id" and item.rawId ~= nil then
-										buyArg = item.rawId
-									else
-										buyArg = item.name
-									end
-
-									local buyOk, buyRes, buyMsg = Fn.invokeRemoteByName(buyRemoteName, buyArg)
+									local buyOk, buyRes, buyMsg = Fn.invokeRemoteByName("VendorBuy", item.name)
 									task.wait(0.1)
 									local cashAfter = Fn.getCash()
-									local outcome = interpretVendorBuyResult(buyOk, buyRes, buyMsg, cashBefore, cashAfter)
+									local outcome, newStock = interpretVendorBuyResponse(buyOk, buyRes, buyMsg, item.name, left, cashBefore, cashAfter)
 
-									if outcome == "invalid_arg" then
-										if argMode == "name" and item.rawId ~= nil and item.rawId ~= item.name then
-											State.vendorBuyArgModes[item.itemKey] = "id"
-											attempts += 1
-											continue
-										elseif argMode ~= "key" and canUseKey then
-											State.vendorBuyArgModes[item.itemKey] = "key"
-											attempts += 1
-											continue
-										end
-										State.vendorFailCounts[item.itemKey] = (State.vendorFailCounts[item.itemKey] or 0) + 1
-										unboughtMatchingRemaining += 1
+									if outcome == "inactive" then
+										State.vendorNightDone = true
+										State.vendorBusy = false
+										Fn.stopWalk("NightVendor")
 										break
 									elseif outcome == "ok" then
 										boughtAny = true
 										attempts += 1
-										left -= 1
+										left = if typeof(newStock) == "number" then math.max(0, math.floor(newStock)) else (left - 1)
 										State.vendorPurchasedCounts[item.itemKey] = (State.vendorPurchasedCounts[item.itemKey] or 0) + 1
 										State.vendorFailCounts[item.itemKey] = 0
-										if item.hasStock and left <= 0 then
+										if (typeof(newStock) == "number" or item.hasStock) and left <= 0 then
 											State.vendorSoldOutItems[item.name] = true
 											State.vendorSoldOutItems[item.itemKey] = true
 										end
@@ -5267,9 +5472,15 @@ task.spawn(function()
 										break
 									end
 								end
+								if State.vendorNightDone then
+									break
+								end
 							end
 
-							if boughtAny then
+							if State.vendorNightDone then
+								State.vendorBusy = false
+								Fn.stopWalk("NightVendor")
+							elseif boughtAny then
 								State.vendorRetryAfter = 0
 								State.vendorWaitCashTarget = math.huge
 								Timers.nightVendorCheck = os.clock() - 0.65
