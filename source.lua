@@ -2480,7 +2480,7 @@ function Fn.isThrowWorkActive()
 end
 
 function Fn.enforceAllowedEquippedBalut(charOverride)
-	if not Fn.isThrowWorkActive() then
+	if not Fn.isThrowWorkActive() or Fn.hasActivePriorityOverride() then
 		return
 	end
 	if Fn.getThrowPhase() ~= "Idle" then
@@ -3728,8 +3728,13 @@ local function getBestSantaWishCandidate(wishCfg, wishTable, skipFavorites, allo
 			if isSantaWishPetTool(item, catAttr, petsCat) and not (skipFavorites and item:GetAttribute("Favorite") == true) then
 				local rawName = item:GetAttribute("AnimalName")
 				local petName = if typeof(rawName) == "string" and rawName ~= "" then rawName else item.Name
-				if matchesSantaWish(wishCfg, wishTable, petName) or (petName ~= item.Name and matchesSantaWish(wishCfg, wishTable, item.Name)) then
-					local _, isMut = getPetSpeciesAndMutated(petName)
+				local matchedName = if matchesSantaWish(wishCfg, wishTable, petName)
+					then petName
+					elseif petName ~= item.Name and matchesSantaWish(wishCfg, wishTable, item.Name)
+					then item.Name
+					else nil
+				if matchedName then
+					local _, isMut = getPetSpeciesAndMutated(matchedName)
 					local mutRank = if isMut then 1 else 0
 					local sellVal = tonumber(item:GetAttribute("SellValue")) or math.huge
 					local weightKg = tonumber(item:GetAttribute("WeightKg")) or math.huge
@@ -3931,6 +3936,10 @@ function Fn.runSantaWishStep()
 
 		Fn.stopWalk("BalutRain")
 		Fn.stopWalk("NightVendor")
+		Fn.stopWalk("Throw")
+		Fn.stopWalk("ThrowRearm")
+		Fn.stopWalk("Bench")
+		Fn.stopWalk("Roll")
 
 		if Fn.stopPullUpBar() then
 			task.wait(0.45)
@@ -3978,7 +3987,7 @@ function Fn.runSantaWishStep()
 		end
 
 		local talkDist = tonumber(safeGet(wishCfg, "TALK_DISTANCE")) or 14
-		local stopDist = math.max(3, talkDist - 4)
+		local stopDist = math.max(3, math.min(7, talkDist - 4))
 		local arrived = false
 		local walkDeadline = os.clock() + 25
 		while os.clock() < walkDeadline do
@@ -4031,9 +4040,9 @@ function Fn.runSantaWishStep()
 		end
 
 		local triggered = tryTriggerSantaWishPrompt(spotPos, talkDist, ev)
-		local confirmEnd = os.clock() + 0.6
+		local confirmEnd = os.clock() + 1.2
 		while os.clock() < confirmEnd do
-			if not tool.Parent or isSantaWishClosed(ev) then
+			if not isAlive() or not State.autoSantaWishEnabled or not tool.Parent or isSantaWishClosed(ev) then
 				break
 			end
 			task.wait(0.15)
@@ -4053,6 +4062,9 @@ function Fn.runSantaWishStep()
 	Fn.stopWalk("SantaWish")
 	if unequippedFromBase then
 		Fn.fireEquipBestPets()
+	end
+	if State.currentAction == "Santa Wish" then
+		Fn.updateStatusReadout("Idle")
 	end
 	State.santaWishBusy = false
 	if not okStep then
@@ -5097,7 +5109,7 @@ do
 		Flag = "AutoEquipPets",
 		Callback = function(enabled)
 			State.autoEquipPetsEnabled = enabled
-			if enabled then
+			if enabled and not State.santaWishBusy then
 				Timers.equipBest = os.clock()
 				Fn.fireEquipBestPets()
 			end
@@ -5335,7 +5347,6 @@ do
 		Callback = function(enabled)
 			State.autoSantaWishEnabled = enabled
 			if not enabled then
-				State.santaWishBusy = false
 				Fn.stopWalk("SantaWish")
 			else
 				State.santaWishNextTryAt = 0
@@ -5659,7 +5670,7 @@ task.spawn(function()
 		if State.antiAfkEnabled then
 			Fn.pingServerActive()
 		end
-		if State.autoEquipPetsEnabled and (os.clock() - Timers.equipBest >= 30) then
+		if State.autoEquipPetsEnabled and not State.santaWishBusy and (os.clock() - Timers.equipBest >= 30) then
 			Timers.equipBest = os.clock()
 			Fn.fireEquipBestPets()
 		end
