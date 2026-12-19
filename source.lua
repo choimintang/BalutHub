@@ -826,6 +826,7 @@ local ThrowMeta = {
 	lastSkipApply = 0,
 	lastBarHide = 0,
 	lastPhase = "Idle",
+	nonIdleSince = 0,
 }
 
 local HookedChoiceButtons = setmetatable({}, { __mode = "k" })
@@ -833,6 +834,8 @@ local ToolInfoCache = setmetatable({}, { __mode = "k" })
 local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
 
 local THROW_KNOWN_PHASES = {
+	"Aiming",
+	"Playing",
 	"Stance",
 	"Timing",
 	"Charging",
@@ -902,8 +905,63 @@ local function resetThrowMetaIfRespawned()
 		ThrowMeta.revealShownAt = 0
 		ThrowMeta.revealAgainTries = 0
 		ThrowMeta.savedFov = nil
+		ThrowMeta.nonIdleSince = 0
 		resetThrowRearmState()
 	end
+end
+
+function Fn.forceRecoverStuckThrow(phase)
+	if phase == "Playing" or phase == "Reveal" then
+		local finishName = Fn.getRemoteName("Throw", "Finish", nil)
+		if finishName then
+			Fn.fireRemoteByName(finishName, nil)
+		end
+	end
+	local enterName = Fn.getRemoteName("Throw", "Enter", nil)
+	if enterName then
+		Fn.fireRemoteByName(enterName, nil)
+	end
+	for _, item in ipairs({
+		{ mod = Mod.ThrowInput, key = "Stop" },
+		{ mod = Mod.SkipSetting, key = "End" },
+		{ mod = Mod.ThrowAimController, key = "Stop" },
+		{ mod = Mod.ThrowRevealController, key = "Hide" },
+		{ mod = Mod.ThrowAreaBanner, key = "Hide" },
+		{ mod = Mod.ThrowLuckCounter, key = "Hide" },
+		{ mod = Mod.ThrowSpeedLines, key = "Hide" },
+		{ mod = Mod.BlackBars, key = "Hide" },
+		{ mod = Mod.TreeGrow, key = "StopCamera" },
+		{ mod = Mod.BalutHatch, key = "Stop" },
+		{ mod = Mod.ThrowState, key = "DestroyTracked" },
+	}) do
+		local fn = typeof(item.mod) == "table" and safeGetFn(item.mod, item.key)
+		if fn then
+			pcall(fn)
+		end
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local restoreFn = typeof(Mod.ThrowCamera) == "table" and safeGetFn(Mod.ThrowCamera, "Restore")
+	if restoreFn then
+		pcall(restoreFn, hum)
+	end
+	local unlockFn = typeof(Mod.ThrowPlayer) == "table" and safeGetFn(Mod.ThrowPlayer, "Unlock")
+	if unlockFn then
+		pcall(unlockFn, root)
+	end
+	local holdFn = typeof(Mod.HideHUDController) == "table" and safeGetFn(Mod.HideHUDController, "SetHold")
+	if holdFn then
+		pcall(holdFn, "Throw", false)
+	end
+	if typeof(Mod.ThrowState) == "table" then
+		writeHookField(Mod.ThrowState, "Phase", "Idle")
+	end
+	ThrowMeta.nonIdleSince = 0
+	ThrowMeta.lastPhase = "Idle"
+	Timers.lastThrowStartAt = 0
+	State.sawThrowCamera = false
+	resetThrowRearmState()
 end
 
 local function runSkipCallbacks(...)
@@ -2652,11 +2710,10 @@ function Fn.getThrowPadRearmPoint(pad, character)
 	local padLook = pad.CFrame.LookVector
 	local halfX = math.max(pad.Size.X, 2) * 0.5
 	local halfZ = math.max(pad.Size.Z, 2) * 0.5
-	local idx = (State.rearmDirIndex or 0) % 4
+	local idx = (State.rearmDirIndex or 0) % 3
 	local chosenDir = if idx == 0 then -flatDir
 		elseif idx == 1 then right
-		elseif idx == 2 then -right
-		else flatDir
+		else -right
 	local extent = math.abs(padRight:Dot(chosenDir)) * halfX + math.abs(padLook:Dot(chosenDir)) * halfZ
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local y = if root then root.Position.Y else (pad.Position.Y + pad.Size.Y * 0.5 + 2)
@@ -4955,7 +5012,7 @@ local function stepTargetThrow(eventId, character, humanoid, root)
 	Fn.stopWalk("EventGame")
 	local heldTool = character:FindFirstChildWhichIsA("Tool")
 	if not (heldTool and Fn.isBalutTool(heldTool)) then
-		local equipTool = Fn.pickBestBalutTool() or pickFallbackBalutTool()
+		local equipTool = pickFallbackBalutTool()
 		local nowClk = os.clock()
 		if equipTool then
 			if (nowClk - Timers.lastEquipAt) >= 0.16 then
@@ -5857,6 +5914,35 @@ local function syncGameData()
 						Fn.syncSkipSetting()
 					end
 				end)
+			end
+		end
+
+		local uiFolder = clientFolder:FindFirstChild("UI") or clientFolder:WaitForChild("UI", 5)
+		if not isAlive() then
+			return
+		end
+		if uiFolder then
+			local hideMod = uiFolder:FindFirstChild("HideHUDController")
+			if hideMod and hideMod:IsA("ModuleScript") then
+				task.spawn(function()
+					local ok, res = pcall(dynRequire, hideMod)
+					if isAlive() and ok and typeof(res) == "table" then
+						Mod.HideHUDController = res
+					end
+				end)
+			end
+		end
+		if throwFolder then
+			for _, modName in ipairs({ "ThrowAreaBanner", "ThrowLuckCounter", "ThrowSpeedLines", "ThrowCamera", "ThrowPlayer", "TreeGrow" }) do
+				local m = throwFolder:FindFirstChild(modName)
+				if m and m:IsA("ModuleScript") then
+					task.spawn(function()
+						local ok, res = pcall(dynRequire, m)
+						if isAlive() and ok and typeof(res) == "table" then
+							Mod[modName] = res
+						end
+					end)
+				end
 			end
 		end
 	end)
@@ -6805,6 +6891,7 @@ task.spawn(function()
 		if Fn.isThrowWorkActive() and humanoid and root and humanoid.Health > 0 then
 			if throwPhase == "Idle" then
 				ThrowMeta.lastPhase = "Idle"
+				ThrowMeta.nonIdleSince = 0
 				if Fn.isThrowPadHijacked() then
 					resetThrowRearmState()
 					Fn.stopWalk("Throw")
@@ -6825,7 +6912,7 @@ task.spawn(function()
 							State.rearmingThrowPad = true
 							Timers.rearmStartedAt = now
 						elseif (now - Timers.rearmStartedAt) >= 2.0 then
-							State.rearmDirIndex = (State.rearmDirIndex + 1) % 4
+							State.rearmDirIndex = (State.rearmDirIndex + 1) % 3
 							Timers.rearmStartedAt = now
 						end
 						isWalkingStep = true
@@ -6908,8 +6995,8 @@ task.spawn(function()
 						if ThrowMeta.rearmPhase == "exiting" then
 							if (now - Timers.rearmStartedAt) >= 2.0 then
 								ThrowMeta.rearmAttempts += 1
-								State.rearmDirIndex = (State.rearmDirIndex + 1) % 4
-								if ThrowMeta.rearmAttempts >= 4 then
+								State.rearmDirIndex = (State.rearmDirIndex + 1) % 3
+								if ThrowMeta.rearmAttempts >= 3 then
 									resetThrowRearmState()
 									Timers.onPadIdleSince = now
 									Fn.stopWalk("ThrowRearm")
@@ -6936,23 +7023,35 @@ task.spawn(function()
 					end
 				end
 			else
+				local nowClk = os.clock()
 				if ThrowMeta.lastPhase == "Idle" then
-					Timers.lastThrowStartAt = os.clock()
+					Timers.lastThrowStartAt = nowClk
+					ThrowMeta.nonIdleSince = nowClk
+				elseif ThrowMeta.nonIdleSince == 0 then
+					ThrowMeta.nonIdleSince = nowClk
 				end
-				ThrowMeta.lastPhase = throwPhase
-				Timers.lastThrowActiveAt = os.clock()
-				resetThrowRearmState()
-				State.sawThrowCamera = true
-				Fn.stopWalk("Throw")
-				Fn.stopWalk("ThrowRearm")
-				if State.skipThrowEnabled then
-					Fn.accelerateActiveThrowTracks()
+				local rawMaxSeq = typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "MAX_SEQUENCE_TIME")
+				local maxSeqTime = if typeof(rawMaxSeq) == "number" and rawMaxSeq > 0 then math.max(15, rawMaxSeq) else 60
+				if (nowClk - ThrowMeta.nonIdleSince) >= maxSeqTime then
+					Fn.forceRecoverStuckThrow(throwPhase)
+					Fn.updateStatusReadout("Recovered Stuck Throw")
+				else
+					ThrowMeta.lastPhase = throwPhase
+					Timers.lastThrowActiveAt = nowClk
+					resetThrowRearmState()
+					State.sawThrowCamera = true
+					Fn.stopWalk("Throw")
+					Fn.stopWalk("ThrowRearm")
+					if State.skipThrowEnabled then
+						Fn.accelerateActiveThrowTracks()
+					end
+					Fn.triggerThrowGuiAction(false)
+					Fn.updateStatusReadout("Throwing (" .. tostring(throwPhase) .. ")")
 				end
-				Fn.triggerThrowGuiAction(false)
-				Fn.updateStatusReadout("Throwing (" .. tostring(throwPhase) .. ")")
 			end
 		else
 			ThrowMeta.lastPhase = throwPhase
+			ThrowMeta.nonIdleSince = 0
 			resetThrowRearmState()
 			Fn.stopWalk("Throw")
 			Fn.stopWalk("ThrowRearm")
