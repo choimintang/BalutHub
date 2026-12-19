@@ -192,7 +192,27 @@ local UI = {
 }
 
 local connections = {}
+local charConnections = {}
 local liveState = env and env.STATE
+
+local function disconnectCharConnections()
+	for _, conn in ipairs(charConnections) do
+		pcall(function()
+			if typeof(conn) == "RBXScriptConnection" then
+				if conn.Connected then
+					conn:Disconnect()
+				end
+			elseif typeof(conn) == "table" and typeof(conn.Disconnect) == "function" then
+				conn:Disconnect()
+			end
+		end)
+		local idx = table.find(connections, conn)
+		if idx then
+			table.remove(connections, idx)
+		end
+	end
+	table.clear(charConnections)
+end
 local Cache = {}
 
 local function cacheGet(key, ttl, build)
@@ -323,7 +343,7 @@ local Data = {
 	BENCH_RING_Y_OFFSET = -5.17,
 	X2_RETRY_DELAY = 1,
 	X2_COOLDOWN_TOLERANCE = 0.25,
-	ROLL_STATION_RANGE = 4,
+	ROLL_STATION_RANGE = 5,
 	BALUT_RARITY_ORDER = table.clone(BALUT_CANONICAL_RARITIES),
 	BALUT_RARITY_RANK = {},
 	BALUT_RARITY_RANK_LOWER = {},
@@ -2551,14 +2571,18 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 end
 
 function Fn.bindCharacterWatchers(character)
-	trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
+	disconnectCharConnections()
+	local benchConn = trackConnection(character:GetAttributeChangedSignal("BenchPress"), function()
 		task.defer(function()
 			if isAlive() then
 				Fn.enforceBenchShiftUnlock(character)
 			end
 		end)
 	end)
-	trackConnection(character.ChildAdded, function(child)
+	if benchConn ~= nil then
+		table.insert(charConnections, benchConn)
+	end
+	local childConn = trackConnection(character.ChildAdded, function(child)
 		if child:IsA("Tool") and isAlive() then
 			task.defer(function()
 				if isAlive() then
@@ -2567,6 +2591,9 @@ function Fn.bindCharacterWatchers(character)
 			end)
 		end
 	end)
+	if childConn ~= nil then
+		table.insert(charConnections, childConn)
+	end
 	task.defer(function()
 		if isAlive() then
 			Fn.enforceBenchShiftUnlock(character)
@@ -3445,7 +3472,7 @@ function Fn.isUlanActive()
 	end
 	local now = Workspace:GetServerTimeNow()
 	for k, drop in pairs(ActiveUlanDrops) do
-		if typeof(drop) ~= "table" or (drop.goneAt and now >= drop.goneAt) then
+		if typeof(drop) ~= "table" or typeof(drop.goneAt) ~= "number" or now >= drop.goneAt then
 			ActiveUlanDrops[k] = nil
 		else
 			return true
@@ -3494,7 +3521,7 @@ function Fn.catchUlanDrops()
 	local now = Workspace:GetServerTimeNow()
 	local hasAny = false
 	for k, drop in pairs(ActiveUlanDrops) do
-		if typeof(drop) ~= "table" or (drop.goneAt and now >= drop.goneAt) then
+		if typeof(drop) ~= "table" or typeof(drop.goneAt) ~= "number" or now >= drop.goneAt then
 			ActiveUlanDrops[k] = nil
 		else
 			hasAny = true
@@ -4685,7 +4712,7 @@ function Fn.installGameHooks()
 			cd = 3
 		end
 		cd = cd + 0.3
-		local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0)
+		local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0, tonumber(Timers.lastThrowStartAt) or 0)
 		local now = os.clock()
 		if lastStamp <= 0 or (now - lastStamp) > 15 then
 			lastStamp = now
@@ -5283,6 +5310,9 @@ local function syncGameData()
 				if m and m:IsA("ModuleScript") then
 					task.spawn(function()
 						local ok, res = pcall(dynRequire, m)
+						if not isAlive() then
+							return
+						end
 						if ok and res ~= nil then
 							Mod[item.key] = res
 							Fn.installGameHooks()
@@ -5302,6 +5332,9 @@ local function syncGameData()
 				if m and m:IsA("ModuleScript") then
 					task.spawn(function()
 						local ok, res = pcall(dynRequire, m)
+						if not isAlive() then
+							return
+						end
 						if ok and typeof(res) == "table" then
 							Mod[item.key] = res
 							Fn.installGameHooks()
@@ -5317,6 +5350,9 @@ local function syncGameData()
 			if skipMod and skipMod:IsA("ModuleScript") then
 				task.spawn(function()
 					local ok, res = pcall(dynRequire, skipMod)
+					if not isAlive() then
+						return
+					end
 					if ok and typeof(res) == "table" then
 						Mod.SkipSetting = res
 						State.appliedSkipActive = nil
@@ -5461,6 +5497,7 @@ local function cleanup()
 		State.sawThrowCamera = false
 	end
 
+	disconnectCharConnections()
 	for _, conn in ipairs(connections) do
 		if conn.Connected then
 			conn:Disconnect()
@@ -6411,8 +6448,11 @@ task.spawn(function()
 				task.wait(0.4)
 			else
 				local rawMaxDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_DISTANCE")
-				local stationRange = if typeof(rawMaxDist) == "number" and rawMaxDist > 12 then math.min(rawMaxDist - 8, 37) else Data.ROLL_STATION_RANGE
-				local walkStopRange = math.max(4, stationRange - 6)
+				local rawBuyDist = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "BUY_PROMPT_DISTANCE")
+				local maxDist = if typeof(rawMaxDist) == "number" and rawMaxDist > 0 then rawMaxDist else 45
+				local buyDist = if typeof(rawBuyDist) == "number" and rawBuyDist > 0 then rawBuyDist else Data.ROLL_STATION_RANGE
+				local stationRange = math.min(maxDist, buyDist, Data.ROLL_STATION_RANGE)
+				local walkStopRange = math.max(2, math.min(3, stationRange - 1.5))
 				local flatDist = (Vector3.new(root.Position.X - stationPos.X, 0, root.Position.Z - stationPos.Z)).Magnitude
 				if flatDist > stationRange or math.abs(root.Position.Y - stationPos.Y) > 8.0 then
 					Fn.updateStatusReadout(if allowBuy then "Walking to Buy" else "Walking to Upgrade")
@@ -6560,10 +6600,10 @@ task.spawn(function()
 				end
 
 				local rawCfgDist = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")
-				local cfgDist = if typeof(rawCfgDist) == "number" then rawCfgDist else 45
-				local buyDist = math.clamp(cfgDist - 8, 4, cfgDist)
-				local dist = (root.Position - vendorRoot.Position).Magnitude
-				if dist > buyDist then
+				local cfgDist = if typeof(rawCfgDist) == "number" and rawCfgDist > 0 then rawCfgDist else 45
+				local buyDist = if cfgDist > 4 then math.clamp(cfgDist - 8, 4, cfgDist) else math.max(1, cfgDist)
+				local flatDist = (Vector3.new(root.Position.X - vendorRoot.Position.X, 0, root.Position.Z - vendorRoot.Position.Z)).Magnitude
+				if flatDist > buyDist or math.abs(root.Position.Y - vendorRoot.Position.Y) > 8.0 then
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
 					task.wait(0.16)
 					continue
@@ -6602,7 +6642,6 @@ task.spawn(function()
 							local unaffordableMatching = 0
 							local minUnaffordablePrice = math.huge
 							local boughtAny = false
-							local hadFailedItems = false
 
 							local function inspectEntry(k, entry)
 								local parsed = extractVendorEntryData(k, entry)
@@ -6617,7 +6656,6 @@ task.spawn(function()
 									return
 								end
 								if (State.vendorFailCounts[parsed.itemKey] or 0) >= 2 then
-									hadFailedItems = true
 									return
 								end
 								if parsed.avail <= 0 then
@@ -6628,14 +6666,8 @@ task.spawn(function()
 								table.insert(candidates, parsed)
 							end
 
-							if #vendorInfo.Items > 0 then
-								for i, entry in ipairs(vendorInfo.Items) do
-									inspectEntry(i, entry)
-								end
-							else
-								for k, entry in pairs(vendorInfo.Items) do
-									inspectEntry(k, entry)
-								end
+							for k, entry in pairs(vendorInfo.Items) do
+								inspectEntry(k, entry)
 							end
 
 							table.sort(candidates, function(a, b)
@@ -6654,7 +6686,8 @@ task.spawn(function()
 								end
 
 								local curRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-								if not curRoot or not vendorRoot.Parent or (curRoot.Position - vendorRoot.Position).Magnitude > (buyDist + 4) then
+								local curFlatDist = if curRoot and vendorRoot.Parent then (Vector3.new(curRoot.Position.X - vendorRoot.Position.X, 0, curRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
+								if not curRoot or not vendorRoot.Parent or curFlatDist > (buyDist + 4) or math.abs(curRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
 									unboughtMatchingRemaining += 1
 									break
 								end
@@ -6731,7 +6764,7 @@ task.spawn(function()
 								State.vendorWaitCashTarget = math.huge
 								Timers.nightVendorCheck = os.clock() - 0.65
 								State.vendorBusy = true
-							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 and not hadFailedItems then
+							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 then
 								State.vendorNightDone = true
 								State.vendorWaitCashTarget = math.huge
 								State.vendorBusy = false
@@ -6743,7 +6776,7 @@ task.spawn(function()
 								Fn.stopWalk("NightVendor")
 							else
 								State.vendorWaitCashTarget = math.huge
-								State.vendorRetryAfter = os.clock() + (if hadFailedItems then 10.0 else 2.5)
+								State.vendorRetryAfter = os.clock() + 2.5
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							end
