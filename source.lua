@@ -29,6 +29,18 @@ local VirtualUser = game:GetService("VirtualUser")
 local PathfindingService = game:GetService("PathfindingService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local okGuiSvc, GuiService = pcall(function()
+	return game:GetService("GuiService")
+end)
+local okUisSvc, UserInputService = pcall(function()
+	return game:GetService("UserInputService")
+end)
+local okVimSvc, VirtualInputManager = pcall(function()
+	return game:GetService("VirtualInputManager")
+end)
+GuiService = if okGuiSvc then GuiService else nil
+UserInputService = if okUisSvc then UserInputService else nil
+VirtualInputManager = if okVimSvc then VirtualInputManager else nil
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -176,7 +188,7 @@ local Timers = {
 	revealChoice = 0,
 	upgradeRoll = 0,
 	nightVendorCheck = 0,
-	santaWorld = 0,
+	lastThrowCdAt = 0,
 	ulanPoll = 0,
 	rearmStartedAt = 0,
 	lastEquipAt = 0,
@@ -1367,51 +1379,6 @@ function Fn.abortAimStance()
 	return true
 end
 
-function Fn.setLowQuality(enabled)
-	local fn = typeof(Mod.QualityController) == "table" and safeGetFn(Mod.QualityController, "SetLow")
-	if not fn then
-		return false
-	end
-	local ok = pcall(fn, enabled == true)
-	return ok
-end
-
-function Fn.setHideOwnPets(enabled)
-	local fn = typeof(Mod.HidePetsController) == "table" and safeGetFn(Mod.HidePetsController, "SetHideOwnPets")
-	if not fn then
-		return false
-	end
-	local ok = pcall(fn, enabled == true)
-	return ok
-end
-
-function Fn.setHideOthersPets(enabled)
-	local fn = typeof(Mod.HidePetsController) == "table" and safeGetFn(Mod.HidePetsController, "SetHideOthersPets")
-	if not fn then
-		return false
-	end
-	local ok = pcall(fn, enabled == true)
-	return ok
-end
-
-function Fn.setHideOthersThrows(enabled)
-	local fn = typeof(Mod.OthersThrowSetting) == "table" and safeGetFn(Mod.OthersThrowSetting, "SetHidden")
-	if not fn then
-		return false
-	end
-	local ok = pcall(fn, enabled == true)
-	return ok
-end
-
-function Fn.setNpcSfxMuted(muted)
-	local fn = typeof(Mod.NpcSfxSetting) == "table" and safeGetFn(Mod.NpcSfxSetting, "SetEnabled")
-	if not fn then
-		return false
-	end
-	local ok = pcall(fn, muted ~= true)
-	return ok
-end
-
 local Nav = {
 	active = false,
 	owner = "",
@@ -1511,7 +1478,7 @@ local function dispatchAsyncPath(gen, fromPos, toPos)
 	Nav.computing = true
 	task.spawn(function()
 		local wps = computeAgentPath(fromPos, toPos)
-		if Nav.navGen ~= gen or not Nav.active then
+		if not isAlive() or Nav.navGen ~= gen or not Nav.active then
 			return
 		end
 		Nav.computing = false
@@ -1539,7 +1506,7 @@ task.spawn(function()
 		if Nav.active and Nav.goalPos then
 			local now = os.clock()
 			if now > Nav.leaseUntil then
-				Fn.clearNav()
+				Fn.stopWalk(Nav.owner)
 				task.wait(0.06)
 				continue
 			end
@@ -1617,10 +1584,12 @@ task.spawn(function()
 				if targetChanged or (now - Nav.lastMoveIssuedAt >= 1.8) then
 					Nav.lastMoveTarget = desiredMovePos
 					Nav.lastMoveIssuedAt = now
-					if humanoid.Sit then
-						humanoid.Sit = false
-					end
-					humanoid:MoveTo(desiredMovePos)
+					pcall(function()
+						if humanoid.Sit then
+							humanoid.Sit = false
+						end
+						humanoid:MoveTo(desiredMovePos)
+					end)
 				end
 			end
 		end
@@ -2029,8 +1998,13 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 			return false
 		end
 	end
+	local rawRarity = safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity")
+	local resolvedRarity = resolveRarityLabel(rawRarity)
+	if not resolvedRarity then
+		return false
+	end
 	local minRank = Fn.getBalutRarityRank(State.vendorMinRarity)
-	local foodRank = Fn.getBalutRarityRank(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity"))
+	local foodRank = Fn.getBalutRarityRank(resolvedRarity)
 	return foodRank >= minRank
 end
 
@@ -2819,10 +2793,16 @@ function Fn.setupVendorListeners()
 		end
 	end)
 	trackConnection(CollectionService:GetInstanceAddedSignal("VendorRig"), function()
+		if not isAlive() then
+			return
+		end
 		_nightVendorCache.at = 0
 		_nightVendorCache.missAt = 0
 	end)
 	trackConnection(CollectionService:GetInstanceRemovedSignal("VendorRig"), function(inst)
+		if not isAlive() then
+			return
+		end
 		if _nightVendorCache.part and (inst == _nightVendorCache.part or _nightVendorCache.part:IsDescendantOf(inst)) then
 			_nightVendorCache.part = nil
 			_nightVendorCache.prompt = nil
@@ -3324,7 +3304,9 @@ function Fn.bindSantaFolder(folder)
 	end
 	HookedSantaFolders[folder] = true
 	trackConnection(folder.ChildAdded, function()
-		SantaWakeSignal = true
+		if isAlive() then
+			SantaWakeSignal = true
+		end
 	end)
 end
 
@@ -3339,6 +3321,9 @@ function Fn.startSantaWatcher()
 	SantaWatcherStarted = true
 
 	trackConnection(Workspace.ChildAdded, function(child)
+		if not isAlive() then
+			return
+		end
 		local rawFolder = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "FOLDER")
 		local folderName = if typeof(rawFolder) == "string" and rawFolder ~= "" then rawFolder else "SantaGifts"
 		if child.Name == folderName then
@@ -4115,7 +4100,7 @@ function Fn.runSantaWishStep()
 
 		local curChar = LocalPlayer.Character
 		local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
-		local curAlive = curHum ~= nil and curHum.Health > 0
+		local curAlive = curChar == character and curHum ~= nil and curHum.Health > 0
 		if isSantaWishClosed(ev) or (curAlive and not tool.Parent) then
 			State.santaWishHandInDone = true
 			stepOk = true
@@ -4145,20 +4130,26 @@ end
 local RewardWatchStarted = false
 
 local function bindRewardValue(inst)
-	if not (inst and inst:IsA("ValueBase")) then
+	if not isAlive() or not (inst and inst:IsA("ValueBase")) then
 		return
 	end
 	if inst.Name == "DailyRewardStreak" or inst.Name == "DailyRewardLastClaimAt" or inst.Name == "BestArea" then
 		trackConnection(inst.Changed, function()
-			Timers.dailyRewardsNextAt = 0
+			if isAlive() then
+				Timers.dailyRewardsNextAt = 0
+			end
 		end)
 	elseif inst.Name == "SimbangGabiCount" or inst.Name == "SimbangGabiLastDay" then
 		trackConnection(inst.Changed, function()
-			Timers.simbangNextAt = 0
+			if isAlive() then
+				Timers.simbangNextAt = 0
+			end
 		end)
 	elseif inst.Name == "TutorialCompleted" then
 		trackConnection(inst.Changed, function()
-			Timers.offlineEarningsNextAt = 0
+			if isAlive() then
+				Timers.offlineEarningsNextAt = 0
+			end
 		end)
 	end
 end
@@ -4203,7 +4194,7 @@ function Fn.bindRewardWatchers()
 			return
 		end
 		trackConnection(folder.ChildAdded, function(child)
-			if child.Name == Fn.getPaskoEventId() then
+			if isAlive() and child.Name == Fn.getPaskoEventId() then
 				Timers.simbangNextAt = 0
 			end
 		end)
@@ -4213,7 +4204,7 @@ function Fn.bindRewardWatchers()
 		hookActiveEvents(rsActive)
 	else
 		trackConnection(ReplicatedStorage.ChildAdded, function(child)
-			if child.Name == "ActiveEvents" then
+			if isAlive() and child.Name == "ActiveEvents" then
 				hookActiveEvents(child)
 			end
 		end)
@@ -4792,9 +4783,6 @@ function Fn.installGameHooks()
 								return "again"
 							end
 						end
-						if work then
-							warn("[AutoThrow] Wait->back:", canThrowAgain, work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
-						end
 						if State.autoGoBackEnabled or work or State.vendorBusy then
 							ThrowMeta.revealShownAt = 0
 							ThrowMeta.revealAgainTries = 0
@@ -4883,7 +4871,6 @@ function Fn.installGameHooks()
 							return "again"
 						end
 					end
-					warn("[AutoThrow] PlayTree->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
@@ -4935,7 +4922,6 @@ function Fn.installGameHooks()
 							return "again"
 						end
 					end
-					warn("[AutoThrow] Play->back:", work, prio, afkOk, hasTool, State.christmasBusy, Fn.isUlanActive(), LocalPlayer:GetAttribute("EventWorld"), LocalPlayer:GetAttribute("BelenCarry"), State.vendorBusy)
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
 					return "back"
@@ -5224,7 +5210,6 @@ local function syncGameData()
 		local asyncTargets = {
 			{ key = "AFKConfig", name = "AFKConfig" },
 			{ key = "PlaytimeRewardsConfig", name = "PlaytimeRewardsConfig" },
-			{ key = "EventsConfig", name = "EventsConfig" },
 		}
 
 		for _, item in ipairs(asyncTargets) do
@@ -5275,42 +5260,8 @@ local function syncGameData()
 
 	task.spawn(function()
 		local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts") or LocalPlayer:WaitForChild("PlayerScripts", 5)
-		if playerScripts then
-			task.spawn(function()
-				local perfTargets = {
-					{ key = "QualityController", name = "QualityController" },
-					{ key = "HidePetsController", name = "HidePetsController" },
-					{ key = "OthersThrowSetting", name = "OthersThrowSetting" },
-					{ key = "NpcSfxSetting", name = "NpcSfxSetting" },
-				}
-				for attempt = 1, 4 do
-					if not isAlive() then
-						return
-					end
-					local allLoaded = true
-					for _, item in ipairs(perfTargets) do
-						if Mod[item.key] == nil then
-							allLoaded = false
-							local inst = playerScripts:FindFirstChild(item.name, true)
-							if inst and inst:IsA("ModuleScript") then
-								local ok, res = pcall(dynRequire, inst)
-								if not isAlive() then
-									return
-								end
-								if ok and typeof(res) == "table" then
-									Mod[item.key] = res
-								end
-							end
-						end
-					end
-					if allLoaded then
-						break
-					end
-					if attempt < 4 then
-						task.wait(1.5)
-					end
-				end
-			end)
+		if not isAlive() then
+			return
 		end
 		local clientFolder = playerScripts and (playerScripts:FindFirstChild("Client") or playerScripts:WaitForChild("Client", 5))
 		if not isAlive() or not clientFolder then
@@ -5318,6 +5269,9 @@ local function syncGameData()
 		end
 
 		local throwFolder = clientFolder:FindFirstChild("Throw") or clientFolder:WaitForChild("Throw", 5)
+		if not isAlive() then
+			return
+		end
 		if throwFolder then
 			local throwModules = {
 				{ key = "ThrowController", name = "ThrowController" },
@@ -5330,7 +5284,6 @@ local function syncGameData()
 				{ key = "ThrowAimController", name = "ThrowAimController" },
 				{ key = "ThrowRevealController", name = "ThrowRevealController" },
 				{ key = "BalutHatch", name = "BalutHatch" },
-				{ key = "HatchFx", name = "HatchFx" },
 			}
 			for _, item in ipairs(throwModules) do
 				local m = throwFolder:FindFirstChild(item.name)
@@ -5350,6 +5303,9 @@ local function syncGameData()
 		end
 
 		local effectsFolder = clientFolder:FindFirstChild("UIEffects") or clientFolder:WaitForChild("UIEffects", 5)
+		if not isAlive() then
+			return
+		end
 		if effectsFolder then
 			for _, item in ipairs({
 				{ key = "CircleTransition", name = "CircleTransition" },
@@ -5372,6 +5328,9 @@ local function syncGameData()
 		end
 
 		local settingsFolder = clientFolder:FindFirstChild("Settings") or clientFolder:WaitForChild("Settings", 5)
+		if not isAlive() then
+			return
+		end
 		if settingsFolder then
 			local skipMod = settingsFolder:FindFirstChild("SkipSetting")
 			if skipMod and skipMod:IsA("ModuleScript") then
@@ -5524,7 +5483,6 @@ local function cleanup()
 		State.sawThrowCamera = false
 	end
 
-	disconnectCharConnections()
 	State.hookedButton = nil
 	disconnectCharConnections()
 	for _, conn in ipairs(connections) do
@@ -6023,30 +5981,41 @@ do
 		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.vendorBusy then
 			Fn.skipEventCutscene()
 		end
-		if Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
+		if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
 			local nowClk = os.clock()
 			if nowClk - (ThrowMeta.lastAimPress or 0) >= 0.35 then
 				local okBound, boundInfo = pcall(function()
 					return ContextActionService:GetBoundActionInfo("ThrowFood")
 				end)
 				if okBound and typeof(boundInfo) == "table" and next(boundInfo) ~= nil then
-					local okSel, selObj = pcall(function()
-						return game:GetService("GuiService").SelectedObject
-					end)
-					local okFocus, focusedBox = pcall(function()
-						return game:GetService("UserInputService"):GetFocusedTextBox()
-					end)
-					if okSel and selObj == nil and (not okFocus or focusedBox == nil) then
-						ThrowMeta.lastAimPress = nowClk
-						pcall(function()
-							local vim = game:GetService("VirtualInputManager")
-							vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-							task.delay(0.02, function()
-								pcall(function()
-									vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+					local character = LocalPlayer.Character
+					local heldTool = character and character:FindFirstChildWhichIsA("Tool")
+					if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
+						Fn.enforceAllowedEquippedBalut(character)
+					else
+						local okSel, selObj = pcall(function()
+							if GuiService then
+								return GuiService.SelectedObject
+							end
+							return nil
+						end)
+						local okFocus, focusedBox = pcall(function()
+							if UserInputService then
+								return UserInputService:GetFocusedTextBox()
+							end
+							return nil
+						end)
+						if VirtualInputManager and okSel and selObj == nil and okFocus and focusedBox == nil then
+							ThrowMeta.lastAimPress = nowClk
+							pcall(function()
+								VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+								task.delay(0.02, function()
+									pcall(function()
+										VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+									end)
 								end)
 							end)
-						end)
+						end
 					end
 				end
 			end
@@ -6231,6 +6200,7 @@ task.spawn(function()
 				phaseIdx = (phaseIdx % #sequence) + 1
 			end
 		else
+			phaseIdx = 1
 			State.afkPhase = "Idle"
 			State.afkPhaseEnd = 0
 			task.wait(0.4)
