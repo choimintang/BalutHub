@@ -3117,8 +3117,13 @@ end
 local OpenedChristmasRefs = setmetatable({}, { __mode = "k" })
 local FailedSantaUntil = setmetatable({}, { __mode = "k" })
 local HookedSantaFolders = setmetatable({}, { __mode = "k" })
+local SantaFirstSeenAt = setmetatable({}, { __mode = "k" })
 local SantaWatcherStarted = false
 local SantaWakeSignal = false
+local SANTA_OPEN_SETTLE_DELAY = 1.0
+local SANTA_FALLBACK_DROP_WAIT = 1.5
+local SANTA_PROMPT_WAIT_TIMEOUT = 2.0
+local SANTA_POST_PROMPT_WAIT = 0.4
 
 function Fn.getSantaGiftsFolder()
 	local rawFolder = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "FOLDER")
@@ -3165,6 +3170,9 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 	for _, child in ipairs(santaFolder:GetChildren()) do
 		local retryAt = FailedSantaUntil[child]
 		if child:IsA("BasePart") and (not sessionSkipped or not sessionSkipped[child]) and (not retryAt or clockNow >= retryAt) and not Fn.isSantaGiftOpened(child) then
+			if SantaFirstSeenAt[child] == nil then
+				SantaFirstSeenAt[child] = clockNow
+			end
 			local landTime = Fn.getSantaGiftLandTime(child)
 			if landTime == 0 or now < landTime + lifetime + 2 then
 				local prompt = child:FindFirstChildOfClass("ProximityPrompt") or child:FindFirstChildWhichIsA("ProximityPrompt", true)
@@ -3172,6 +3180,7 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 					part = child,
 					prompt = prompt,
 					landTime = landTime,
+					seenAt = SantaFirstSeenAt[child],
 				})
 			end
 		end
@@ -3312,9 +3321,10 @@ function Fn.collectChristmasWorldTargets()
 			end
 
 			local now = Workspace:GetServerTimeNow()
+			local clkNow = os.clock()
 			table.sort(targets, function(a, b)
-				local aReady = now >= a.landTime
-				local bReady = now >= b.landTime
+				local aReady = if a.landTime > 0 then now >= (a.landTime + SANTA_OPEN_SETTLE_DELAY) else (clkNow - (a.seenAt or clkNow)) >= SANTA_FALLBACK_DROP_WAIT
+				local bReady = if b.landTime > 0 then now >= (b.landTime + SANTA_OPEN_SETTLE_DELAY) else (clkNow - (b.seenAt or clkNow)) >= SANTA_FALLBACK_DROP_WAIT
 				if aReady ~= bReady then
 					return aReady
 				end
@@ -3336,28 +3346,68 @@ function Fn.collectChristmasWorldTargets()
 				continue
 			end
 
-			local waitUntil = target.landTime + 0.15
+			local liveLandTime = target.landTime
+			local seenAt = target.seenAt or os.clock()
+			local dropDeadline = os.clock() + 12
 			while isAlive() and State.autoPresentEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
-				local remFall = waitUntil - Workspace:GetServerTimeNow()
-				if remFall <= 0 then
+				local curLand = Fn.getSantaGiftLandTime(target.part)
+				if curLand > 0 then
+					liveLandTime = curLand
+				end
+				local serverNow = Workspace:GetServerTimeNow()
+				local waitNow = os.clock()
+				local rem = if liveLandTime > 0
+					then (liveLandTime + SANTA_OPEN_SETTLE_DELAY) - serverNow
+					else SANTA_FALLBACK_DROP_WAIT - (waitNow - seenAt)
+				if rem <= 0 or waitNow >= dropDeadline then
 					break
 				end
-				task.wait(math.min(0.2, remFall))
+				Fn.updateStatusReadout("Auto Present (Drop Wait)")
+				task.wait(math.min(0.2, math.max(0.05, rem)))
 			end
 
+			local prompt = target.prompt
+			if not (prompt and prompt.Parent) then
+				local promptDeadline = os.clock() + SANTA_PROMPT_WAIT_TIMEOUT
+				while isAlive() and State.autoPresentEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
+					prompt = target.part:FindFirstChildOfClass("ProximityPrompt") or target.part:FindFirstChildWhichIsA("ProximityPrompt", true)
+					if (prompt and prompt.Parent) or os.clock() >= promptDeadline then
+						break
+					end
+					task.wait(0.1)
+				end
+			end
+
+			if not isAlive() or not State.autoPresentEnabled then
+				break
+			end
 			character = LocalPlayer.Character
 			root = character and character:FindFirstChild("HumanoidRootPart")
 			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 				continue
 			end
 
+			local flatAfter = ((root.Position - target.part.Position) * Vector3.new(1, 0, 1)).Magnitude
+			if flatAfter > stopRange then
+				Fn.walkToSantaTarget(target.part, stopRange, math.clamp(flatAfter / 10 + 6, 6, 15))
+				if not isAlive() or not State.autoPresentEnabled then
+					break
+				end
+				character = LocalPlayer.Character
+				root = character and character:FindFirstChild("HumanoidRootPart")
+			end
+			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+				continue
+			end
+
+			Fn.updateStatusReadout("Auto Present")
 			if (root.Position - target.part.Position).Magnitude <= actDist + 2.0 then
 				for attempt = 1, 3 do
 					if not isAlive() or not State.autoPresentEnabled or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 						break
 					end
-					Fn.triggerSantaPrompt(target.part, target.prompt, attempt)
-					task.wait(0.2)
+					local fired = Fn.triggerSantaPrompt(target.part, prompt, attempt)
+					task.wait(if fired then SANTA_POST_PROMPT_WAIT else 0.15)
 					if Fn.isSantaGiftOpened(target.part) then
 						break
 					end
@@ -3385,8 +3435,11 @@ function Fn.bindSantaFolder(folder)
 		return
 	end
 	HookedSantaFolders[folder] = true
-	trackConnection(folder.ChildAdded, function()
+	trackConnection(folder.ChildAdded, function(child)
 		if isAlive() then
+			if typeof(child) == "Instance" and child:IsA("BasePart") and SantaFirstSeenAt[child] == nil then
+				SantaFirstSeenAt[child] = os.clock()
+			end
 			SantaWakeSignal = true
 		end
 	end)
