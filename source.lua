@@ -137,6 +137,13 @@ local State = {
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
+	autoSantaWishEnabled = false,
+	santaWishSkipFavorites = true,
+	santaWishAllowBase = false,
+	santaWishBusy = false,
+	santaWishLastSlot = nil,
+	santaWishNextTryAt = 0,
+	santaWishHandInDone = false,
 	currentAction = "Idle",
 	hookedButton = nil,
 	resetConfigConfirming = false,
@@ -1127,7 +1134,7 @@ function Fn.hasInThrowOverride()
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
 		return true
 	end
-	return State.christmasBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
+	return State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
 end
 
 function Fn.hasActivePriorityOverride()
@@ -3362,8 +3369,13 @@ local function removeUlanDropById(id)
 end
 
 local function isUlanEventRunning()
-	local activeEvents = ReplicatedStorage:FindFirstChild("ActiveEvents")
-	return activeEvents ~= nil and activeEvents:FindFirstChild("UlanNgBalut") ~= nil
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	if rsActive and rsActive:FindFirstChild("UlanNgBalut") ~= nil then
+		return true
+	end
+	local functional = Workspace:FindFirstChild("Functional")
+	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+	return wsActive ~= nil and wsActive:FindFirstChild("UlanNgBalut") ~= nil
 end
 
 local function discoverUlanRemotes()
@@ -3432,7 +3444,7 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
-	if State.christmasBusy then
+	if State.christmasBusy or State.santaWishBusy then
 		Fn.stopWalk("BalutRain")
 		return 0
 	end
@@ -3555,6 +3567,499 @@ function Fn.catchUlanDrops()
 	end
 
 	return caught
+end
+
+local function getSantaWishToolContainers()
+	local containers = {}
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if backpack then
+		table.insert(containers, backpack)
+	end
+	if LocalPlayer.Character then
+		table.insert(containers, LocalPlayer.Character)
+	end
+	return containers
+end
+
+local function getPetSpeciesAndMutated(rawName)
+	if typeof(rawName) ~= "string" or rawName == "" then
+		return nil, false
+	end
+	local animalsCfg = Mod.AnimalsConfig
+	local petsTbl = typeof(animalsCfg) == "table" and safeGet(animalsCfg, "Pets")
+	if typeof(petsTbl) == "table" then
+		local entry = safeGet(petsTbl, rawName)
+		if typeof(entry) == "table" then
+			local sp = safeGet(entry, "Species")
+			local mut = safeGet(entry, "Mutation")
+			return (if typeof(sp) == "string" and sp ~= "" then sp else rawName), mut ~= nil
+		end
+	end
+	return rawName, false
+end
+
+local function matchesSantaWish(wishCfg, wishTable, rawName)
+	if typeof(wishCfg) ~= "table" or typeof(wishTable) ~= "table" or typeof(rawName) ~= "string" or rawName == "" then
+		return false
+	end
+	local matchesFn = safeGetFn(wishCfg, "Matches")
+	if not matchesFn then
+		return false
+	end
+	local species = getPetSpeciesAndMutated(rawName)
+	if not species then
+		return false
+	end
+	local ok, matched = pcall(matchesFn, wishTable, species)
+	if ok and matched == true then
+		return true
+	end
+	if species ~= rawName then
+		local okRaw, matchedRaw = pcall(matchesFn, wishTable, rawName)
+		if okRaw and matchedRaw == true then
+			return true
+		end
+	end
+	return false
+end
+
+local function isSantaWishClosed(ev)
+	if not ev or not ev.Parent then
+		return true
+	end
+	if ev:GetAttribute("Taken") == true then
+		return true
+	end
+	local winner = ev:GetAttribute("Winner")
+	if typeof(winner) == "string" and winner ~= "" then
+		return true
+	end
+	return false
+end
+
+function Fn.getSantaWishEvent()
+	local wishCfg = Mod.SantaWishConfig
+	if typeof(wishCfg) ~= "table" then
+		return nil, nil
+	end
+	local evId = safeGet(wishCfg, "EVENT_ID")
+	if typeof(evId) ~= "string" or evId == "" then
+		return nil, nil
+	end
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	local ev = rsActive and rsActive:FindFirstChild(evId)
+	if not ev then
+		local functional = Workspace:FindFirstChild("Functional")
+		local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+		ev = wsActive and wsActive:FindFirstChild(evId)
+	end
+	return ev, wishCfg
+end
+
+local function getCurrentSantaWish(ev, wishCfg)
+	local slot = nil
+	if ev then
+		local rawSlot = ev:GetAttribute("Slot")
+		if typeof(rawSlot) == "number" then
+			slot = math.floor(rawSlot)
+		end
+	end
+	local slotAtFn = safeGetFn(wishCfg, "SlotAt")
+	if slot == nil and slotAtFn then
+		local okSlot, resSlot = pcall(slotAtFn, Workspace:GetServerTimeNow())
+		if okSlot and typeof(resSlot) == "number" then
+			slot = math.floor(resSlot)
+		end
+	end
+	local wishForFn = safeGetFn(wishCfg, "WishFor")
+	if slot == nil or not wishForFn then
+		return nil, slot
+	end
+	local okWish, wishTable = pcall(wishForFn, slot)
+	if okWish and typeof(wishTable) == "table" then
+		return wishTable, slot
+	end
+	return nil, slot
+end
+
+local function isSantaWishPetTool(item, catAttr, petsCat)
+	if not (item and item:IsA("Tool")) then
+		return false
+	end
+	local animalId = item:GetAttribute("AnimalId")
+	if typeof(animalId) ~= "string" or animalId == "" then
+		return false
+	end
+	if catAttr and petsCat then
+		return item:GetAttribute(catAttr) == petsCat
+	end
+	return not Fn.isBalutTool(item)
+end
+
+local function findSantaWishToolById(animalId)
+	if typeof(animalId) ~= "string" or animalId == "" then
+		return nil
+	end
+	for _, container in ipairs(getSantaWishToolContainers()) do
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") and item:GetAttribute("AnimalId") == animalId then
+				return item
+			end
+		end
+	end
+	return nil
+end
+
+local function getBestSantaWishCandidate(wishCfg, wishTable, skipFavorites, allowFromBase)
+	local invCfg = Mod.InventoryConfig
+	local rawCatAttr = typeof(invCfg) == "table" and safeGet(invCfg, "CATEGORY_ATTRIBUTE")
+	local rawCats = typeof(invCfg) == "table" and safeGet(invCfg, "Categories")
+	local rawPetsCat = typeof(rawCats) == "table" and safeGet(rawCats, "Pets")
+	local catAttr = if typeof(rawCatAttr) == "string" and rawCatAttr ~= "" then rawCatAttr else nil
+	local petsCat = if typeof(rawPetsCat) == "string" and rawPetsCat ~= "" then rawPetsCat else nil
+
+	local bestTool = nil
+	local bestVal = math.huge
+	local bestMutRank = math.huge
+	local bestWeight = math.huge
+
+	for _, container in ipairs(getSantaWishToolContainers()) do
+		for _, item in ipairs(container:GetChildren()) do
+			if isSantaWishPetTool(item, catAttr, petsCat) and not (skipFavorites and item:GetAttribute("Favorite") == true) then
+				local rawName = item:GetAttribute("AnimalName")
+				local petName = if typeof(rawName) == "string" and rawName ~= "" then rawName else item.Name
+				if matchesSantaWish(wishCfg, wishTable, petName) or (petName ~= item.Name and matchesSantaWish(wishCfg, wishTable, item.Name)) then
+					local _, isMut = getPetSpeciesAndMutated(petName)
+					local mutRank = if isMut then 1 else 0
+					local sellVal = tonumber(item:GetAttribute("SellValue")) or math.huge
+					local weightKg = tonumber(item:GetAttribute("WeightKg")) or math.huge
+					if sellVal < bestVal
+						or (sellVal == bestVal and mutRank < bestMutRank)
+						or (sellVal == bestVal and mutRank == bestMutRank and weightKg < bestWeight) then
+						bestTool = item
+						bestVal = sellVal
+						bestMutRank = mutRank
+						bestWeight = weightKg
+					end
+				end
+			end
+		end
+	end
+
+	if bestTool then
+		return {
+			source = "Tool",
+			tool = bestTool,
+			animalId = bestTool:GetAttribute("AnimalId"),
+		}
+	end
+
+	if not allowFromBase then
+		return nil
+	end
+
+	local plot = Fn.getOwnPlot()
+	local baseAnimals = plot and plot:FindFirstChild("BaseAnimals")
+	if not baseAnimals then
+		return nil
+	end
+
+	local bestModelId = nil
+	local bestMps = math.huge
+	local bestBaseMutRank = math.huge
+	local bestBaseWeight = math.huge
+
+	for _, model in ipairs(baseAnimals:GetChildren()) do
+		if model:IsA("Model") then
+			local animalId = model:GetAttribute("AnimalId")
+			if typeof(animalId) == "string" and animalId ~= "" and matchesSantaWish(wishCfg, wishTable, model.Name) then
+				local _, isMut = getPetSpeciesAndMutated(model.Name)
+				local mutRank = if isMut then 1 else 0
+				local mps = tonumber(model:GetAttribute("MoneyPerSecond")) or math.huge
+				local weightKg = tonumber(model:GetAttribute("WeightKg")) or math.huge
+				if mps < bestMps
+					or (mps == bestMps and mutRank < bestBaseMutRank)
+					or (mps == bestMps and mutRank == bestBaseMutRank and weightKg < bestBaseWeight) then
+					bestModelId = animalId
+					bestMps = mps
+					bestBaseMutRank = mutRank
+					bestBaseWeight = weightKg
+				end
+			end
+		end
+	end
+
+	if bestModelId then
+		return {
+			source = "Base",
+			animalId = bestModelId,
+		}
+	end
+
+	return nil
+end
+
+local function getSantaWishPromptWorldPos(prompt)
+	local parent = prompt and prompt.Parent
+	if not parent then
+		return nil
+	end
+	if parent:IsA("Attachment") then
+		return parent.WorldPosition
+	end
+	if parent:IsA("BasePart") then
+		return parent.Position
+	end
+	if parent:IsA("Model") then
+		return parent:GetPivot().Position
+	end
+	return nil
+end
+
+local function findSantaWishPrompt(spotPos, talkDist, ev)
+	local containers = {}
+	for _, modelName in ipairs({ "SantaWish", "SantaWishStage" }) do
+		local c = Workspace:FindFirstChild(modelName)
+		if c then
+			table.insert(containers, c)
+		end
+	end
+	if ev and ev:IsDescendantOf(Workspace) then
+		table.insert(containers, ev)
+	end
+	local bestPrompt = nil
+	local bestDist = talkDist + 4
+	for _, container in ipairs(containers) do
+		for _, desc in ipairs(container:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				local pos = getSantaWishPromptWorldPos(desc)
+				local dist = if pos then (pos - spotPos).Magnitude else 0
+				if dist <= bestDist then
+					bestPrompt = desc
+					bestDist = dist
+				end
+			end
+		end
+	end
+	return bestPrompt
+end
+
+local function tryTriggerSantaWishPrompt(spotPos, talkDist, ev)
+	local prompt = findSantaWishPrompt(spotPos, talkDist, ev)
+	if not prompt or not prompt.Parent then
+		return false
+	end
+	local holdDur = tonumber(prompt.HoldDuration) or 0
+	pcall(function()
+		prompt.RequiresLineOfSight = false
+	end)
+	if typeof(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then
+			if holdDur > 0 then
+				task.wait(holdDur + 0.15)
+			end
+			return true
+		end
+	end
+	local okHold = pcall(function()
+		prompt:InputHoldBegin()
+	end)
+	if okHold then
+		task.wait(math.max(0.1, holdDur + 0.16))
+		pcall(function()
+			prompt:InputHoldEnd()
+		end)
+		return true
+	end
+	return false
+end
+
+function Fn.runSantaWishStep()
+	if not isAlive() or not State.autoSantaWishEnabled or State.christmasBusy or State.santaWishBusy then
+		return false, "skipped"
+	end
+	local ev, wishCfg = Fn.getSantaWishEvent()
+	if not ev or not wishCfg then
+		return false, "inactive"
+	end
+	local wishTable, slot = getCurrentSantaWish(ev, wishCfg)
+	if slot ~= State.santaWishLastSlot then
+		State.santaWishLastSlot = slot
+		State.santaWishHandInDone = false
+		State.santaWishNextTryAt = 0
+	end
+	if State.santaWishHandInDone or isSantaWishClosed(ev) then
+		return false, "closed"
+	end
+	if os.clock() < State.santaWishNextTryAt then
+		return false, "cooldown"
+	end
+	local spotPos = safeGet(wishCfg, "SPOT")
+	if typeof(spotPos) ~= "Vector3" or typeof(wishTable) ~= "table" then
+		State.santaWishNextTryAt = os.clock() + 4
+		return false, "missing_wish_data"
+	end
+
+	local candidate = getBestSantaWishCandidate(wishCfg, wishTable, State.santaWishSkipFavorites ~= false, State.santaWishAllowBase == true)
+	if not candidate then
+		State.santaWishNextTryAt = os.clock() + 4
+		return false, "no_match"
+	end
+
+	State.santaWishBusy = true
+	local unequippedFromBase = false
+	local stepOk = false
+	local stepReason = "idle"
+
+	local okStep, errStep = pcall(function()
+		local exitDeadline = os.clock() + 3.0
+		while Fn.getThrowPhase() ~= "Idle" and os.clock() < exitDeadline do
+			if not isAlive() or not State.autoSantaWishEnabled or State.christmasBusy then
+				stepReason = "aborted"
+				return
+			end
+			Fn.abortAimStance()
+			Fn.triggerThrowGuiAction(true)
+			task.wait(0.2)
+		end
+		if Fn.getThrowPhase() ~= "Idle" then
+			State.santaWishNextTryAt = os.clock() + 1.0
+			stepReason = "throw_busy"
+			return
+		end
+
+		Fn.stopWalk("BalutRain")
+		Fn.stopWalk("NightVendor")
+
+		if Fn.stopPullUpBar() then
+			task.wait(0.45)
+		end
+
+		local tool = candidate.tool
+		if candidate.source == "Base" then
+			local unequipName = Fn.getRemoteName("Animals", "UnequipAnimal", "UnequipAnimal")
+			local fired = Fn.fireRemoteByName(unequipName, candidate.animalId)
+			if not fired then
+				State.santaWishNextTryAt = os.clock() + 6
+				stepReason = "unequip_failed"
+				return
+			end
+			unequippedFromBase = true
+			local pollEnd = os.clock() + 2.5
+			while os.clock() < pollEnd and isAlive() and State.autoSantaWishEnabled and not State.christmasBusy do
+				tool = findSantaWishToolById(candidate.animalId)
+				if tool then
+					break
+				end
+				task.wait(0.1)
+			end
+			if not tool then
+				State.santaWishNextTryAt = os.clock() + 6
+				stepReason = "unequip_timeout"
+				return
+			end
+		end
+
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not (character and humanoid and root and humanoid.Health > 0 and tool and tool.Parent) then
+			State.santaWishNextTryAt = os.clock() + 4
+			stepReason = "no_character_or_tool"
+			return
+		end
+
+		if tool.Parent ~= character then
+			pcall(function()
+				humanoid:EquipTool(tool)
+			end)
+			task.wait(0.15)
+		end
+
+		local talkDist = tonumber(safeGet(wishCfg, "TALK_DISTANCE")) or 14
+		local stopDist = math.max(3, talkDist - 4)
+		local arrived = false
+		local walkDeadline = os.clock() + 25
+		while os.clock() < walkDeadline do
+			if not isAlive() or not State.autoSantaWishEnabled or State.christmasBusy or isSantaWishClosed(ev) or not tool.Parent then
+				stepReason = "walk_aborted"
+				return
+			end
+			local _, curSlot = getCurrentSantaWish(ev, wishCfg)
+			if curSlot ~= slot then
+				stepReason = "slot_changed"
+				return
+			end
+			character = LocalPlayer.Character
+			humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			root = character and character:FindFirstChild("HumanoidRootPart")
+			if not (character and humanoid and root and humanoid.Health > 0) then
+				task.wait(0.15)
+				continue
+			end
+			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+			if backpack and tool.Parent == backpack then
+				pcall(function()
+					humanoid:EquipTool(tool)
+				end)
+			end
+			Fn.updateStatusReadout("Santa Wish")
+			local goal = Vector3.new(spotPos.X, root.Position.Y, spotPos.Z)
+			if Fn.stepWalkTo(goal, stopDist, "SantaWish", 92) then
+				arrived = true
+				break
+			end
+			task.wait(0.1)
+		end
+
+		Fn.stopWalk("SantaWish")
+		if not arrived then
+			State.santaWishNextTryAt = os.clock() + 8
+			stepReason = "walk_timeout"
+			return
+		end
+
+		character = LocalPlayer.Character
+		humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+		if character and humanoid and backpack and tool.Parent == backpack then
+			pcall(function()
+				humanoid:EquipTool(tool)
+			end)
+			task.wait(0.15)
+		end
+
+		local triggered = tryTriggerSantaWishPrompt(spotPos, talkDist, ev)
+		local confirmEnd = os.clock() + 0.6
+		while os.clock() < confirmEnd do
+			if not tool.Parent or isSantaWishClosed(ev) then
+				break
+			end
+			task.wait(0.15)
+		end
+
+		if not tool.Parent or isSantaWishClosed(ev) then
+			State.santaWishHandInDone = true
+			stepOk = true
+			stepReason = "handed_in"
+		else
+			State.santaWishNextTryAt = os.clock() + 12
+			stepOk = triggered
+			stepReason = if triggered then "prompt_fired" else "arrived_no_prompt"
+		end
+	end)
+
+	Fn.stopWalk("SantaWish")
+	if unequippedFromBase then
+		Fn.fireEquipBestPets()
+	end
+	State.santaWishBusy = false
+	if not okStep then
+		State.santaWishNextTryAt = os.clock() + 5
+		return false, tostring(errStep)
+	end
+	return stepOk, stepReason
 end
 
 function Fn.claimAfkPlaytimeRewards()
@@ -4059,6 +4564,13 @@ function Fn.resetConfigToDefaults()
 	State.autoPresentEnabled = false
 	State.christmasBusy = false
 	State.autoBalutRainEnabled = false
+	State.autoSantaWishEnabled = false
+	State.santaWishSkipFavorites = true
+	State.santaWishAllowBase = false
+	State.santaWishBusy = false
+	State.santaWishLastSlot = nil
+	State.santaWishNextTryAt = 0
+	State.santaWishHandInDone = false
 	resetThrowRearmState()
 
 	Fn.clearNav()
@@ -4081,6 +4593,9 @@ function Fn.resetConfigToDefaults()
 		{ ctrl = UI.controls.autoNightVendorToggle, val = false },
 		{ ctrl = UI.controls.autoPresentToggle, val = false },
 		{ ctrl = UI.controls.autoBalutRainToggle, val = false },
+		{ ctrl = UI.controls.autoSantaWishToggle, val = false },
+		{ ctrl = UI.controls.santaWishSkipFavToggle, val = true },
+		{ ctrl = UI.controls.santaWishAllowBaseToggle, val = false },
 		{ ctrl = UI.controls.antiAfkToggle, val = true },
 	}
 
@@ -4166,6 +4681,7 @@ local function syncGameData()
 			{ key = "FoodRollConfig", name = "FoodRollConfig" },
 			{ key = "NightMarketConfig", name = "NightMarketConfig" },
 			{ key = "InventoryConfig", name = "InventoryConfig" },
+			{ key = "AnimalsConfig", name = "AnimalsConfig" },
 		}
 
 		for _, item in ipairs(priorityTargets) do
@@ -4205,7 +4721,7 @@ local function syncGameData()
 
 		local eventsFolder = configsFolder:FindFirstChild("Events")
 		if eventsFolder then
-			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig" }) do
+			for _, evName in ipairs({ "SantaConfig", "UlanNgBalutConfig", "SantaWishConfig" }) do
 				local evMod = eventsFolder:FindFirstChild(evName)
 				if evMod and evMod:IsA("ModuleScript") then
 					local ok, res = pcall(dynRequire, evMod)
@@ -4402,6 +4918,11 @@ local function cleanup()
 	State.autoPresentEnabled = false
 	State.christmasBusy = false
 	State.autoBalutRainEnabled = false
+	State.autoSantaWishEnabled = false
+	State.santaWishBusy = false
+	State.santaWishLastSlot = nil
+	State.santaWishNextTryAt = 0
+	State.santaWishHandInDone = false
 	resetThrowRearmState()
 	ThrowMeta.hookedThrowGui = nil
 	State.hookedThrowChoices = nil
@@ -4805,6 +5326,44 @@ do
 		end,
 	})
 
+	Tabs.events:CreateSection("Santa Wish")
+
+	UI.controls.autoSantaWishToggle = Tabs.events:CreateToggle({
+		Name = "Auto Santa Wish",
+		CurrentValue = false,
+		Flag = "AutoSantaWish",
+		Callback = function(enabled)
+			State.autoSantaWishEnabled = enabled
+			if not enabled then
+				State.santaWishBusy = false
+				Fn.stopWalk("SantaWish")
+			else
+				State.santaWishNextTryAt = 0
+				State.santaWishHandInDone = false
+			end
+		end,
+	})
+
+	UI.controls.santaWishSkipFavToggle = Tabs.events:CreateToggle({
+		Name = "Skip Favorite Pets",
+		CurrentValue = true,
+		Flag = "SantaWishSkipFavorites",
+		Callback = function(enabled)
+			State.santaWishSkipFavorites = enabled
+			State.santaWishNextTryAt = 0
+		end,
+	})
+
+	UI.controls.santaWishAllowBaseToggle = Tabs.events:CreateToggle({
+		Name = "Allow Base Pets",
+		CurrentValue = false,
+		Flag = "SantaWishAllowBase",
+		Callback = function(enabled)
+			State.santaWishAllowBase = enabled
+			State.santaWishNextTryAt = 0
+		end,
+	})
+
 	Tabs.settings:CreateSection("System")
 
 	UI.controls.antiAfkToggle = Tabs.settings:CreateToggle({
@@ -4886,7 +5445,7 @@ do
 		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
 			Fn.ensureThrowGuiHooked()
 		end
-		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.vendorBusy then
+		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.vendorBusy then
 			Fn.skipEventCutscene()
 		end
 		if Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() then
@@ -5428,7 +5987,7 @@ task.spawn(function()
 		Fn.setupVendorListeners()
 		handleNightStateTransition()
 
-		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not Fn.isUlanActive() then
+		if State.autoNightVendorEnabled and Fn.isVendorWindowOpen() and not State.christmasBusy and not State.santaWishBusy and not Fn.isUlanActive() then
 			if State.vendorNightDone then
 				State.vendorBusy = false
 				Fn.stopWalk("NightVendor")
@@ -5558,7 +6117,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or Fn.isUlanActive() or State.vendorNightDone then
+								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or State.vendorNightDone then
 									break
 								end
 
@@ -5576,7 +6135,7 @@ task.spawn(function()
 								local attempts = 0
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
-									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or Fn.isUlanActive() or State.vendorNightDone then
+									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or Fn.isUlanActive() or State.vendorNightDone then
 										break
 									end
 									local cashBefore = Fn.getCash()
@@ -5688,6 +6247,20 @@ task.spawn(function()
 			pcall(Fn.catchUlanDrops)
 		end
 		task.wait(if active then 0.15 else 0.4)
+	end
+end)
+
+task.spawn(function()
+	while isAlive() do
+		local active = false
+		if State.autoSantaWishEnabled and not State.christmasBusy then
+			local ev = Fn.getSantaWishEvent()
+			if ev then
+				active = true
+				pcall(Fn.runSantaWishStep)
+			end
+		end
+		task.wait(if active then 0.4 else 0.75)
 	end
 end)
 
