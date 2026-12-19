@@ -3192,7 +3192,7 @@ end
 function Fn.walkToSantaTarget(targetPart, stopRange, maxTime)
 	local deadline = os.clock() + (maxTime or 25)
 	while os.clock() < deadline do
-		if not isAlive() or not State.autoPresentEnabled then
+		if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() then
 			break
 		end
 		if not targetPart or not targetPart.Parent or Fn.isSantaGiftOpened(targetPart) then
@@ -3257,7 +3257,7 @@ function Fn.triggerSantaPrompt(part, prompt, attempt)
 end
 
 function Fn.collectChristmasWorldTargets()
-	if State.christmasBusy then
+	if State.christmasBusy or Fn.isUlanActive() then
 		return 0
 	end
 	local character = LocalPlayer.Character
@@ -3308,7 +3308,7 @@ function Fn.collectChristmasWorldTargets()
 		local actDist = if typeof(rawActDist) == "number" then rawActDist else 11
 		local stopRange = math.max(4.5, actDist - 4.5)
 
-		while isAlive() and State.autoPresentEnabled do
+		while isAlive() and State.autoPresentEnabled and not Fn.isUlanActive() do
 			character = LocalPlayer.Character
 			root = character and character:FindFirstChild("HumanoidRootPart")
 			if not root then
@@ -3349,7 +3349,7 @@ function Fn.collectChristmasWorldTargets()
 			local liveLandTime = target.landTime
 			local seenAt = target.seenAt or os.clock()
 			local dropDeadline = os.clock() + 12
-			while isAlive() and State.autoPresentEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
+			while isAlive() and State.autoPresentEnabled and not Fn.isUlanActive() and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
 				local curLand = Fn.getSantaGiftLandTime(target.part)
 				if curLand > 0 then
 					liveLandTime = curLand
@@ -3369,7 +3369,7 @@ function Fn.collectChristmasWorldTargets()
 			local prompt = target.prompt
 			if not (prompt and prompt.Parent) then
 				local promptDeadline = os.clock() + SANTA_PROMPT_WAIT_TIMEOUT
-				while isAlive() and State.autoPresentEnabled and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
+				while isAlive() and State.autoPresentEnabled and not Fn.isUlanActive() and target.part.Parent and not Fn.isSantaGiftOpened(target.part) do
 					prompt = target.part:FindFirstChildOfClass("ProximityPrompt") or target.part:FindFirstChildWhichIsA("ProximityPrompt", true)
 					if (prompt and prompt.Parent) or os.clock() >= promptDeadline then
 						break
@@ -3403,7 +3403,7 @@ function Fn.collectChristmasWorldTargets()
 			Fn.updateStatusReadout("Auto Present")
 			if (root.Position - target.part.Position).Magnitude <= actDist + 2.0 then
 				for attempt = 1, 3 do
-					if not isAlive() or not State.autoPresentEnabled or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+					if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 						break
 					end
 					local fired = Fn.triggerSantaPrompt(target.part, prompt, attempt)
@@ -3474,7 +3474,7 @@ function Fn.startSantaWatcher()
 				if f then
 					Fn.bindSantaFolder(f)
 				end
-				if State.autoPresentEnabled and not State.christmasBusy and isAlive() then
+				if State.autoPresentEnabled and not State.christmasBusy and not Fn.isUlanActive() and isAlive() then
 					if SantaWakeSignal or #Fn.findChristmasWorldTargets() > 0 then
 						SantaWakeSignal = false
 						Fn.collectChristmasWorldTargets()
@@ -3643,9 +3643,12 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
-	if State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy then
+	if State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy then
 		Fn.stopWalk("BalutRain")
 		return 0
+	end
+	if State.christmasBusy then
+		Fn.stopWalk("Santa")
 	end
 	if Fn.getThrowPhase() ~= "Idle" then
 		Fn.abortAimStance()
@@ -3721,6 +3724,7 @@ function Fn.catchUlanDrops()
 	local maxPerSec = if typeof(rawMaxRate) == "number" and rawMaxRate > 0 then math.floor(rawMaxRate) else 8
 	local caught = 0
 	local bestDrop = nil
+	local bestLanded = false
 	local bestScore = math.huge
 
 	for k, drop in pairs(ActiveUlanDrops) do
@@ -3732,9 +3736,11 @@ function Fn.catchUlanDrops()
 		local flatDist = ((root.Position - drop.pos) * Vector3.new(1, 0, 1)).Magnitude
 		local yDiff = math.abs(root.Position.Y - drop.pos.Y)
 		local priority = ULAN_TIER_PRIORITY[tostring(drop.tierId)] or 5
+		local isLanded = now >= drop.landsAt
 		local score = flatDist + (priority * 8)
 
-		if score < bestScore then
+		if (isLanded and not bestLanded) or (isLanded == bestLanded and score < bestScore) then
+			bestLanded = isLanded
 			bestScore = score
 			bestDrop = drop
 		end
