@@ -1148,6 +1148,10 @@ function Fn.isEventThrowLocked()
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
 		return true
 	end
+	local biikCarry = LocalPlayer:GetAttribute("BiikCarry")
+	if biikCarry ~= nil and biikCarry ~= false and biikCarry ~= "" and biikCarry ~= 0 then
+		return true
+	end
 	local throwLocked = LocalPlayer:GetAttribute("ThrowLocked")
 	if throwLocked ~= nil and throwLocked ~= false and Fn.getThrowPhase() == "Idle" then
 		return true
@@ -1162,12 +1166,13 @@ function Fn.isThrowPadHijacked()
 		return true
 	end
 	local functional = Workspace:FindFirstChild("Functional")
-	local activeEvents = functional and functional:FindFirstChild("ActiveEvents")
-	if not activeEvents then
+	local wsActive = functional and functional:FindFirstChild("ActiveEvents")
+	local rsActive = ReplicatedStorage:FindFirstChild("ActiveEvents")
+	if not wsActive and not rsActive then
 		return false
 	end
 	for _, evId in ipairs({ "BalutRush", "BalutSteer", "Kampana", "ParolParade", "NocheBuena" }) do
-		if activeEvents:FindFirstChild(evId) ~= nil then
+		if (wsActive and wsActive:FindFirstChild(evId) ~= nil) or (rsActive and rsActive:FindFirstChild(evId) ~= nil) then
 			return true
 		end
 	end
@@ -1181,6 +1186,10 @@ function Fn.hasInThrowOverride()
 	end
 	local belenCarry = LocalPlayer:GetAttribute("BelenCarry")
 	if belenCarry ~= nil and belenCarry ~= false and belenCarry ~= "" and belenCarry ~= 0 then
+		return true
+	end
+	local biikCarry = LocalPlayer:GetAttribute("BiikCarry")
+	if biikCarry ~= nil and biikCarry ~= false and biikCarry ~= "" and biikCarry ~= 0 then
 		return true
 	end
 	return State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or (Fn.isNightVendorActive() and State.vendorBusy)
@@ -3206,6 +3215,9 @@ function Fn.collectChristmasWorldTargets()
 				return
 			end
 		end
+		Fn.stopWalk("EventGame")
+		Fn.stopWalk("SantaWish")
+		Fn.stopWalk("Aguinaldo")
 		Fn.stopWalk("BalutRain")
 		Fn.stopWalk("NightVendor")
 		Fn.stopWalk("Throw")
@@ -3988,6 +4000,8 @@ function Fn.runSantaWishStep()
 			return
 		end
 
+		Fn.stopWalk("EventGame")
+		Fn.stopWalk("Aguinaldo")
 		Fn.stopWalk("BalutRain")
 		Fn.stopWalk("NightVendor")
 		Fn.stopWalk("Throw")
@@ -4357,6 +4371,7 @@ function Fn.runAguinaldoStep()
 			return
 		end
 
+		Fn.stopWalk("EventGame")
 		Fn.stopWalk("NightVendor")
 		Fn.stopWalk("Throw")
 		Fn.stopWalk("ThrowRearm")
@@ -4591,9 +4606,10 @@ end
 
 local function stepBagyo(root)
 	local cfg = Mod.BagyoConfig
-	local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(0, 2.1, 40)
+	local rawCenter = typeof(cfg) == "table" and safeGet(cfg, "CENTER")
+	local center = if typeof(rawCenter) == "Vector3" then rawCenter else Vector3.new(0, 2.1, 40)
 	local reach = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "REACH"))) or 7
-	local slots = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "SLOTS"))) or 16
+	local slots = math.max(1, math.floor((typeof(cfg) == "table" and tonumber(safeGet(cfg, "SLOTS"))) or 16))
 	local flatDist = ((root.Position - center) * Vector3.new(1, 0, 1)).Magnitude
 	if flatDist > reach then
 		Fn.stepWalkTo(Vector3.new(center.X, root.Position.Y, center.Z), math.max(3, reach - 2), "EventGame", 94)
@@ -4607,12 +4623,14 @@ end
 
 local function stepBelenNight(root)
 	local cfg = Mod.BelenConfig
-	local spot = (typeof(cfg) == "table" and safeGet(cfg, "SPOT")) or Vector3.new(-78, 2.14, 8)
+	local rawSpot = typeof(cfg) == "table" and safeGet(cfg, "SPOT")
+	local spot = if typeof(rawSpot) == "Vector3" then rawSpot else Vector3.new(-78, 2.14, 8)
 	local pickDist = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "PICK_DISTANCE"))) or 8
 	local giveDist = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "GIVE_DISTANCE"))) or 16
-	local count = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "COUNT"))) or 12
+	local count = math.max(1, math.floor((typeof(cfg) == "table" and tonumber(safeGet(cfg, "COUNT"))) or 12))
 	local carrying = LocalPlayer:GetAttribute("BelenCarry")
 	if carrying ~= nil and carrying ~= false and carrying ~= "" and carrying ~= 0 then
+		State.belenCarryIdx = nil
 		local d = ((root.Position - spot) * Vector3.new(1, 0, 1)).Magnitude
 		if d > giveDist then
 			Fn.stepWalkTo(Vector3.new(spot.X, root.Position.Y, spot.Z), math.max(4, giveDist - 4), "EventGame", 94)
@@ -4622,29 +4640,39 @@ local function stepBelenNight(root)
 		end
 		return
 	end
+	local startIdx = if typeof(State.belenCarryIdx) == "number" and State.belenCarryIdx >= 1 and State.belenCarryIdx <= count then math.floor(State.belenCarryIdx) else 1
 	local placeFn = typeof(cfg) == "table" and safeGetFn(cfg, "Place")
 	if placeFn then
-		local serverNow = Workspace:GetServerTimeNow()
-		for idx = 1, count do
-			local ok, pos = pcall(placeFn, idx, 0, serverNow)
-			if ok and typeof(pos) == "Vector3" then
-				local d = ((root.Position - pos) * Vector3.new(1, 0, 1)).Magnitude
-				if d > pickDist then
-					Fn.stepWalkTo(Vector3.new(pos.X, root.Position.Y, pos.Z), math.max(3, pickDist - 2), "EventGame", 94)
-				else
-					Fn.stopWalk("EventGame")
-					fireEventGameAction("BelenNight", "Pick", idx)
+		local okNow, serverNow = pcall(function()
+			return Workspace:GetServerTimeNow()
+		end)
+		if okNow and typeof(serverNow) == "number" then
+			for offset = 0, count - 1 do
+				local idx = ((startIdx - 1 + offset) % count) + 1
+				local ok, pos = pcall(placeFn, idx, 0, serverNow)
+				if ok and typeof(pos) == "Vector3" then
+					local d = ((root.Position - pos) * Vector3.new(1, 0, 1)).Magnitude
+					if d > pickDist then
+						State.belenCarryIdx = idx
+						Fn.stepWalkTo(Vector3.new(pos.X, root.Position.Y, pos.Z), math.max(3, pickDist - 2), "EventGame", 94)
+					else
+						Fn.stopWalk("EventGame")
+						fireEventGameAction("BelenNight", "Pick", idx)
+						State.belenCarryIdx = (idx % count) + 1
+					end
+					return
 				end
-				return
 			end
 		end
 	end
-	fireEventGameAction("BelenNight", "Pick", 1)
+	fireEventGameAction("BelenNight", "Pick", startIdx)
+	State.belenCarryIdx = (startIdx % count) + 1
 end
 
 local function stepBiik(root)
 	local cfg = Mod.BiikConfig
-	local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(3000, 300, 1400)
+	local rawCenter = typeof(cfg) == "table" and safeGet(cfg, "CENTER")
+	local center = if typeof(rawCenter) == "Vector3" then rawCenter else Vector3.new(3000, 300, 1400)
 	local reach = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "REACH"))) or 8.5
 	local penRadius = (typeof(cfg) == "table" and tonumber(safeGet(cfg, "PEN_RADIUS"))) or 10.5
 	local pens = (typeof(cfg) == "table" and safeGet(cfg, "PENS")) or { Vector3.new(-46, 0, 0), Vector3.new(46, 0, 0) }
@@ -4686,7 +4714,8 @@ local function stepPalayok(root)
 	local scene = Workspace:FindFirstChild("PalayokScene")
 	local potsFolder = scene and scene:FindFirstChild("Pots")
 	if not potsFolder then
-		local center = (typeof(cfg) == "table" and safeGet(cfg, "CENTER")) or Vector3.new(0, 2.36, 9.5)
+		local rawCenter = typeof(cfg) == "table" and safeGet(cfg, "CENTER")
+		local center = if typeof(rawCenter) == "Vector3" then rawCenter else Vector3.new(0, 2.36, 9.5)
 		if ((root.Position - center) * Vector3.new(1, 0, 1)).Magnitude > reach then
 			Fn.stepWalkTo(Vector3.new(center.X, root.Position.Y, center.Z), math.max(2, reach - 1), "EventGame", 94)
 		else
