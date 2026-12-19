@@ -647,19 +647,58 @@ local function parseConfigTable(modName, cfg)
 	local lower = string.lower(modName)
 
 	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") then
+		local foodUpdated = false
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
 			local order = safeGet(cfg, orderKey)
 			if typeof(order) == "table" and not isSignalLike(order) then
-				for k, v in pairs(order) do
-					if typeof(v) == "string" then
-						registerBalutRarity(v)
-					elseif typeof(k) == "string" and typeof(v) == "number" then
-						registerBalutRarity(k)
+				local ordered = {}
+				local isDeterministic = false
+				if #order > 0 then
+					for _, v in ipairs(order) do
+						if typeof(v) == "string" and v ~= "" then
+							table.insert(ordered, v)
+						end
+					end
+					isDeterministic = #ordered > 0
+				else
+					local ranked = {}
+					for k, v in pairs(order) do
+						if typeof(k) == "string" and k ~= "" and typeof(v) == "number" then
+							table.insert(ranked, { name = k, rank = v })
+						elseif typeof(v) == "string" and v ~= "" then
+							table.insert(ordered, v)
+						end
+					end
+					if #ranked > 0 then
+						table.sort(ranked, function(a, b)
+							if a.rank ~= b.rank then
+								return a.rank < b.rank
+							end
+							return a.name < b.name
+						end)
+						table.clear(ordered)
+						for _, entry in ipairs(ranked) do
+							table.insert(ordered, entry.name)
+						end
+						isDeterministic = true
+					end
+				end
+				if isDeterministic and (typeof(Data.gameRarityOrder) ~= "table" or #ordered > #Data.gameRarityOrder) then
+					Data.gameRarityOrder = ordered
+					foodUpdated = true
+				end
+				for _, rName in ipairs(ordered) do
+					if Data.BALUT_RARITY_RANK_LOWER[string.lower(rName)] == nil then
+						table.insert(Data.BALUT_RARITY_ORDER, rName)
+						foodUpdated = true
 					end
 				end
 			end
 		end
 
+		if foodUpdated then
+			rebuildBalutRarityTables()
+		end
 		extractFoodEntriesFromTable(cfg, 0, {})
 	end
 
@@ -671,8 +710,6 @@ local function parseConfigTable(modName, cfg)
 		table.clear(Mod.throwTimerSnapshots)
 		captureThrowTimerSnapshots(cfg)
 	end
-
-	rebuildBalutRarityTables()
 end
 
 local function refreshDropdownOptions()
@@ -4513,6 +4550,7 @@ do
 			Timers.lastAgainAt = 0
 			Timers.lastThrowActiveAt = 0
 			Timers.lastThrowStartAt = 0
+			Timers.lastThrowCdAt = 0
 			ThrowMeta.lastPhase = "Idle"
 			resetThrowRearmState()
 			if enabled then
@@ -4770,7 +4808,10 @@ do
 					local okSel, selObj = pcall(function()
 						return game:GetService("GuiService").SelectedObject
 					end)
-					if okSel and selObj == nil then
+					local okFocus, focusedBox = pcall(function()
+						return game:GetService("UserInputService"):GetFocusedTextBox()
+					end)
+					if okSel and selObj == nil and (not okFocus or focusedBox == nil) then
 						ThrowMeta.lastAimPress = nowClk
 						pcall(function()
 							local vim = game:GetService("VirtualInputManager")
@@ -4841,6 +4882,7 @@ do
 		Timers.lastAgainAt = 0
 		Timers.lastThrowActiveAt = 0
 		Timers.lastThrowStartAt = 0
+		Timers.lastThrowCdAt = 0
 		ThrowMeta.lastPhase = "Idle"
 		resetThrowRearmState()
 	end)
