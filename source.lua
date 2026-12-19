@@ -1816,7 +1816,7 @@ function Fn.ensureButtonHooked()
 	if x2Button and x2Button ~= State.hookedButton then
 		State.hookedButton = x2Button
 		trackConnection(x2Button:GetPropertyChangedSignal("Visible"), function()
-			if x2Button.Visible and (State.autoBenchEnabled or State.fullAfkEnabled) then
+			if isAlive() and x2Button.Visible and (State.autoBenchEnabled or State.fullAfkEnabled) then
 				Fn.tryClickX2()
 			end
 		end)
@@ -2706,7 +2706,7 @@ end
 function Fn.findNightVendorRoot()
 	local now = os.clock()
 	if _nightVendorCache.part and _nightVendorCache.prompt and (now - _nightVendorCache.at) < 5 then
-		if _nightVendorCache.part.Parent and _nightVendorCache.prompt.Parent then
+		if _nightVendorCache.part:IsDescendantOf(Workspace) and _nightVendorCache.prompt:IsDescendantOf(Workspace) then
 			return _nightVendorCache.part, _nightVendorCache.prompt
 		end
 	end
@@ -3209,11 +3209,25 @@ function Fn.collectChristmasWorldTargets()
 
 	pcall(function()
 		if Fn.getThrowPhase() ~= "Idle" then
-			Fn.abortAimStance()
-			Fn.triggerThrowGuiAction(true)
-			task.wait(0.2)
+			local exitDeadline = os.clock() + 2.5
+			while Fn.getThrowPhase() ~= "Idle" and os.clock() < exitDeadline do
+				if not isAlive() or not State.autoPresentEnabled then
+					return
+				end
+				Fn.abortAimStance()
+				Fn.triggerThrowGuiAction(true)
+				task.wait(0.2)
+			end
+			if Fn.getThrowPhase() ~= "Idle" then
+				return
+			end
 		end
 		Fn.stopWalk("BalutRain")
+		Fn.stopWalk("NightVendor")
+		Fn.stopWalk("Throw")
+		Fn.stopWalk("ThrowRearm")
+		Fn.stopWalk("Bench")
+		Fn.stopWalk("Roll")
 
 		if Fn.stopPullUpBar() then
 			task.wait(0.45)
@@ -3386,12 +3400,14 @@ local function registerUlanDrop(id, pos, tierId, landsAt)
 	end
 
 	local key = tostring(id)
+	local seenAt = os.clock()
 	local existing = ActiveUlanDrops[key]
 	if existing then
 		existing.pos = pos
 		existing.tierId = tierId or existing.tierId
 		existing.landsAt = landTs
 		existing.goneAt = goneTs
+		existing.seenAt = seenAt
 	else
 		ActiveUlanDrops[key] = {
 			rawId = id,
@@ -3399,6 +3415,7 @@ local function registerUlanDrop(id, pos, tierId, landsAt)
 			tierId = tostring(tierId or "Balut"),
 			landsAt = landTs,
 			goneAt = goneTs,
+			seenAt = seenAt,
 			lastAsk = 0,
 			askCount = 0,
 		}
@@ -3450,7 +3467,9 @@ function Fn.setupUlanListeners()
 	if dropEv and dropEv:IsA("RemoteEvent") and not HookedUlanRemotes[dropEv] then
 		HookedUlanRemotes[dropEv] = true
 		trackConnection(dropEv.OnClientEvent, function(id, pos, tierId, landsAt)
-			registerUlanDrop(id, pos, tierId, landsAt)
+			if isAlive() then
+				registerUlanDrop(id, pos, tierId, landsAt)
+			end
 		end)
 	end
 
@@ -3458,7 +3477,9 @@ function Fn.setupUlanListeners()
 	if caughtEv and caughtEv:IsA("RemoteEvent") and not HookedUlanRemotes[caughtEv] then
 		HookedUlanRemotes[caughtEv] = true
 		trackConnection(caughtEv.OnClientEvent, function(id)
-			removeUlanDropById(id)
+			if isAlive() then
+				removeUlanDropById(id)
+			end
 		end)
 	end
 end
@@ -3529,8 +3550,9 @@ function Fn.catchUlanDrops()
 	end
 
 	local pollInterval = if hasAny then 2.0 else 0.75
-	if os.clock() - Timers.ulanPoll >= pollInterval then
-		Timers.ulanPoll = os.clock()
+	local pollStart = os.clock()
+	if pollStart - Timers.ulanPoll >= pollInterval then
+		Timers.ulanPoll = pollStart
 		local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
 		if ok and typeof(drops) == "table" then
 			local validKeys = {}
@@ -3540,8 +3562,8 @@ function Fn.catchUlanDrops()
 					registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
 				end
 			end
-			for k in pairs(ActiveUlanDrops) do
-				if not validKeys[k] then
+			for k, drop in pairs(ActiveUlanDrops) do
+				if not validKeys[k] and (typeof(drop) ~= "table" or (drop.seenAt or 0) < pollStart) then
 					ActiveUlanDrops[k] = nil
 				end
 			end
@@ -4091,7 +4113,10 @@ function Fn.runSantaWishStep()
 			task.wait(0.15)
 		end
 
-		if not tool.Parent or isSantaWishClosed(ev) then
+		local curChar = LocalPlayer.Character
+		local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+		local curAlive = curHum ~= nil and curHum.Health > 0
+		if isSantaWishClosed(ev) or (curAlive and not tool.Parent) then
 			State.santaWishHandInDone = true
 			stepOk = true
 			stepReason = "handed_in"
@@ -4485,7 +4510,9 @@ function Fn.runOfflineEarningsCheck()
 			Timers.offlineEarningsNextAt = os.clock() + 15
 		elseif typeof(status) ~= "table" then
 			State.offlineEarningsDone = true
-		elseif typeof(status.Cash) == "number" and status.Cash <= 0 then
+		elseif typeof(status.Cash) ~= "number" then
+			Timers.offlineEarningsNextAt = os.clock() + 30
+		elseif status.Cash <= 0 then
 			State.offlineEarningsDone = true
 		else
 			local claimOk, claimRes = Fn.invokeRemoteByName(claimName)
@@ -5498,10 +5525,18 @@ local function cleanup()
 	end
 
 	disconnectCharConnections()
+	State.hookedButton = nil
+	disconnectCharConnections()
 	for _, conn in ipairs(connections) do
-		if conn.Connected then
-			conn:Disconnect()
-		end
+		pcall(function()
+			if typeof(conn) == "RBXScriptConnection" then
+				if conn.Connected then
+					conn:Disconnect()
+				end
+			elseif typeof(conn) == "table" and typeof(conn.Disconnect) == "function" then
+				conn:Disconnect()
+			end
+		end)
 	end
 	table.clear(connections)
 	pcall(function()
@@ -5788,6 +5823,7 @@ do
 				Fn.stopWalk("NightVendor")
 			else
 				Fn.resetVendorSession("toggle_" .. tostring(math.floor(os.clock())))
+				Timers.nightVendorCheck = 0
 			end
 		end,
 	})
@@ -6040,6 +6076,9 @@ do
 
 	if OnPullUpBar then
 		trackConnection(OnPullUpBar.Changed, function()
+			if not isAlive() then
+				return
+			end
 			if Fn.isOnPullUpBar() then
 				Fn.stopWalk("Bench")
 				if State.autoBenchEnabled or State.fullAfkEnabled then
@@ -6051,7 +6090,7 @@ do
 
 	if PullUpBarX2Active then
 		trackConnection(PullUpBarX2Active.Changed, function()
-			if not Fn.isPullUpBarX2Active() and (State.autoBenchEnabled or State.fullAfkEnabled) then
+			if isAlive() and not Fn.isPullUpBarX2Active() and (State.autoBenchEnabled or State.fullAfkEnabled) then
 				Fn.tryClickX2()
 			end
 		end)
@@ -6064,10 +6103,16 @@ do
 	end
 
 	trackConnection(LocalPlayer.CharacterAdded, function(newChar)
+		if not isAlive() then
+			return
+		end
 		table.clear(Cache)
 		Fn.clearNav()
 		Fn.bindCharacterWatchers(newChar)
 		task.wait(0.4)
+		if not isAlive() then
+			return
+		end
 		Timers.lastAgainAt = 0
 		Timers.lastThrowActiveAt = 0
 		Timers.lastThrowStartAt = 0
