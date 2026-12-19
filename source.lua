@@ -4805,7 +4805,7 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 		if downAt <= serverNow then
 			local okInfo, info = pcall(getFn, eventId, slot, hitTime)
 			if okInfo and typeof(info) == "table" and info.Visible == true then
-				local points = if typeof(info.Points) == "number" then info.Points else 1
+				local points = if typeof(info.Points) == "number" then info.Points elseif eventId == "ParolParade" and info.Gold == true then 5 else 1
 				local ends = if typeof(info.Ends) == "number" then info.Ends else math.huge
 				if points > bestPoints or (points == bestPoints and ends < bestEnds) then
 					bestSlot = slot
@@ -4816,6 +4816,68 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 		end
 	end
 	return bestSlot, if bestPoints > 0 then bestPoints else 0
+end
+
+local function exitPadThrow()
+	local okSel, selObj = pcall(function()
+		if GuiService then
+			return GuiService.SelectedObject
+		end
+		return nil
+	end)
+	local okFocus, focusedBox = pcall(function()
+		if UserInputService then
+			return UserInputService:GetFocusedTextBox()
+		end
+		return nil
+	end)
+	if VirtualInputManager and okSel and selObj == nil and okFocus and focusedBox == nil then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
+			task.delay(0.03, function()
+				pcall(function()
+					VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
+				end)
+			end)
+		end)
+	end
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if playerGui then
+		for _, desc in ipairs(playerGui:GetDescendants()) do
+			if desc:IsA("TextButton") and desc.Visible and desc.Text == "LEAVE" then
+				local sg = desc:FindFirstAncestorOfClass("ScreenGui")
+				if sg and sg.Enabled and string.find(string.lower(sg.Name), "rayfield", 1, true) == nil then
+					fireGuiButton(desc, false)
+					break
+				end
+			end
+		end
+	end
+end
+
+local function pickFallbackBalutTool()
+	local character = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local bestTool = nil
+	local bestRank = math.huge
+	local bestScore = math.huge
+	for _, container in ipairs({ character, backpack }) do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") and Fn.isBalutTool(child) then
+					local info = Fn.getBalutToolInfo(child)
+					local rank = if info and typeof(info.rank) == "number" then info.rank else math.huge
+					local score = if info and typeof(info.score) == "number" then info.score else 0
+					if bestTool == nil or rank < bestRank or (rank == bestRank and score < bestScore) then
+						bestTool = child
+						bestRank = rank
+						bestScore = score
+					end
+				end
+			end
+		end
+	end
+	return bestTool
 end
 
 local function stepTargetThrow(eventId, character, humanoid, root)
@@ -4839,6 +4901,12 @@ local function stepTargetThrow(eventId, character, humanoid, root)
 		local okCan, resCan = pcall(canThrowFn, root.Position)
 		canThrow = okCan and resCan == true
 	end
+	if onPad and root.Anchored then
+		Fn.stopWalk("EventGame")
+		exitPadThrow()
+		Timers.eventGameNextAt = os.clock() + 0.3
+		return
+	end
 	if onPad or not canThrow then
 		Fn.stepWalkTo(getTargetThrowSafePos(cfg, root), 2.5, "EventGame", 94)
 		return
@@ -4846,18 +4914,20 @@ local function stepTargetThrow(eventId, character, humanoid, root)
 	Fn.stopWalk("EventGame")
 	local heldTool = character:FindFirstChildWhichIsA("Tool")
 	if not (heldTool and Fn.isBalutTool(heldTool)) then
-		local bestTool = Fn.pickBestBalutTool()
-		if bestTool and bestTool.Parent ~= character then
-			local nowClk = os.clock()
+		local equipTool = Fn.pickBestBalutTool() or pickFallbackBalutTool()
+		local nowClk = os.clock()
+		if equipTool then
 			if (nowClk - Timers.lastEquipAt) >= 0.16 then
 				Timers.lastEquipAt = nowClk
 				pcall(function()
-					humanoid:EquipTool(bestTool)
+					humanoid:EquipTool(equipTool)
 				end)
-				Timers.eventGameNextAt = nowClk + 0.2
-				return
 			end
+			Timers.eventGameNextAt = nowClk + 0.2
+		else
+			Timers.eventGameNextAt = nowClk + 0.5
 		end
+		return
 	end
 	local slot = pickTargetThrowSlot(eventId, cfg, activeFolder)
 	if not slot then
@@ -5191,6 +5261,34 @@ function Fn.installGameHooks()
 			return Mod.origThrowPadSet(eventId, callback)
 		end) then
 			installedHooks.ThrowPadOverride_Set = true
+		end
+	end
+	local padTakeFn = typeof(Mod.ThrowPadOverride) == "table" and safeGetFn(Mod.ThrowPadOverride, "Take")
+	if padTakeFn and not installedHooks.ThrowPadOverride_Take then
+		if not Mod.origThrowPadTake then
+			Mod.origThrowPadTake = padTakeFn
+		end
+		if writeHookField(Mod.ThrowPadOverride, "Take", function()
+			if isAlive() and State.autoEventGamesEnabled then
+				local hasTarget = false
+				local onlyTarget = true
+				for k, v in pairs(ThrowPadOverrides) do
+					if v then
+						if k == "NocheBuena" or k == "ParolParade" then
+							hasTarget = true
+						else
+							onlyTarget = false
+							break
+						end
+					end
+				end
+				if hasTarget and onlyTarget then
+					return true
+				end
+			end
+			return Mod.origThrowPadTake()
+		end) then
+			installedHooks.ThrowPadOverride_Take = true
 		end
 	end
 
@@ -5799,8 +5897,13 @@ local function cleanup()
 	if typeof(Mod.BlackBars) == "table" and Mod.origBlackBarsShow then
 		writeHookField(Mod.BlackBars, "Show", Mod.origBlackBarsShow)
 	end
-	if typeof(Mod.ThrowPadOverride) == "table" and Mod.origThrowPadSet then
-		writeHookField(Mod.ThrowPadOverride, "Set", Mod.origThrowPadSet)
+	if typeof(Mod.ThrowPadOverride) == "table" then
+		if Mod.origThrowPadSet then
+			writeHookField(Mod.ThrowPadOverride, "Set", Mod.origThrowPadSet)
+		end
+		if Mod.origThrowPadTake then
+			writeHookField(Mod.ThrowPadOverride, "Take", Mod.origThrowPadTake)
+		end
 	end
 	if typeof(Mod.BalutHatch) == "table" and Mod.origBalutHatchPlay then
 		writeHookField(Mod.BalutHatch, "Play", Mod.origBalutHatchPlay)
