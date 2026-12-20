@@ -2,7 +2,7 @@
 
 Lightweight automation hub for **Roll and Throw a Balut** (Duwende).
 
-Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, night vendor, pets equip, event helpers, and config save/load.
+Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, night vendor, pets equip, event helpers, rewards, and config save/load.
 
 | | |
 |---|---|
@@ -31,17 +31,17 @@ Toggle UI with **K**. Configs auto-save via Rayfield to the `BalutHub` folder (`
 
 | Tab | What it covers |
 |-----|----------------|
-| **Main** | Live Status, One-Click Full AFK, AFK phase timers, Auto Equip Pets |
-| **Farm** | Auto Throw, Day Max Rarity, Use Best Balut at Night, Auto Go Back, Instant Skip Animation, Auto Bench |
-| **Shop & Vendors** | Auto Buy Baluts (min rarity), Auto Night Vendor (min rarity) |
-| **Events** | Auto Present (Santa), Auto Balut Rain (Ulan) |
+| **Main** | Live Status, One-Click Full AFK, AFK phase timers, Auto Equip Pets, Auto Daily Rewards, Auto Offline Earnings |
+| **Farm** | Auto Throw, Auto Throw When Night, Day Max Rarity, Use Best Balut at Night, Auto Go Back, Instant Skip Animation, Auto Bench |
+| **Shop & Vendors** | Auto Buy Baluts (min rarity), Auto Upgrade Roll Machine, Auto Night Vendor (min rarity) |
+| **Events** | Auto Present, Auto Balut Rain, Auto Event Games, Auto Santa Wish (+ Skip Favorite / Allow Base Pets), Auto Simbang Gabi, Auto Aguinaldo |
 | **Settings** | Anti-AFK, Reset Config, Destroy UI |
 
 ---
 
 ## Feature overview
 
-### Main — Full AFK & Pets
+### Main — Full AFK, Pets & Rewards
 
 **Live Status** shows current time of day, target rarity, and active action.
 
@@ -60,9 +60,12 @@ While Full AFK is on it also:
 
 **Auto Equip Pets** periodically equips your best animals (every ~30s while enabled).
 
+**Auto Daily Rewards** and **Auto Offline Earnings** claim those systems when available.
+
 ### Farm — Throw & Bench
 
 - **Auto Throw** — walks to pad, equips, throws
+- **Auto Throw When Night** — enable throw automation specifically during night
 - **Day Max Rarity** — only throw baluts at or below this rarity during the day
 - **Use Best Balut at Night** — prefer highest-rarity allowed balut at night (default on)
 - **Auto Go Back** — return after throw / reveal
@@ -75,6 +78,7 @@ While Full AFK is on it also:
 
 - **Auto Buy Baluts** — roll + buy at the food roll station  
   - **Min Rarity** filter (buys that rarity and above when affordable)
+- **Auto Upgrade Roll Machine** — upgrades the roll station when possible
 - **Auto Night Vendor** — night market stock  
   - **Night Min Rarity** filter  
   - Buys each qualifying cash stock item once per night session  
@@ -84,8 +88,14 @@ While Full AFK is on it also:
 
 - **Auto Present** — collect Santa presents / Christmas world gifts via proximity
 - **Auto Balut Rain** — catch Ulan Ng Balut drops while the event is active
+- **Auto Event Games** — participate in active event minigames
+- **Auto Santa Wish** — fulfill Santa wishes  
+  - **Skip Favorite Pets** (default on)  
+  - **Allow Base Pets**
+- **Auto Simbang Gabi** — Paskong Pinoy event helper
+- **Auto Aguinaldo** — collect Aguinaldo rewards
 
-Full AFK pauses its cycle while Balut Rain or Christmas collection is busy, or while the night vendor is actively buying.
+Full AFK pauses its cycle while Balut Rain, Christmas collection, Santa Wish, or the night vendor is actively busy.
 
 ### Settings
 
@@ -117,7 +127,5 @@ Use at your own risk. Automation may violate Roblox or game Terms of Service and
 ```
 BalutHub/
 ├── README.md
-├── source.lua          # main hub script
-├── backup.lua          # previous / alternate snapshot
-└── merged_scripts.txt  # merged reference dump
+└── source.lua          # main hub script
 ```
