@@ -314,6 +314,10 @@ local function safeGetFn(tbl, key)
 	return nil
 end
 
+local function isFiniteNumber(n)
+	return typeof(n) == "number" and n == n and math.abs(n) < math.huge
+end
+
 local function normalizeFoodKey(name)
 	if typeof(name) ~= "string" then
 		return ""
@@ -478,7 +482,13 @@ end
 
 local function resolveRarityLabel(raw)
 	if typeof(raw) == "number" then
+		if not isFiniteNumber(raw) then
+			return nil
+		end
 		local idx = math.floor(raw)
+		if idx < 1 then
+			return nil
+		end
 		return Data.BALUT_RARITY_ORDER[idx]
 	end
 	if typeof(raw) ~= "string" or raw == "" then
@@ -526,10 +536,12 @@ local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherSco
 	Data.foodRarityMapLower[lowKey] = rStr
 
 	local prevScore = Data.foodScoreMapLower[lowKey]
-	if typeof(score) == "number" and (not preserveHigherScore or prevScore == nil or score > prevScore) then
+	if isFiniteNumber(score) and (not preserveHigherScore or prevScore == nil or score > prevScore) then
 		Data.foodScoreMap[keyName] = score
 		Data.foodScoreMapLower[lowKey] = score
-		changed = true
+		if prevScore ~= score then
+			changed = true
+		end
 	end
 
 	if norm ~= "" then
@@ -542,10 +554,12 @@ local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherSco
 		Data.foodRarityMap[norm] = rStr
 		Data.foodRarityMapLower[lowNorm] = rStr
 		local prevNormScore = Data.foodScoreMapLower[lowNorm]
-		if typeof(score) == "number" and (not preserveHigherScore or prevNormScore == nil or score > prevNormScore) then
+		if isFiniteNumber(score) and (not preserveHigherScore or prevNormScore == nil or score > prevNormScore) then
 			Data.foodScoreMap[norm] = score
 			Data.foodScoreMapLower[lowNorm] = score
-			changed = true
+			if prevNormScore ~= score then
+				changed = true
+			end
 		end
 	end
 
@@ -673,10 +687,11 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 				local rStr = resolveRarityLabel(rawRarity)
 				if rStr then
 					local rRank = Data.BALUT_RARITY_RANK_LOWER[string.lower(rStr)] or 1
-					local powerNum = if typeof(fpower) == "number" then fpower else 0
-					local oddsNum = if typeof(fodds) == "number" then math.clamp(fodds, 0, 999999) else 0
+					local powerNum = if isFiniteNumber(fpower) then fpower else 0
+					local oddsNum = if isFiniteNumber(fodds) then math.clamp(fodds, 0, 999999) else 0
+					local cleanPrice = if isFiniteNumber(fprice) then fprice else nil
 					local score = (rRank * 1000000000) + (powerNum * 1000000) + oddsNum
-					recordFoodMetadata(fname, rStr, score, fprice, false)
+					recordFoodMetadata(fname, rStr, score, cleanPrice, false)
 					if typeof(key) == "string" and key ~= "" and key ~= fname then
 						recordFoodMetadata(key, rStr, score, fprice, false)
 					end
@@ -1286,8 +1301,11 @@ end
 function Fn.getCash()
 	local mantissa = LocalPlayer:GetAttribute("CashMantissa")
 	local exponent = LocalPlayer:GetAttribute("CashExponent")
-	if typeof(mantissa) == "number" and typeof(exponent) == "number" then
-		return mantissa * (10 ^ exponent)
+	if typeof(mantissa) == "number" and typeof(exponent) == "number" and mantissa == mantissa and exponent == exponent then
+		local total = mantissa * (10 ^ exponent)
+		if total == total then
+			return total
+		end
 	end
 	return 0
 end
@@ -1781,22 +1799,31 @@ task.spawn(function()
 				end
 			end
 
+			if humanoid.Sit or humanoid.SeatPart ~= nil then
+				pcall(function()
+					humanoid.Sit = false
+				end)
+				if now - Nav.lastJumpAt >= 0.75 then
+					Nav.lastJumpAt = now
+					humanoid.Jump = true
+				end
+			end
+
 			if desiredMovePos then
 				desiredMovePos = applyBenchAvoidance(root.Position, desiredMovePos, goal)
-				local targetChanged = (Nav.lastMoveTarget == nil) or ((Nav.lastMoveTarget - desiredMovePos).Magnitude > 0.75)
-				if targetChanged or (now - Nav.lastMoveIssuedAt >= 1.8) then
+				local targetChanged = (Nav.lastMoveTarget == nil)
+					or ((Nav.lastMoveTarget - desiredMovePos).Magnitude > 2.0)
+					or (desiredMovePos == goal and Nav.lastMoveTarget ~= goal)
+				if targetChanged or (now - Nav.lastMoveIssuedAt >= 5.0) then
 					Nav.lastMoveTarget = desiredMovePos
 					Nav.lastMoveIssuedAt = now
 					pcall(function()
-						if humanoid.Sit then
-							humanoid.Sit = false
-						end
 						humanoid:MoveTo(desiredMovePos)
 					end)
 				end
 			end
 		end
-		task.wait(0.04)
+		task.wait(if Nav.active then 0.05 else 0.12)
 	end
 end)
 
@@ -2182,7 +2209,7 @@ function Fn.getAvailableRollUpgrade()
 				local curLevel = math.max(1, math.floor(valObj.Value))
 				local nextDef = safeGet(levels, curLevel + 1)
 				local cost = typeof(nextDef) == "table" and safeGet(nextDef, "Cost")
-				if typeof(cost) == "number" and cost > 0 and cash >= cost then
+				if isFiniteNumber(cost) and cost > 0 and cash >= cost then
 					return statKey, cost
 				end
 			end
@@ -2283,7 +2310,7 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 		return false
 	end
 	local rawPrice = safeGet(food, "Price") or (typeof(slotResult) == "table" and safeGet(slotResult, "Price"))
-	local price = if typeof(rawPrice) == "number" then rawPrice else 0
+	local price = if isFiniteNumber(rawPrice) then rawPrice else 0
 	if price <= 0 then
 		return false
 	end
@@ -2319,7 +2346,7 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 		return false
 	end
 	local rawPrice = safeGet(food, "Price") or safeGet(food, "Cost")
-	local price = if typeof(rawPrice) == "number" then rawPrice else 0
+	local price = if isFiniteNumber(rawPrice) then rawPrice else 0
 	if price <= 0 then
 		return false
 	end
@@ -3327,11 +3354,10 @@ local function extractVendorEntryData(key, entry)
 
 	local itemKey = Fn.getVendorItemKey(itemName)
 	local baseFood = Fn.lookupFoodInfo(itemName)
+	local basePrice = typeof(baseFood) == "table" and (safeGet(baseFood, "Price") or safeGet(baseFood, "Cost")) or nil
 	local mergedFood = {
 		Name = itemName,
-		Price = (typeof(entryPrice) == "number" and entryPrice)
-			or (typeof(baseFood) == "table" and (safeGet(baseFood, "Price") or safeGet(baseFood, "Cost")))
-			or 0,
+		Price = if isFiniteNumber(entryPrice) then entryPrice elseif isFiniteNumber(basePrice) then basePrice else 0,
 		Rarity = resolveRarityLabel(entryRarity)
 			or (typeof(baseFood) == "table" and resolveRarityLabel(safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity")))
 			or nil,
@@ -3799,7 +3825,7 @@ local function registerUlanDrop(id, pos, tierId, landsAt)
 	end
 	local _, lifetime = getUlanConfigValues()
 	local now = Workspace:GetServerTimeNow()
-	local landTs = if typeof(landsAt) == "number" then landsAt else now
+	local landTs = if isFiniteNumber(landsAt) then landsAt else now
 	local goneTs = landTs + lifetime
 	if now >= goneTs then
 		return
@@ -3927,6 +3953,15 @@ function Fn.catchUlanDrops()
 		return 0
 	end
 
+	Fn.setupUlanListeners()
+
+	if not isUlanEventRunning() then
+		table.clear(ActiveUlanDrops)
+		lastUlanDropKey = nil
+		Fn.stopWalk("BalutRain")
+		return 0
+	end
+
 	if State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy then
 		Fn.stopWalk("BalutRain")
 		return 0
@@ -3937,15 +3972,6 @@ function Fn.catchUlanDrops()
 	if Fn.getThrowPhase() ~= "Idle" then
 		Fn.abortAimStance()
 		Fn.triggerThrowGuiAction(true)
-		return 0
-	end
-
-	Fn.setupUlanListeners()
-
-	if not isUlanEventRunning() then
-		table.clear(ActiveUlanDrops)
-		lastUlanDropKey = nil
-		Fn.stopWalk("BalutRain")
 		return 0
 	end
 
@@ -4184,14 +4210,14 @@ local function getCurrentSantaWish(ev, wishCfg)
 	local slot = nil
 	if ev then
 		local rawSlot = ev:GetAttribute("Slot")
-		if typeof(rawSlot) == "number" then
+		if isFiniteNumber(rawSlot) then
 			slot = math.floor(rawSlot)
 		end
 	end
 	local slotAtFn = safeGetFn(wishCfg, "SlotAt")
 	if slot == nil and slotAtFn then
 		local okSlot, resSlot = pcall(slotAtFn, Workspace:GetServerTimeNow())
-		if okSlot and typeof(resSlot) == "number" then
+		if okSlot and isFiniteNumber(resSlot) then
 			slot = math.floor(resSlot)
 		end
 	end
@@ -4469,8 +4495,10 @@ function Fn.runSantaWishStep()
 		Fn.stopWalk("Bench")
 		Fn.stopWalk("Roll")
 
-		if Fn.stopPullUpBar() then
-			task.wait(0.45)
+		if Fn.isOnBench() then
+			Fn.exitBenchAndStepOff("SantaWish", spotPos, function()
+				return State.autoSantaWishEnabled and not State.christmasBusy
+			end)
 		end
 
 		local tool = candidate.tool
@@ -4708,7 +4736,7 @@ function Fn.runDailyRewardsCheck()
 					notify("Daily Rewards", "Claimed Day " .. tostring(status.Day) .. " reward.", 2.5)
 				end
 				Timers.dailyRewardsNextAt = os.clock() + 5
-			elseif typeof(status.SecondsUntilClaim) == "number" then
+			elseif isFiniteNumber(status.SecondsUntilClaim) then
 				Timers.dailyRewardsNextAt = os.clock() + math.clamp(status.SecondsUntilClaim + 1, 5, 300)
 			else
 				Timers.dailyRewardsNextAt = os.clock() + 30
@@ -4745,7 +4773,7 @@ function Fn.runSimbangGabiCheck()
 					notify("Simbang Gabi", "Claimed Night " .. tostring(status.Day) .. " gift.", 2.5)
 				end
 				Timers.simbangNextAt = os.clock() + 5
-			elseif typeof(status.SecondsUntilClaim) == "number" then
+			elseif isFiniteNumber(status.SecondsUntilClaim) then
 				Timers.simbangNextAt = os.clock() + math.clamp(status.SecondsUntilClaim + 1, 5, 300)
 			else
 				Timers.simbangNextAt = os.clock() + 30
@@ -4838,8 +4866,8 @@ function Fn.runAguinaldoStep()
 		Fn.stopWalk("Bench")
 		Fn.stopWalk("Roll")
 
-		if Fn.stopPullUpBar() then
-			task.wait(0.45)
+		if Fn.isOnBench() then
+			Fn.exitBenchAndStepOff("Aguinaldo", nil, Fn.isAguinaldoReady)
 		end
 
 		local arrived = false
@@ -4877,11 +4905,11 @@ function Fn.runAguinaldoStep()
 		local ok, res = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "Aguinaldo", "PaskoAguinaldo"))
 		if ok and typeof(res) == "table" then
 			if res.Ok then
-				local cd = if typeof(res.Cooldown) == "number" and res.Cooldown > 0 then res.Cooldown else defaultCd
+				local cd = if isFiniteNumber(res.Cooldown) and res.Cooldown > 0 then res.Cooldown else defaultCd
 				State.aguinaldoNextAt = os.clock() + cd
 				claimed = true
 				notify("Aguinaldo", "Claimed Aguinaldo from carolers.", 2.5)
-			elseif typeof(res.Wait) == "number" and res.Wait > 0 then
+			elseif isFiniteNumber(res.Wait) and res.Wait > 0 then
 				State.aguinaldoNextAt = os.clock() + res.Wait
 			else
 				State.aguinaldoNextAt = os.clock() + 3
@@ -4980,7 +5008,7 @@ function Fn.runOfflineEarningsCheck()
 			Timers.offlineEarningsNextAt = os.clock() + 15
 		elseif typeof(status) ~= "table" then
 			State.offlineEarningsDone = true
-		elseif typeof(status.Cash) ~= "number" then
+		elseif not isFiniteNumber(status.Cash) then
 			Timers.offlineEarningsNextAt = os.clock() + 30
 		elseif status.Cash <= 0 then
 			State.offlineEarningsDone = true
@@ -5248,13 +5276,13 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 		return nil, 0
 	end
 	local rawIntro = tonumber(safeGet(cfg, "INTRO"))
-	local intro = rawIntro or 8
+	local intro = if isFiniteNumber(rawIntro) then rawIntro else 8
 	local startedAt = activeFolder:GetAttribute("StartedAt")
-	if typeof(startedAt) ~= "number" or (serverNow - startedAt) < intro then
+	if not isFiniteNumber(startedAt) or (serverNow - startedAt) < intro then
 		return nil, 0
 	end
 	local rawFlight = tonumber(safeGet(cfg, "FLIGHT"))
-	local flight = rawFlight or 0.8
+	local flight = if isFiniteNumber(rawFlight) then rawFlight else 0.8
 	local hitTime = serverNow + flight
 	local bestSlot = nil
 	local bestPoints = -1
@@ -5464,11 +5492,22 @@ function Fn.runEventGamesStep()
 	Fn.stopWalk("ThrowRearm")
 	Fn.stopWalk("Bench")
 	Fn.stopWalk("Roll")
-	if Fn.isOnPullUpBar() then
-		Fn.stopPullUpBar()
-		task.wait(0.35)
+	if Fn.isOnBench() then
+		Fn.exitBenchAndStepOff("EventGame", nil, function()
+			return State.autoEventGamesEnabled and not State.christmasBusy and not State.santaWishBusy and not State.aguinaldoBusy
+		end)
+		if not isAlive() or not State.autoEventGamesEnabled or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy then
+			State.eventGamesBusy = false
+			return false
+		end
+		character = LocalPlayer.Character
+		humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		root = character and character:FindFirstChild("HumanoidRootPart")
+		if not (character and humanoid and root and humanoid.Health > 0) then
+			return false
+		end
 	end
-	Timers.eventGameNextAt = now + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 elseif evId == "NocheBuena" or evId == "ParolParade" then 0.25 else 0.4)
+	Timers.eventGameNextAt = os.clock() + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 elseif evId == "NocheBuena" or evId == "ParolParade" then 0.25 else 0.4)
 	if evId == "Bagyo" then
 		pcall(stepBagyo, root)
 	elseif evId == "BelenNight" then
@@ -6384,6 +6423,11 @@ local function cleanup()
 	table.clear(SkipTrackSeenAt)
 	table.clear(ToolInfoCache)
 	table.clear(HookedChoiceButtons)
+	table.clear(ActiveUlanDrops)
+	table.clear(UlanCatchTimes)
+	lastUlanDropKey = nil
+	ThrowMeta.lastAimPress = 0
+	Fn.stopWalk()
 	Fn.clearNav()
 	Fn.applyThrowSkipDurations(false)
 
@@ -7128,13 +7172,12 @@ task.spawn(function()
 	local phaseIdx = 1
 
 	local function getPhaseDuration(phase)
-		if phase == "Bench" then
-			return math.max(1, tonumber(State.afkBenchSeconds) or 45)
-		elseif phase == "Buy" then
-			return math.max(1, tonumber(State.afkBuySeconds) or 20)
-		else
-			return math.max(1, tonumber(State.afkThrowSeconds) or 30)
-		end
+		local raw = if phase == "Bench"
+			then tonumber(State.afkBenchSeconds)
+			elseif phase == "Buy" then tonumber(State.afkBuySeconds)
+			else tonumber(State.afkThrowSeconds)
+		local fallback = if phase == "Bench" then 45 elseif phase == "Buy" then 20 else 30
+		return math.max(1, if isFiniteNumber(raw) then raw else fallback)
 	end
 
 	while isAlive() do
@@ -7317,12 +7360,13 @@ task.spawn(function()
 						Fn.stopWalk("ThrowRearm")
 						Fn.updateStatusReadout("Waiting for Balut")
 					end
-				elseif Fn.isOnPullUpBar() then
+				elseif Fn.isOnBench() then
 					resetThrowRearmState()
 					Fn.stopWalk("Throw")
 					Fn.stopWalk("ThrowRearm")
-					Fn.stopPullUpBar()
-					task.wait(0.4)
+					Fn.exitBenchAndStepOff("Throw", pad and pad.Position or nil, function()
+						return Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride()
+					end)
 				elseif not pad then
 					resetThrowRearmState()
 					Fn.stopWalk("Throw")
@@ -7548,19 +7592,21 @@ task.spawn(function()
 								local target = if typeof(food) == "table" then food else slotResult
 								if Fn.shouldBuyRolledFood(target, slotResult) then
 									local rawPrice = safeGet(target, "Price") or safeGet(slotResult, "Price")
-									local price = Fn.getDiscountedBalutPrice(if typeof(rawPrice) == "number" then rawPrice else 0)
-									local rawRarity = safeGet(target, "Rarity")
-										or safeGet(target, "Tier")
-										or safeGet(target, "FoodRarity")
-										or safeGet(slotResult, "Rarity")
-										or safeGet(slotResult, "Tier")
-									local rarity = resolveRarityLabel(rawRarity)
-									local rank = if rarity then Fn.getBalutRarityRank(rarity) else 1
-									table.insert(buyCandidates, {
-										slotIndex = slotIndex,
-										rank = rank,
-										price = price,
-									})
+									local price = Fn.getDiscountedBalutPrice(if isFiniteNumber(rawPrice) then rawPrice else 0)
+									if isFiniteNumber(price) and price > 0 then
+										local rawRarity = safeGet(target, "Rarity")
+											or safeGet(target, "Tier")
+											or safeGet(target, "FoodRarity")
+											or safeGet(slotResult, "Rarity")
+											or safeGet(slotResult, "Tier")
+										local rarity = resolveRarityLabel(rawRarity)
+										local rank = if rarity then Fn.getBalutRarityRank(rarity) else 1
+										table.insert(buyCandidates, {
+											slotIndex = slotIndex,
+											rank = rank,
+											price = price,
+										})
+									end
 								end
 							end
 						end
@@ -7590,7 +7636,7 @@ task.spawn(function()
 						end
 
 						local rawPause = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "AUTO_ROLL_PAUSE")
-						local rollPause = if typeof(rawPause) == "number" then rawPause else 0.75
+						local rollPause = if isFiniteNumber(rawPause) then rawPause else 0.75
 						task.wait(math.max(0.22, rollPause * 0.4))
 					else
 						task.wait(0.4)
@@ -7644,9 +7690,18 @@ task.spawn(function()
 					continue
 				end
 
-				if Fn.isOnPullUpBar() then
-					Fn.stopPullUpBar()
-					task.wait(0.4)
+				if Fn.isOnBench() then
+					Fn.exitBenchAndStepOff("NightVendor", vendorRoot.Position, function()
+						return State.autoNightVendorEnabled
+							and Fn.isVendorWindowOpen()
+							and not State.christmasBusy
+							and not State.santaWishBusy
+							and not State.aguinaldoBusy
+							and not State.eventGamesBusy
+							and not Fn.isUlanActive()
+							and not State.vendorNightDone
+					end)
+					task.wait(0.12)
 					continue
 				end
 
