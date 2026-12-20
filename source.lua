@@ -1803,7 +1803,7 @@ task.spawn(function()
 				pcall(function()
 					humanoid.Sit = false
 				end)
-				if now - Nav.lastJumpAt >= 0.75 then
+				if typeof(Nav.lastJumpAt) ~= "number" or Nav.lastJumpAt ~= Nav.lastJumpAt or (now - Nav.lastJumpAt >= 0.75) then
 					Nav.lastJumpAt = now
 					humanoid.Jump = true
 				end
@@ -5504,6 +5504,7 @@ function Fn.runEventGamesStep()
 		humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (character and humanoid and root and humanoid.Health > 0) then
+			State.eventGamesBusy = false
 			return false
 		end
 	end
