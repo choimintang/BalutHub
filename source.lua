@@ -563,7 +563,7 @@ local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherSco
 		end
 	end
 
-	if typeof(price) == "number" then
+	if isFiniteNumber(price) then
 		Data.foodPriceMap[keyName] = price
 		Data.foodPriceMapLower[lowKey] = price
 		if norm ~= "" then
@@ -572,10 +572,8 @@ local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherSco
 		end
 	end
 
-	if addedNew then
-		rebuildKnownFoodKeys()
-	end
 	if changed then
+		rebuildKnownFoodKeys()
 		Data.foodMetaVersion += 1
 	end
 end
@@ -693,12 +691,12 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 					local score = (rRank * 1000000000) + (powerNum * 1000000) + oddsNum
 					recordFoodMetadata(fname, rStr, score, cleanPrice, false)
 					if typeof(key) == "string" and key ~= "" and key ~= fname then
-						recordFoodMetadata(key, rStr, score, fprice, false)
+						recordFoodMetadata(key, rStr, score, cleanPrice, false)
 					end
 					for _, altKey in ipairs({ "Name", "DisplayName", "Title", "FoodName", "Id" }) do
 						local altVal = safeGet(entry, altKey)
 						if typeof(altVal) == "string" and altVal ~= "" and altVal ~= fname then
-							recordFoodMetadata(altVal, rStr, score, fprice, false)
+							recordFoodMetadata(altVal, rStr, score, cleanPrice, false)
 						end
 					end
 				end
@@ -855,9 +853,14 @@ local ThrowMeta = {
 	lastBarHide = 0,
 	lastPhase = "Idle",
 	nonIdleSince = 0,
+	lastAimPress = 0,
+	inputGen = 0,
+	lastSitJumpAt = 0,
 }
 
 local HookedChoiceButtons = setmetatable({}, { __mode = "k" })
+local HookedThrowGuis = setmetatable({}, { __mode = "k" })
+local HookedChoicesNodes = setmetatable({}, { __mode = "k" })
 local ToolInfoCache = setmetatable({}, { __mode = "k" })
 local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
 
@@ -1159,68 +1162,74 @@ function Fn.ensureThrowGuiHooked()
 	local throwGui, choices = getThrowGuiAndChoices()
 	if throwGui and throwGui ~= ThrowMeta.hookedThrowGui then
 		ThrowMeta.hookedThrowGui = throwGui
-		trackConnection(throwGui:GetPropertyChangedSignal("Enabled"), function()
-			if not isAlive() then
-				return
-			end
-			local _, curChoices = getThrowGuiAndChoices()
-			if throwGui.Enabled and curChoices and curChoices.Visible then
-				ThrowMeta.revealShownAt = os.clock()
-				ThrowMeta.revealAgainTries = 0
-				State.revealClickAlt = false
-				Timers.revealChoice = 0
-				task.defer(function()
-					if isAlive() then
-						Fn.triggerThrowGuiAction(false)
-					end
-				end)
-			elseif not throwGui.Enabled then
-				ThrowMeta.revealShownAt = 0
-				ThrowMeta.revealAgainTries = 0
-				State.revealClickAlt = false
-			end
-		end)
-		trackConnection(throwGui.ChildAdded, function(child)
-			if isAlive() and child.Name == "Choices" then
-				task.defer(function()
-					if isAlive() then
-						Fn.ensureThrowGuiHooked()
-					end
-				end)
-			end
-		end)
+		if not HookedThrowGuis[throwGui] then
+			HookedThrowGuis[throwGui] = true
+			trackConnection(throwGui:GetPropertyChangedSignal("Enabled"), function()
+				if not isAlive() then
+					return
+				end
+				local _, curChoices = getThrowGuiAndChoices()
+				if throwGui.Enabled and curChoices and curChoices.Visible then
+					ThrowMeta.revealShownAt = os.clock()
+					ThrowMeta.revealAgainTries = 0
+					State.revealClickAlt = false
+					Timers.revealChoice = 0
+					task.defer(function()
+						if isAlive() then
+							Fn.triggerThrowGuiAction(false)
+						end
+					end)
+				elseif not throwGui.Enabled then
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					State.revealClickAlt = false
+				end
+			end)
+			trackConnection(throwGui.ChildAdded, function(child)
+				if isAlive() and child.Name == "Choices" then
+					task.defer(function()
+						if isAlive() then
+							Fn.ensureThrowGuiHooked()
+						end
+					end)
+				end
+			end)
+		end
 	end
 	if choices and choices ~= State.hookedThrowChoices then
 		State.hookedThrowChoices = choices
 		for _, child in ipairs(choices:GetChildren()) do
 			hookChoiceNode(child)
 		end
-		trackConnection(choices.ChildAdded, function(child)
-			if isAlive() then
-				hookChoiceNode(child)
-			end
-		end)
-		trackConnection(choices:GetPropertyChangedSignal("Visible"), function()
-			if not isAlive() then
-				return
-			end
-			local curGui = getThrowGuiAndChoices()
-			if choices.Visible and curGui and curGui.Enabled then
-				ThrowMeta.revealShownAt = os.clock()
-				ThrowMeta.revealAgainTries = 0
-				State.revealClickAlt = false
-				Timers.revealChoice = 0
-				task.defer(function()
-					if isAlive() then
-						Fn.triggerThrowGuiAction(false)
-					end
-				end)
-			else
-				ThrowMeta.revealShownAt = 0
-				ThrowMeta.revealAgainTries = 0
-				State.revealClickAlt = false
-			end
-		end)
+		if not HookedChoicesNodes[choices] then
+			HookedChoicesNodes[choices] = true
+			trackConnection(choices.ChildAdded, function(child)
+				if isAlive() then
+					hookChoiceNode(child)
+				end
+			end)
+			trackConnection(choices:GetPropertyChangedSignal("Visible"), function()
+				if not isAlive() then
+					return
+				end
+				local curGui = getThrowGuiAndChoices()
+				if choices.Visible and curGui and curGui.Enabled then
+					ThrowMeta.revealShownAt = os.clock()
+					ThrowMeta.revealAgainTries = 0
+					State.revealClickAlt = false
+					Timers.revealChoice = 0
+					task.defer(function()
+						if isAlive() then
+							Fn.triggerThrowGuiAction(false)
+						end
+					end)
+				else
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					State.revealClickAlt = false
+				end
+			end)
+		end
 	end
 end
 
@@ -1589,18 +1598,19 @@ local function computeAgentPath(fromPos, toPos)
 	return nil
 end
 
+local losRayParams = RaycastParams.new()
+losRayParams.FilterType = Enum.RaycastFilterType.Exclude
+losRayParams.IgnoreWater = true
+
 local function hasClearLineOfSight(character, fromPos, toPos)
 	local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
 	if flat.Magnitude <= 3.0 then
 		return true
 	end
 	local dir = flat.Unit * math.max(0.5, flat.Magnitude - 2.5)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { character }
-	params.IgnoreWater = true
+	losRayParams.FilterDescendantsInstances = { character }
 	local origin = fromPos + Vector3.new(0, 2.5, 0)
-	local hit = Workspace:Raycast(origin, dir, params)
+	local hit = Workspace:Raycast(origin, dir, losRayParams)
 	return hit == nil or not hit.Instance.CanCollide
 end
 
@@ -1803,10 +1813,13 @@ task.spawn(function()
 				pcall(function()
 					humanoid.Sit = false
 				end)
-				if typeof(Nav.lastJumpAt) ~= "number" or Nav.lastJumpAt ~= Nav.lastJumpAt or (now - Nav.lastJumpAt >= 0.75) then
+				if not isFiniteNumber(Nav.lastJumpAt) or (now - Nav.lastJumpAt >= 0.75) then
 					Nav.lastJumpAt = now
 					humanoid.Jump = true
 				end
+				Nav.lastMoveTarget = nil
+				task.wait(0.1)
+				continue
 			end
 
 			if desiredMovePos then
@@ -1923,7 +1936,7 @@ end
 function Fn.getBenchTriggerRadius()
 	return cacheGet("benchTriggerRadius", 2.0, function()
 		local rawRadius = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "TRIGGER_RADIUS")
-		if typeof(rawRadius) == "number" and rawRadius > 0 then
+		if isFiniteNumber(rawRadius) and rawRadius > 0 then
 			return rawRadius
 		end
 		local plot = Fn.getOwnPlot()
@@ -1959,7 +1972,7 @@ function Fn.getBenchTargetPosition()
 		if barMarker then
 			local getBarCf = typeof(Mod.PullUpBarConfig) == "table" and safeGetFn(Mod.PullUpBarConfig, "GetBarCFrame")
 			local rawOff = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "RANGE_RING_HEIGHT_OFFSET")
-			local yOff = if typeof(rawOff) == "number" then rawOff else Data.BENCH_RING_Y_OFFSET
+			local yOff = if isFiniteNumber(rawOff) then rawOff else Data.BENCH_RING_Y_OFFSET
 			if getBarCf then
 				local okCf, barCf = pcall(getBarCf, barMarker.CFrame)
 				if okCf and typeof(barCf) == "CFrame" then
@@ -2161,6 +2174,7 @@ function Fn.ensureButtonHooked()
 end
 
 function Fn.getDiscountedBalutPrice(basePrice)
+	PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
 	local discountVal = PlayerData and PlayerData:FindFirstChild("FoodRollDiscount")
 	local level = if discountVal and discountVal:IsA("ValueBase") and typeof(discountVal.Value) == "number"
 		then math.max(1, math.floor(discountVal.Value))
@@ -2189,6 +2203,7 @@ local ROLL_UPGRADE_DEFAULT_ORDER = {
 }
 
 function Fn.getAvailableRollUpgrade()
+	PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
 	if not PlayerData or typeof(Mod.FoodRollConfig) ~= "table" then
 		return nil, nil
 	end
@@ -2811,7 +2826,7 @@ function Fn.pickBestBalutTool()
 	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
-				if child:IsA("Tool") then
+				if child:IsA("Tool") and child:GetAttribute("SeedTool") then
 					local info = Fn.getBalutToolInfo(child)
 					if info then
 						if useNightBest then
@@ -3286,7 +3301,7 @@ local function interpretVendorBuyResponse(ok, res, msg, itemName, prevLeft, cash
 		local updated = findVendorResponseItem(res, itemName)
 		if typeof(updated) == "table" then
 			local newStock = safeGet(updated, "Stock")
-			if typeof(newStock) == "number" then
+			if isFiniteNumber(newStock) then
 				local cleanStock = math.max(0, math.floor(newStock))
 				if cleanStock < prevLeft then
 					return "ok", cleanStock
@@ -3367,9 +3382,9 @@ local function extractVendorEntryData(key, entry)
 	}
 
 	if State.vendorInitialStock[itemKey] == nil then
-		if typeof(maxStock) == "number" then
+		if isFiniteNumber(maxStock) then
 			State.vendorInitialStock[itemKey] = maxStock
-		elseif typeof(remaining) == "number" then
+		elseif isFiniteNumber(remaining) then
 			State.vendorInitialStock[itemKey] = remaining
 		end
 	end
@@ -3379,13 +3394,13 @@ local function extractVendorEntryData(key, entry)
 	if soldOutFlag then
 		hasStockInfo = true
 		avail = 0
-	elseif typeof(remaining) == "number" then
+	elseif isFiniteNumber(remaining) then
 		hasStockInfo = true
 		avail = math.max(0, math.floor(remaining))
-	elseif typeof(maxStock) == "number" and typeof(serverBought) == "number" then
+	elseif isFiniteNumber(maxStock) and isFiniteNumber(serverBought) then
 		hasStockInfo = true
 		avail = math.max(0, math.floor(maxStock - serverBought))
-	elseif typeof(State.vendorInitialStock[itemKey]) == "number" then
+	elseif isFiniteNumber(State.vendorInitialStock[itemKey]) then
 		hasStockInfo = true
 		avail = math.max(0, math.floor(State.vendorInitialStock[itemKey] - (State.vendorPurchasedCounts[itemKey] or 0)))
 	else
@@ -3537,7 +3552,8 @@ function Fn.triggerSantaPrompt(part, prompt, attempt)
 	end
 
 	local rawHold = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "HOLD_DURATION")
-	local holdDur = if typeof(rawHold) == "number" then rawHold else (prompt.HoldDuration or 0.4)
+	local fallbackHold = if isFiniteNumber(prompt.HoldDuration) then prompt.HoldDuration else 0.4
+	local holdDur = math.max(0, if isFiniteNumber(rawHold) then rawHold else fallbackHold)
 
 	pcall(function()
 		prompt.Enabled = true
@@ -3585,7 +3601,7 @@ function Fn.collectChristmasWorldTargets()
 		if Fn.getThrowPhase() ~= "Idle" then
 			local exitDeadline = os.clock() + 2.5
 			while Fn.getThrowPhase() ~= "Idle" and os.clock() < exitDeadline do
-				if not isAlive() or not State.autoPresentEnabled then
+				if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() then
 					return
 				end
 				Fn.abortAimStance()
@@ -3686,25 +3702,27 @@ function Fn.collectChristmasWorldTargets()
 				end
 			end
 
-			if not isAlive() or not State.autoPresentEnabled then
+			if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() then
 				break
 			end
 			character = LocalPlayer.Character
+			humanoid = character and character:FindFirstChildOfClass("Humanoid")
 			root = character and character:FindFirstChild("HumanoidRootPart")
-			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+			if not (humanoid and root and humanoid.Health > 0) or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 				continue
 			end
 
 			local flatAfter = ((root.Position - target.part.Position) * Vector3.new(1, 0, 1)).Magnitude
 			if flatAfter > stopRange then
 				Fn.walkToSantaTarget(target.part, stopRange, math.clamp(flatAfter / 10 + 6, 6, 15))
-				if not isAlive() or not State.autoPresentEnabled then
+				if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() then
 					break
 				end
 				character = LocalPlayer.Character
+				humanoid = character and character:FindFirstChildOfClass("Humanoid")
 				root = character and character:FindFirstChild("HumanoidRootPart")
 			end
-			if not root or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
+			if not (humanoid and root and humanoid.Health > 0) or not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
 				continue
 			end
 
@@ -3979,7 +3997,7 @@ function Fn.catchUlanDrops()
 	local character = LocalPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not (humanoid and root) then
+	if not (humanoid and root and humanoid.Health > 0) then
 		return 0
 	end
 
@@ -4286,8 +4304,10 @@ local function getBestSantaWishCandidate(wishCfg, wishTable, skipFavorites, allo
 				if matchedName then
 					local _, isMut = getPetSpeciesAndMutated(matchedName)
 					local mutRank = if isMut then 1 else 0
-					local sellVal = tonumber(item:GetAttribute("SellValue")) or math.huge
-					local weightKg = tonumber(item:GetAttribute("WeightKg")) or math.huge
+					local rawSell = tonumber(item:GetAttribute("SellValue"))
+					local rawWeight = tonumber(item:GetAttribute("WeightKg"))
+					local sellVal = if isFiniteNumber(rawSell) then rawSell else math.huge
+					local weightKg = if isFiniteNumber(rawWeight) then rawWeight else math.huge
 					if sellVal < bestVal
 						or (sellVal == bestVal and mutRank < bestMutRank)
 						or (sellVal == bestVal and mutRank == bestMutRank and weightKg < bestWeight) then
@@ -4330,8 +4350,10 @@ local function getBestSantaWishCandidate(wishCfg, wishTable, skipFavorites, allo
 			if typeof(animalId) == "string" and animalId ~= "" and matchesSantaWish(wishCfg, wishTable, model.Name) then
 				local _, isMut = getPetSpeciesAndMutated(model.Name)
 				local mutRank = if isMut then 1 else 0
-				local mps = tonumber(model:GetAttribute("MoneyPerSecond")) or math.huge
-				local weightKg = tonumber(model:GetAttribute("WeightKg")) or math.huge
+				local rawMps = tonumber(model:GetAttribute("MoneyPerSecond"))
+				local rawWeight = tonumber(model:GetAttribute("WeightKg"))
+				local mps = if isFiniteNumber(rawMps) then rawMps else math.huge
+				local weightKg = if isFiniteNumber(rawWeight) then rawWeight else math.huge
 				if mps < bestMps
 					or (mps == bestMps and mutRank < bestBaseMutRank)
 					or (mps == bestMps and mutRank == bestBaseMutRank and weightKg < bestBaseWeight) then
@@ -4563,6 +4585,13 @@ function Fn.runSantaWishStep()
 				task.wait(0.15)
 				continue
 			end
+			if Fn.isOnBench() then
+				Fn.exitBenchAndStepOff("SantaWish", spotPos, function()
+					return State.autoSantaWishEnabled and not State.christmasBusy and not isSantaWishClosed(ev)
+				end)
+				task.wait(0.1)
+				continue
+			end
 			local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 			if backpack and tool.Parent == backpack then
 				pcall(function()
@@ -4598,7 +4627,7 @@ function Fn.runSantaWishStep()
 		local triggered = tryTriggerSantaWishPrompt(spotPos, talkDist, ev)
 		local confirmEnd = os.clock() + 1.2
 		while os.clock() < confirmEnd do
-			if not isAlive() or not State.autoSantaWishEnabled or not tool.Parent or isSantaWishClosed(ev) then
+			if not isAlive() or not State.autoSantaWishEnabled or State.christmasBusy or not tool.Parent or isSantaWishClosed(ev) then
 				break
 			end
 			task.wait(0.15)
@@ -4728,8 +4757,11 @@ function Fn.runDailyRewardsCheck()
 	local claimed = false
 	pcall(function()
 		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("DailyRewards", "GetStatus", "GetDailyRewardsStatus"))
+		if not isAlive() or not State.autoDailyRewardsEnabled then
+			return
+		end
 		if ok and typeof(status) == "table" then
-			if status.CanClaim == true and typeof(status.Day) == "number" then
+			if status.CanClaim == true and isFiniteNumber(status.Day) then
 				local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("DailyRewards", "Claim", "ClaimDailyReward"), status.Day)
 				if claimOk and claimRes then
 					claimed = true
@@ -4763,10 +4795,13 @@ function Fn.runSimbangGabiCheck()
 	local claimed = false
 	pcall(function()
 		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "SimbangStatus", "SimbangGabiStatus"))
+		if not isAlive() or not State.autoSimbangGabiEnabled or not Fn.isPaskoSimbangActive() then
+			return
+		end
 		if ok and typeof(status) == "table" then
 			if status.Done == true then
 				Timers.simbangNextAt = os.clock() + 300
-			elseif status.CanClaim == true and typeof(status.Day) == "number" then
+			elseif status.CanClaim == true and isFiniteNumber(status.Day) then
 				local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "SimbangClaim", "SimbangGabiClaim"), status.Day)
 				if claimOk and claimRes then
 					claimed = true
@@ -4883,6 +4918,11 @@ function Fn.runAguinaldoStep()
 				task.wait(0.15)
 				continue
 			end
+			if Fn.isOnBench() then
+				Fn.exitBenchAndStepOff("Aguinaldo", nil, Fn.isAguinaldoReady)
+				task.wait(0.1)
+				continue
+			end
 			local pos, flatDist = getNearestCarolerPos(root.Position)
 			if not pos then
 				break
@@ -4957,8 +4997,8 @@ local function getOfflineRemoteName(key)
 end
 
 local function formatOfflineReward(cashVal, secsVal)
-	local cashNum = typeof(cashVal) == "number" and cashVal or 0
-	local secsNum = typeof(secsVal) == "number" and secsVal or 0
+	local cashNum = if isFiniteNumber(cashVal) then cashVal else 0
+	local secsNum = if isFiniteNumber(secsVal) then secsVal else 0
 	local cashText = tostring(math.floor(cashNum))
 	local secsText = tostring(math.floor(secsNum)) .. "s"
 	pcall(function()
@@ -4989,6 +5029,7 @@ function Fn.runOfflineEarningsCheck()
 	if os.clock() < Timers.offlineEarningsNextAt then
 		return false
 	end
+	PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
 	local tut = PlayerData and PlayerData:FindFirstChild("TutorialCompleted")
 	if tut and tut:IsA("BoolValue") and not tut.Value then
 		Timers.offlineEarningsNextAt = os.clock() + 10
@@ -5004,6 +5045,9 @@ function Fn.runOfflineEarningsCheck()
 	local claimed = false
 	local okCall = pcall(function()
 		local statusOk, status = Fn.invokeRemoteByName(statusName)
+		if not isAlive() or not State.autoOfflineEarningsEnabled then
+			return
+		end
 		if not statusOk then
 			Timers.offlineEarningsNextAt = os.clock() + 15
 		elseif typeof(status) ~= "table" then
@@ -5520,6 +5564,9 @@ function Fn.runEventGamesStep()
 	elseif evId == "NocheBuena" or evId == "ParolParade" then
 		pcall(stepTargetThrow, evId, character, humanoid, root)
 	end
+	if Nav.active and Nav.owner == "EventGame" then
+		Timers.eventGameNextAt = math.min(Timers.eventGameNextAt, os.clock() + 0.25)
+	end
 	return true
 end
 
@@ -5535,27 +5582,38 @@ function Fn.installGameHooks()
 				local character = LocalPlayer.Character
 				local heldTool = character and character:FindFirstChildWhichIsA("Tool")
 				if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
-					Fn.enforceAllowedEquippedBalut(character)
-					task.wait(0.05)
-					if not isAlive() or not Fn.isThrowWorkActive() or Fn.hasInThrowOverride() then
-						return Mod.origWaitForPress(...)
-					end
-					heldTool = character and character:FindFirstChildWhichIsA("Tool")
-					if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
-						return Mod.origWaitForPress(...)
-					end
+					return false
 				end
+				local myGen = ThrowMeta.inputGen
 				Timers.lastThrowCdAt = os.clock()
 				if State.skipThrowEnabled then
 					task.wait()
 				else
 					task.wait(0.04)
 				end
+				if myGen ~= ThrowMeta.inputGen or not isAlive() or Fn.hasInThrowOverride() then
+					return false
+				end
+				if not Fn.isThrowWorkActive() then
+					return Mod.origWaitForPress(...)
+				end
 				return true
 			end
 			return Mod.origWaitForPress(...)
 		end) then
 			installedHooks.ThrowInput_WaitForPress = true
+		end
+	end
+	local stopInputFn = typeof(Mod.ThrowInput) == "table" and safeGetFn(Mod.ThrowInput, "Stop")
+	if stopInputFn and not installedHooks.ThrowInput_Stop then
+		if not Mod.origThrowInputStop then
+			Mod.origThrowInputStop = stopInputFn
+		end
+		if writeHookField(Mod.ThrowInput, "Stop", function(...)
+			ThrowMeta.inputGen += 1
+			return Mod.origThrowInputStop(...)
+		end) then
+			installedHooks.ThrowInput_Stop = true
 		end
 	end
 
@@ -5687,10 +5745,8 @@ function Fn.installGameHooks()
 
 	if not Fn.waitThrowCooldown then
 	Fn.waitThrowCooldown = function(requireCanAgain, canThrowAgain)
-		local cd = (typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)) or 3
-		if cd < 0 then
-			cd = 3
-		end
+		local rawCd = typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)
+		local cd = if isFiniteNumber(rawCd) and rawCd >= 0 then rawCd else 3
 		cd = cd + 0.3
 		local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0, tonumber(Timers.lastThrowStartAt) or 0)
 		local now = os.clock()
@@ -6424,6 +6480,8 @@ local function cleanup()
 	table.clear(SkipTrackSeenAt)
 	table.clear(ToolInfoCache)
 	table.clear(HookedChoiceButtons)
+	table.clear(HookedThrowGuis)
+	table.clear(HookedChoicesNodes)
 	table.clear(ActiveUlanDrops)
 	table.clear(UlanCatchTimes)
 	lastUlanDropKey = nil
@@ -6432,8 +6490,14 @@ local function cleanup()
 	Fn.clearNav()
 	Fn.applyThrowSkipDurations(false)
 
-	if typeof(Mod.ThrowInput) == "table" and Mod.origWaitForPress then
-		writeHookField(Mod.ThrowInput, "WaitForPress", Mod.origWaitForPress)
+	ThrowMeta.inputGen += 1
+	if typeof(Mod.ThrowInput) == "table" then
+		if Mod.origWaitForPress then
+			writeHookField(Mod.ThrowInput, "WaitForPress", Mod.origWaitForPress)
+		end
+		if Mod.origThrowInputStop then
+			writeHookField(Mod.ThrowInput, "Stop", Mod.origThrowInputStop)
+		end
 	end
 	if typeof(Mod.ThrowTimingBar) == "table" and Mod.origSectionAt then
 		writeHookField(Mod.ThrowTimingBar, "SectionAt", Mod.origSectionAt)
@@ -7013,73 +7077,73 @@ do
 	State.vendorLastNightState = Fn.isNightActive()
 	State.vendorLastRemaining = Fn.getVendorRemainingSeconds()
 
-	local heartbeatAccum = 0
-	trackConnection(RunService.Heartbeat, function(dt)
-		if not isAlive() then
-			return
-		end
-		heartbeatAccum += (dt or 0)
-		if heartbeatAccum < 0.08 then
-			return
-		end
-		heartbeatAccum = 0
-
-		if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
-			Fn.ensureThrowGuiHooked()
-		end
-		if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.autoEventGamesEnabled or State.vendorBusy then
-			Fn.skipEventCutscene()
-		end
-		if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
-			local nowClk = os.clock()
-			if nowClk - (ThrowMeta.lastAimPress or 0) >= 0.35 then
-				local okBound, boundInfo = pcall(function()
-					return ContextActionService:GetBoundActionInfo("ThrowFood")
-				end)
-				if okBound and typeof(boundInfo) == "table" and next(boundInfo) ~= nil then
-					local character = LocalPlayer.Character
-					local heldTool = character and character:FindFirstChildWhichIsA("Tool")
-					if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
-						Fn.enforceAllowedEquippedBalut(character)
-					else
-						local okSel, selObj = pcall(function()
-							if GuiService then
-								return GuiService.SelectedObject
-							end
-							return nil
+	local lastPollErrAt = 0
+	task.spawn(function()
+		while isAlive() do
+			local okPoll, errPoll = pcall(function()
+				if not (ThrowMeta.hookedThrowGui and ThrowMeta.hookedThrowGui.Parent and State.hookedThrowChoices and State.hookedThrowChoices.Parent) then
+					Fn.ensureThrowGuiHooked()
+				end
+				if State.skipThrowEnabled or Fn.isThrowWorkActive() or State.autoPresentEnabled or State.autoBalutRainEnabled or State.autoSantaWishEnabled or State.autoAguinaldoEnabled or State.autoEventGamesEnabled or State.vendorBusy then
+					Fn.skipEventCutscene()
+				end
+				if Fn.isThrowWorkActive() and not Fn.hasActivePriorityOverride() then
+					local nowClk = os.clock()
+					if nowClk - (ThrowMeta.lastAimPress or 0) >= 0.35 then
+						local okBound, boundInfo = pcall(function()
+							return ContextActionService:GetBoundActionInfo("ThrowFood")
 						end)
-						local okFocus, focusedBox = pcall(function()
-							if UserInputService then
-								return UserInputService:GetFocusedTextBox()
-							end
-							return nil
-						end)
-						if VirtualInputManager and okSel and selObj == nil and okFocus and focusedBox == nil then
-							ThrowMeta.lastAimPress = nowClk
-							pcall(function()
-								VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-								task.delay(0.02, function()
-									pcall(function()
-										VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-									end)
+						if okBound and typeof(boundInfo) == "table" and next(boundInfo) ~= nil then
+							local character = LocalPlayer.Character
+							local heldTool = character and character:FindFirstChildWhichIsA("Tool")
+							if heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool) then
+								Fn.abortAimStance()
+							else
+								local okSel, selObj = pcall(function()
+									if GuiService then
+										return GuiService.SelectedObject
+									end
+									return nil
 								end)
-							end)
+								local okFocus, focusedBox = pcall(function()
+									if UserInputService then
+										return UserInputService:GetFocusedTextBox()
+									end
+									return nil
+								end)
+								if VirtualInputManager and okSel and selObj == nil and okFocus and focusedBox == nil then
+									ThrowMeta.lastAimPress = nowClk
+									pcall(function()
+										VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+										task.delay(0.02, function()
+											pcall(function()
+												VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+											end)
+										end)
+									end)
+								end
+							end
 						end
 					end
 				end
+				if State.skipThrowEnabled then
+					Fn.accelerateActiveThrowTracks()
+					Fn.triggerThrowGuiAction(State.vendorBusy)
+					Fn.restoreIdleThrowCamera()
+				else
+					if Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy then
+						Fn.triggerThrowGuiAction(State.vendorBusy)
+					end
+					if State.sawThrowCamera then
+						Fn.restoreIdleThrowCamera()
+					end
+				end
+			end)
+			if not okPoll and (os.clock() - lastPollErrAt) >= 5 then
+				lastPollErrAt = os.clock()
+				warn(errPoll)
 			end
-		end
-		if State.skipThrowEnabled then
-			Fn.accelerateActiveThrowTracks()
-			Fn.triggerThrowGuiAction(State.vendorBusy)
-			Fn.restoreIdleThrowCamera()
-		else
-			if Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy then
-				Fn.triggerThrowGuiAction(State.vendorBusy)
-			end
-			if State.sawThrowCamera then
-				Fn.restoreIdleThrowCamera()
-			end
+			task.wait(0.08)
 		end
 	end)
 
@@ -7135,7 +7199,7 @@ do
 		Fn.clearNav()
 		Fn.bindCharacterWatchers(newChar)
 		task.wait(0.4)
-		if not isAlive() then
+		if not isAlive() or LocalPlayer.Character ~= newChar then
 			return
 		end
 		Timers.lastAgainAt = 0
@@ -7386,6 +7450,9 @@ task.spawn(function()
 					local padY = if math.abs(root.Position.Y - pad.Position.Y) <= 6 then root.Position.Y else (pad.Position.Y + pad.Size.Y * 0.5 + 2)
 					local padTarget = Vector3.new(pad.Position.X, padY, pad.Position.Z)
 
+					local padFlatDist = (Vector3.new(root.Position.X - pad.Position.X, 0, root.Position.Z - pad.Position.Z)).Magnitude
+					local padClear = math.max(pad.Size.X, pad.Size.Z) * 0.5 + 6
+
 					if not onPad then
 						Timers.onPadIdleSince = 0
 						if ThrowMeta.rearmPhase == "exiting" then
@@ -7401,12 +7468,20 @@ task.spawn(function()
 								Fn.stopWalk("Throw")
 								Fn.stopWalk("ThrowRearm")
 								isWalkingStep = true
+							elseif balutTool.Parent ~= character and padFlatDist <= padClear then
+								resetThrowRearmState()
+								Fn.stopWalk("Throw")
+								Fn.stopWalk("ThrowRearm")
 							else
 								resetThrowRearmState()
 								isWalkingStep = true
 								Fn.updateStatusReadout("Walking to Pad")
 								Fn.stepWalkTo(padTarget, 2.0, "Throw", 70)
 							end
+						elseif balutTool.Parent ~= character and padFlatDist <= padClear then
+							resetThrowRearmState()
+							Fn.stopWalk("Throw")
+							Fn.stopWalk("ThrowRearm")
 						else
 							resetThrowRearmState()
 							Fn.stopWalk("ThrowRearm")
@@ -7416,6 +7491,16 @@ task.spawn(function()
 						end
 					else
 						Fn.stopWalk("Throw")
+						if humanoid.Sit then
+							pcall(function()
+								humanoid.Sit = false
+							end)
+							if (now - ThrowMeta.lastSitJumpAt) >= 0.75 then
+								ThrowMeta.lastSitJumpAt = now
+								humanoid.Jump = true
+							end
+							Timers.onPadIdleSince = now
+						end
 						if ThrowMeta.rearmPhase == "pause" then
 							resetThrowRearmState()
 							Timers.onPadIdleSince = now
@@ -7424,9 +7509,11 @@ task.spawn(function()
 							Timers.onPadIdleSince = now
 						end
 						local rawMinInt = typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "MIN_THROW_INTERVAL")
-						local minThrowInterval = if typeof(rawMinInt) == "number" and rawMinInt > 0 then rawMinInt else 3
+						local minThrowInterval = if isFiniteNumber(rawMinInt) and rawMinInt > 0 then rawMinInt else 3
 						local rearmDelay = if State.skipThrowEnabled then 0.75 else 1.35
-						local canRearm = (now - Timers.onPadIdleSince) >= rearmDelay
+						local canRearm = balutTool.Parent == character
+							and not humanoid.Sit
+							and (now - Timers.onPadIdleSince) >= rearmDelay
 							and (now - Timers.lastAgainAt) >= rearmDelay
 							and (now - Timers.lastThrowActiveAt) >= rearmDelay
 							and (Timers.lastThrowStartAt == 0 or (now - Timers.lastThrowStartAt) >= minThrowInterval)
@@ -7470,7 +7557,7 @@ task.spawn(function()
 					ThrowMeta.nonIdleSince = nowClk
 				end
 				local rawMaxSeq = typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "MAX_SEQUENCE_TIME")
-				local maxSeqTime = if typeof(rawMaxSeq) == "number" and rawMaxSeq > 0 then math.max(15, rawMaxSeq) else 60
+				local maxSeqTime = if isFiniteNumber(rawMaxSeq) and rawMaxSeq > 0 then math.max(15, rawMaxSeq) else 60
 				if (nowClk - ThrowMeta.nonIdleSince) >= maxSeqTime then
 					Fn.forceRecoverStuckThrow(throwPhase)
 					Fn.updateStatusReadout("Recovered Stuck Throw")
@@ -7566,8 +7653,11 @@ task.spawn(function()
 							Timers.upgradeRoll = os.clock() + 4.0
 						end
 						task.wait(0.12)
+						if not isAlive() or Fn.hasActivePriorityOverride() then
+							continue
+						end
 					end
-					if not allowBuy then
+					if not allowBuy or not Fn.isBuyBalutsWorkActive() then
 						task.wait(0.25)
 						continue
 					end
@@ -7582,9 +7672,13 @@ task.spawn(function()
 						ok, rollResult = Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Roll", "RollFood"))
 					end
 
+					if not isAlive() or not Fn.isBuyBalutsWorkActive() or Fn.hasActivePriorityOverride() then
+						continue
+					end
+
 					if ok and typeof(rollResult) == "table" and typeof(rollResult.Results) == "table" then
 						local rawMaxSlots = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "MAX_SLOTS")
-						local maxSlots = math.max(if typeof(rawMaxSlots) == "number" and rawMaxSlots > 0 then math.floor(rawMaxSlots) else 6, #rollResult.Results)
+						local maxSlots = math.max(if isFiniteNumber(rawMaxSlots) and rawMaxSlots > 0 then math.floor(rawMaxSlots) else 6, #rollResult.Results)
 						local buyCandidates = {}
 						for slotIndex = 1, maxSlots do
 							local slotResult = rollResult.Results[slotIndex]
@@ -7638,7 +7732,7 @@ task.spawn(function()
 
 						local rawPause = typeof(Mod.FoodRollConfig) == "table" and safeGet(Mod.FoodRollConfig, "AUTO_ROLL_PAUSE")
 						local rollPause = if isFiniteNumber(rawPause) then rawPause else 0.75
-						task.wait(math.max(0.22, rollPause * 0.4))
+						task.wait(math.clamp(rollPause * 0.4, 0.22, 5.0))
 					else
 						task.wait(0.4)
 					end
@@ -7707,8 +7801,9 @@ task.spawn(function()
 				end
 
 				local rawCfgDist = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")
-				local cfgDist = if typeof(rawCfgDist) == "number" and rawCfgDist > 0 then rawCfgDist else 45
+				local cfgDist = if isFiniteNumber(rawCfgDist) and rawCfgDist > 0 then rawCfgDist else 45
 				local buyDist = if cfgDist > 4 then math.clamp(cfgDist - 8, 4, cfgDist) else math.max(1, cfgDist)
+				local maxBuyDist = if cfgDist > 1 then math.min(buyDist + 4, cfgDist - 1) else cfgDist
 				local flatDist = (Vector3.new(root.Position.X - vendorRoot.Position.X, 0, root.Position.Z - vendorRoot.Position.Z)).Magnitude
 				if flatDist > buyDist or math.abs(root.Position.Y - vendorRoot.Position.Y) > 8.0 then
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
@@ -7749,6 +7844,7 @@ task.spawn(function()
 							local unaffordableMatching = 0
 							local minUnaffordablePrice = math.huge
 							local boughtAny = false
+							local aborted = false
 
 							local function inspectEntry(k, entry)
 								local parsed = extractVendorEntryData(k, entry)
@@ -7789,6 +7885,7 @@ task.spawn(function()
 
 							for _, item in ipairs(candidates) do
 								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
+									aborted = true
 									break
 								end
 
@@ -7808,8 +7905,16 @@ task.spawn(function()
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
 									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
+										aborted = true
 										break
 									end
+									local stepRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+									local stepDist = if stepRoot and vendorRoot.Parent then (Vector3.new(stepRoot.Position.X - vendorRoot.Position.X, 0, stepRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
+									if not stepRoot or not vendorRoot.Parent or stepDist > maxBuyDist or math.abs(stepRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
+										unboughtMatchingRemaining += 1
+										break
+									end
+
 									local cashBefore = Fn.getCash()
 									if cashBefore < item.price then
 										unaffordableMatching += 1
@@ -7864,6 +7969,10 @@ task.spawn(function()
 							end
 
 							if State.vendorNightDone then
+								State.vendorBusy = false
+								Fn.stopWalk("NightVendor")
+							elseif aborted then
+								State.vendorRetryAfter = 0
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							elseif boughtAny then
