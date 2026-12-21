@@ -480,7 +480,7 @@ local function registerBalutRarity(name)
 	return false
 end
 
-local function resolveRarityLabel(raw)
+local function resolveRarityLabel(raw, allowRegister)
 	if typeof(raw) == "number" then
 		if not isFiniteNumber(raw) then
 			return nil
@@ -501,6 +501,9 @@ local function resolveRarityLabel(raw)
 	local low = string.lower(trimmed)
 	if Data.BALUT_RARITY_BY_LOWER[low] then
 		return Data.BALUT_RARITY_BY_LOWER[low]
+	end
+	if allowRegister == false then
+		return nil
 	end
 	registerBalutRarity(trimmed)
 	return Data.BALUT_RARITY_BY_LOWER[low] or trimmed
@@ -1342,7 +1345,7 @@ function Fn.isAfkThrowWindowOpen(now)
 end
 
 function Fn.shouldUseNightBestBalut()
-	return Fn.isNightActive() and (State.nightUseBestBalut == true or State.autoThrowWhenNightEnabled == true)
+	return Fn.isNightActive() and State.nightUseBestBalut == true
 end
 
 function Fn.updateStatusReadout(actionOverride)
@@ -2706,7 +2709,7 @@ function Fn.getBalutToolInfo(tool)
 			for attrKey, attrVal in pairs(attrs) do
 				local kl = string.lower(tostring(attrKey))
 				if kl:find("rarity") or kl:find("tier") or (kl:find("grade") and not kl:find("upgrade")) then
-					local resolved = resolveRarityLabel(attrVal)
+					local resolved = resolveRarityLabel(attrVal, false)
 					if resolved then
 						rarity = resolved
 						break
@@ -2724,7 +2727,7 @@ function Fn.getBalutToolInfo(tool)
 			if child:IsA("StringValue") then
 				local cl = string.lower(child.Name)
 				if cl:find("rarity") or cl:find("tier") or (cl:find("grade") and not cl:find("upgrade")) or Data.BALUT_RARITY_BY_LOWER[string.lower(child.Value)] then
-					local resolved = resolveRarityLabel(child.Value)
+					local resolved = resolveRarityLabel(child.Value, false)
 					if resolved then
 						rarity = resolved
 						break
@@ -6221,11 +6224,11 @@ local function syncGameData()
 		local rollName = Fn.getRemoteName("Food", "Roll", "RollFood")
 		local buyName = Fn.getRemoteName("Food", "Buy", "BuyRolledFood")
 		local upgradeName = Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll")
-		Mod.RequestX2 = Mod.RequestX2 or NetFolder:FindFirstChild("RE/" .. x2Name) or NetFolder:FindFirstChild(x2Name)
-		Mod.StopTraining = Mod.StopTraining or NetFolder:FindFirstChild("RE/" .. stopName) or NetFolder:FindFirstChild(stopName)
-		Mod.RollFood = Mod.RollFood or NetFolder:FindFirstChild("RF/" .. rollName) or NetFolder:FindFirstChild(rollName)
-		Mod.BuyRolledFood = Mod.BuyRolledFood or NetFolder:FindFirstChild("RF/" .. buyName) or NetFolder:FindFirstChild(buyName)
-		Mod.UpgradeFoodRoll = Mod.UpgradeFoodRoll or NetFolder:FindFirstChild("RF/" .. upgradeName) or NetFolder:FindFirstChild(upgradeName)
+		Mod.RequestX2 = NetFolder:FindFirstChild("RE/" .. x2Name) or NetFolder:FindFirstChild(x2Name) or Mod.RequestX2
+		Mod.StopTraining = NetFolder:FindFirstChild("RE/" .. stopName) or NetFolder:FindFirstChild(stopName) or Mod.StopTraining
+		Mod.RollFood = NetFolder:FindFirstChild("RF/" .. rollName) or NetFolder:FindFirstChild(rollName) or Mod.RollFood
+		Mod.BuyRolledFood = NetFolder:FindFirstChild("RF/" .. buyName) or NetFolder:FindFirstChild(buyName) or Mod.BuyRolledFood
+		Mod.UpgradeFoodRoll = NetFolder:FindFirstChild("RF/" .. upgradeName) or NetFolder:FindFirstChild(upgradeName) or Mod.UpgradeFoodRoll
 
 		for _, child in ipairs(configsFolder:GetDescendants()) do
 			if child:IsA("ModuleScript") then
@@ -7908,13 +7911,6 @@ task.spawn(function()
 										aborted = true
 										break
 									end
-									local stepRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-									local stepDist = if stepRoot and vendorRoot.Parent then (Vector3.new(stepRoot.Position.X - vendorRoot.Position.X, 0, stepRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
-									if not stepRoot or not vendorRoot.Parent or stepDist > maxBuyDist or math.abs(stepRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
-										unboughtMatchingRemaining += 1
-										break
-									end
-
 									local stepRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 									local stepDist = if stepRoot and vendorRoot.Parent then (Vector3.new(stepRoot.Position.X - vendorRoot.Position.X, 0, stepRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
 									if not stepRoot or not vendorRoot.Parent or stepDist > maxBuyDist or math.abs(stepRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
