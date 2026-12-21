@@ -7915,6 +7915,13 @@ task.spawn(function()
 										break
 									end
 
+									local stepRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+									local stepDist = if stepRoot and vendorRoot.Parent then (Vector3.new(stepRoot.Position.X - vendorRoot.Position.X, 0, stepRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
+									if not stepRoot or not vendorRoot.Parent or stepDist > maxBuyDist or math.abs(stepRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
+										unboughtMatchingRemaining += 1
+										break
+									end
+
 									local cashBefore = Fn.getCash()
 									if cashBefore < item.price then
 										unaffordableMatching += 1
