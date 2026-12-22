@@ -2742,8 +2742,7 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 
 	local btn = if node:IsA("GuiButton") then node else (node:FindFirstChild("Button") or node:FindFirstChildWhichIsA("GuiButton", true))
 	if btn and btn:IsA("GuiButton") then
-		fireGuiButton(btn, State.revealClickAlt)
-		State.revealClickAlt = not State.revealClickAlt
+		fireGuiButton(btn, false)
 	end
 end
 
@@ -5113,13 +5112,6 @@ function Fn.runAguinaldoStep()
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not (character and humanoid and root and humanoid.Health > 0) then
-		if State.eventGamesBusy then
-			State.eventGamesBusy = false
-			Fn.stopWalk("EventGame")
-			if string.sub(State.currentAction, 1, 7) == "Event: " then
-				Fn.updateStatusReadout("Idle")
-			end
-		end
 		return false
 	end
 	local aguinaldoCfg = typeof(Mod.PaskoConfig) == "table" and safeGet(Mod.PaskoConfig, "AGUINALDO")
@@ -6088,7 +6080,7 @@ function Fn.installGameHooks()
 				local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
 				local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
 				local foodAllowed = heldAllowed and Fn.isFoodNameAllowed(ThrowMeta.lastRevealFoodName, heldTool)
-				if not (work and not prio and afkOk and hasTool and foodAllowed and (not requireCanAgain or canThrowAgain ~= false)) then
+				if not (work and not prio and afkOk and hasTool and foodAllowed and (not requireCanAgain or canThrowAgain == true)) then
 					return false
 				end
 				if t >= deadline then
@@ -6144,7 +6136,7 @@ function Fn.installGameHooks()
 						local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
 						local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
 						local foodAllowed = heldAllowed and Fn.isFoodNameAllowed(ThrowMeta.lastRevealFoodName, heldTool)
-						if work and not prio and afkOk and canThrowAgain ~= false and hasTool and foodAllowed then
+						if work and not prio and afkOk and canThrowAgain == true and hasTool and foodAllowed then
 							if Fn.waitThrowCooldown(true, canThrowAgain, myRevealGen) then
 								local stamp = os.clock()
 								Timers.lastAgainAt = stamp
@@ -6664,6 +6656,7 @@ local function syncGameData()
 		local priorityTargets = {
 			{ key = "RemoteConfig", name = "RemoteConfig" },
 			{ key = "FoodConfig", name = "FoodConfig" },
+			{ key = "ThrowConfig", name = "ThrowConfig" },
 			{ key = "FoodRollConfig", name = "FoodRollConfig" },
 			{ key = "NightMarketConfig", name = "NightMarketConfig" },
 			{ key = "InventoryConfig", name = "InventoryConfig" },
