@@ -27,7 +27,6 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ContextActionService = game:GetService("ContextActionService")
 local VirtualUser = game:GetService("VirtualUser")
 local PathfindingService = game:GetService("PathfindingService")
-local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local okGuiSvc, GuiService = pcall(function()
 	return game:GetService("GuiService")
@@ -861,11 +860,13 @@ local ThrowMeta = {
 	lastAimPress = 0,
 	inputGen = 0,
 	lastSitJumpAt = 0,
+	revealGen = 0,
+	lastRevealFoodName = nil,
+	skippedHatchModel = nil,
 }
 
 local HookedChoiceButtons = setmetatable({}, { __mode = "k" })
 local HookedThrowGuis = setmetatable({}, { __mode = "k" })
-local HookedRevealNodes = setmetatable({}, { __mode = "k" })
 local HookedChoicesNodes = setmetatable({}, { __mode = "k" })
 local ToolInfoCache = setmetatable({}, { __mode = "k" })
 local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
@@ -944,6 +945,17 @@ local function resetThrowMetaIfRespawned()
 		ThrowMeta.revealAgainTries = 0
 		ThrowMeta.savedFov = nil
 		ThrowMeta.nonIdleSince = 0
+		ThrowMeta.revealGen += 1
+		ThrowMeta.lastRevealFoodName = nil
+		if typeof(ThrowMeta.skippedHatchModel) == "Instance" then
+			local staleModel = ThrowMeta.skippedHatchModel
+			pcall(function()
+				if staleModel.Parent then
+					staleModel:Destroy()
+				end
+			end)
+		end
+		ThrowMeta.skippedHatchModel = nil
 		resetThrowRearmState()
 	end
 end
@@ -997,8 +1009,23 @@ function Fn.forceRecoverStuckThrow(phase)
 	end
 	ThrowMeta.nonIdleSince = 0
 	ThrowMeta.lastPhase = "Idle"
+	ThrowMeta.revealShownAt = 0
+	ThrowMeta.revealAgainTries = 0
+	ThrowMeta.revealGen += 1
+	ThrowMeta.lastRevealFoodName = nil
+	if typeof(ThrowMeta.skippedHatchModel) == "Instance" then
+		local staleModel = ThrowMeta.skippedHatchModel
+		pcall(function()
+			if staleModel.Parent then
+				staleModel:Destroy()
+			end
+		end)
+	end
+	ThrowMeta.skippedHatchModel = nil
 	Timers.lastThrowStartAt = 0
 	State.sawThrowCamera = false
+	Fn.stopWalk("Throw")
+	Fn.stopWalk("ThrowRearm")
 	resetThrowRearmState()
 end
 
@@ -1197,7 +1224,7 @@ function Fn.ensureThrowGuiHooked()
 				end
 			end)
 			trackConnection(throwGui.ChildAdded, function(child)
-				if isAlive() and child.Name == "Choices" then
+				if isAlive() and (child.Name == "Choices" or child.Name == "Reveal") then
 					task.defer(function()
 						if isAlive() then
 							Fn.ensureThrowGuiHooked()
@@ -2307,7 +2334,7 @@ function Fn.lookupFoodInfo(foodName)
 				end
 			end
 		end
-		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find" }) do
+		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find", "Resolve" }) do
 			local getFn = safeGet(Mod.FoodConfig, fnName)
 			if typeof(getFn) == "function" then
 				for _, candidate in ipairs(candidates) do
@@ -2631,11 +2658,13 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 	local curChar = LocalPlayer.Character
 	local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
 	local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
+	local lastFoodAllowed = ThrowMeta.lastRevealFoodName == nil or Fn.isFoodNameAllowed(ThrowMeta.lastRevealFoodName, heldTool)
 	local canChainAgain = (not forceGoBack)
 		and Fn.isThrowWorkActive()
 		and not Fn.hasInThrowOverride()
 		and Fn.isAfkThrowWindowOpen(now)
 		and heldAllowed
+		and lastFoodAllowed
 		and (Fn.pickBestBalutTool() ~= nil)
 
 	local maxWait = if State.skipThrowEnabled then 3.0 else 4.0
@@ -2671,6 +2700,7 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 	else
 		ThrowMeta.revealShownAt = 0
 		ThrowMeta.revealAgainTries = 0
+		ThrowMeta.lastRevealFoodName = nil
 	end
 
 	local btn = if node:IsA("GuiButton") then node else (node:FindFirstChild("Button") or node:FindFirstChildWhichIsA("GuiButton", true))
@@ -5697,7 +5727,6 @@ function Fn.runEventGamesStep()
 	return true
 end
 
-local installedHooks = {}
 function Fn.installGameHooks()
 	local waitForPressFn = typeof(Mod.ThrowInput) == "table" and safeGetFn(Mod.ThrowInput, "WaitForPress")
 	if waitForPressFn and not installedHooks.ThrowInput_WaitForPress then
@@ -5875,37 +5904,75 @@ function Fn.installGameHooks()
 		end
 	end
 
-	if not Fn.waitThrowCooldown then
-	Fn.waitThrowCooldown = function(requireCanAgain, canThrowAgain)
-		local rawCd = typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)
-		local cd = if isFiniteNumber(rawCd) and rawCd >= 0 then rawCd else 3
-		cd = cd + 0.3
-		local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0, tonumber(Timers.lastThrowStartAt) or 0)
-		local now = os.clock()
-		if lastStamp <= 0 or (now - lastStamp) > 15 then
-			lastStamp = now
-			Timers.lastThrowCdAt = now
+	local function isThrowStatePhase(targetPhase)
+		if typeof(Mod.ThrowState) ~= "table" then
+			return true
 		end
-		local deadline = lastStamp + cd
-		while isAlive() do
-			local t = os.clock()
-			local work = Fn.isThrowWorkActive()
-			local prio = Fn.hasInThrowOverride()
-			local afkOk = Fn.isAfkThrowWindowOpen(t)
-			local hasTool = Fn.pickBestBalutTool() ~= nil
-			if not (work and not prio and afkOk and hasTool and (not requireCanAgain or canThrowAgain ~= false)) then
-				return false
+		local isFn = safeGetFn(Mod.ThrowState, "Is")
+		if isFn then
+			local ok, matched = pcall(isFn, targetPhase)
+			if ok and typeof(matched) == "boolean" then
+				return matched
 			end
-			if t >= deadline then
-				return true
-			end
-			task.wait(math.min(0.1, deadline - t))
 		end
-		return false
+		local p = safeGet(Mod.ThrowState, "Phase")
+		if typeof(p) == "string" and p ~= "" then
+			return p == targetPhase
+		end
+		return true
 	end
+
+	if not Fn.waitThrowCooldown then
+		Fn.waitThrowCooldown = function(requireCanAgain, canThrowAgain, expectedRevealGen)
+			local rawCd = typeof(Mod) == "table" and typeof(Mod.ThrowConfig) == "table" and tonumber(Mod.ThrowConfig.MIN_THROW_INTERVAL)
+			local cd = if isFiniteNumber(rawCd) and rawCd >= 0 then rawCd else 3
+			cd = cd + 0.3
+			local lastStamp = math.max(tonumber(Timers.lastThrowCdAt) or 0, tonumber(Timers.lastAgainAt) or 0, tonumber(Timers.lastThrowStartAt) or 0)
+			local now = os.clock()
+			if lastStamp <= 0 or (now - lastStamp) > 15 then
+				lastStamp = now
+				Timers.lastThrowCdAt = now
+			end
+			local deadline = lastStamp + cd
+			while isAlive() do
+				if expectedRevealGen ~= nil and (ThrowMeta.revealGen ~= expectedRevealGen or not isThrowStatePhase("Reveal")) then
+					return false
+				end
+				local t = os.clock()
+				local work = Fn.isThrowWorkActive()
+				local prio = Fn.hasInThrowOverride()
+				local afkOk = Fn.isAfkThrowWindowOpen(t)
+				local hasTool = Fn.pickBestBalutTool() ~= nil
+				if not (work and not prio and afkOk and hasTool and (not requireCanAgain or canThrowAgain ~= false)) then
+					return false
+				end
+				if t >= deadline then
+					return true
+				end
+				task.wait(math.min(0.1, deadline - t))
+			end
+			return false
+		end
 	end
 
 	if typeof(Mod.ThrowRevealChoices) == "table" then
+		if not installedHooks.ThrowRevealChoices_Hide then
+			local revealHideFn = safeGetFn(Mod.ThrowRevealChoices, "Hide")
+			if revealHideFn then
+				if not Mod.origRevealHide then
+					Mod.origRevealHide = revealHideFn
+				end
+				if writeHookField(Mod.ThrowRevealChoices, "Hide", function(...)
+					ThrowMeta.revealGen += 1
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					ThrowMeta.lastRevealFoodName = nil
+					return Mod.origRevealHide(...)
+				end) then
+					installedHooks.ThrowRevealChoices_Hide = true
+				end
+			end
+		end
 		if not installedHooks.ThrowRevealChoices_Wait then
 			local revealWaitFn = safeGetFn(Mod.ThrowRevealChoices, "Wait")
 			if revealWaitFn then
@@ -5914,10 +5981,14 @@ function Fn.installGameHooks()
 				end
 				if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
 					if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+						local myRevealGen = ThrowMeta.revealGen
 						if not State.skipThrowEnabled then
 							task.wait(0.08)
 						else
 							task.wait()
+						end
+						if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+							return nil
 						end
 						local work = Fn.isThrowWorkActive()
 						local prio = Fn.hasInThrowOverride()
@@ -5925,9 +5996,10 @@ function Fn.installGameHooks()
 						local hasTool = Fn.pickBestBalutTool() ~= nil
 						local curChar = LocalPlayer.Character
 						local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
-						local foodAllowed = Fn.isFoodNameAllowed(nil, heldTool)
+						local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
+						local foodAllowed = heldAllowed and Fn.isFoodNameAllowed(ThrowMeta.lastRevealFoodName, heldTool)
 						if work and not prio and afkOk and canThrowAgain ~= false and hasTool and foodAllowed then
-							if Fn.waitThrowCooldown(true, canThrowAgain) then
+							if Fn.waitThrowCooldown(true, canThrowAgain, myRevealGen) then
 								local stamp = os.clock()
 								Timers.lastAgainAt = stamp
 								Timers.lastThrowCdAt = stamp
@@ -5936,10 +6008,14 @@ function Fn.installGameHooks()
 								ThrowMeta.revealAgainTries = 0
 								return "again"
 							end
+							if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+								return nil
+							end
 						end
 						if State.autoGoBackEnabled or work or State.vendorBusy then
 							ThrowMeta.revealShownAt = 0
 							ThrowMeta.revealAgainTries = 0
+							ThrowMeta.lastRevealFoodName = nil
 							return "back"
 						end
 					end
@@ -5959,6 +6035,10 @@ function Fn.installGameHooks()
 					if isAlive() and Fn.isThrowWorkActive() and not Fn.hasInThrowOverride() and Fn.isAfkThrowWindowOpen(os.clock()) then
 						local bestTool, bestInfo = Fn.pickBestBalutTool()
 						if bestTool and bestInfo then
+							local attrFood = bestTool:GetAttribute("FoodName")
+							if typeof(attrFood) == "string" and attrFood ~= "" then
+								return attrFood
+							end
 							return bestInfo.name
 						end
 						return nil
@@ -6015,24 +6095,6 @@ function Fn.installGameHooks()
 	end
 
 	if typeof(Mod.ThrowRevealController) == "table" then
-		local function isThrowStatePhase(targetPhase)
-			if typeof(Mod.ThrowState) ~= "table" then
-				return true
-			end
-			local isFn = safeGetFn(Mod.ThrowState, "Is")
-			if isFn then
-				local ok, matched = pcall(isFn, targetPhase)
-				if ok and typeof(matched) == "boolean" then
-					return matched
-				end
-			end
-			local p = safeGet(Mod.ThrowState, "Phase")
-			if typeof(p) == "string" and p ~= "" then
-				return p == targetPhase
-			end
-			return true
-		end
-
 		local function hideRevealSafe()
 			local hideFn = safeGetFn(Mod.ThrowRevealController, "Hide")
 			if hideFn then
@@ -6041,8 +6103,10 @@ function Fn.installGameHooks()
 		end
 
 		local function resolveSkipRevealChoice(foodName)
+			ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+			local myRevealGen = ThrowMeta.revealGen
 			task.wait(0.05)
-			if not isThrowStatePhase("Reveal") then
+			if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
 				return nil
 			end
 			local work = Fn.isThrowWorkActive()
@@ -6051,9 +6115,10 @@ function Fn.installGameHooks()
 			local hasTool = Fn.pickBestBalutTool() ~= nil
 			local curChar = LocalPlayer.Character
 			local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
-			local foodAllowed = Fn.isFoodNameAllowed(foodName, heldTool)
+			local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
+			local foodAllowed = heldAllowed and Fn.isFoodNameAllowed(foodName, heldTool)
 			if isAlive() and work and not prio and afkOk and hasTool and foodAllowed then
-				if Fn.waitThrowCooldown(false, true) then
+				if Fn.waitThrowCooldown(false, true, myRevealGen) then
 					local stamp = os.clock()
 					Timers.lastAgainAt = stamp
 					Timers.lastThrowCdAt = stamp
@@ -6062,9 +6127,13 @@ function Fn.installGameHooks()
 					ThrowMeta.revealAgainTries = 0
 					return "again"
 				end
+				if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+					return nil
+				end
 			end
 			ThrowMeta.revealShownAt = 0
 			ThrowMeta.revealAgainTries = 0
+			ThrowMeta.lastRevealFoodName = nil
 			return "back"
 		end
 
@@ -6074,7 +6143,11 @@ function Fn.installGameHooks()
 				Mod.origRevealPlayTree = playTreeFn
 			end
 			if writeHookField(Mod.ThrowRevealController, "PlayTree", function(result, model, foodName)
-				if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+				local matchesSkippedHatch = ThrowMeta.skippedHatchModel ~= nil and model == ThrowMeta.skippedHatchModel
+				if isAlive() and (State.skipThrowEnabled or matchesSkippedHatch) and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+					if matchesSkippedHatch then
+						ThrowMeta.skippedHatchModel = nil
+					end
 					if not model or not isThrowStatePhase("Reveal") then
 						return nil
 					end
@@ -6088,9 +6161,22 @@ function Fn.installGameHooks()
 					hideRevealSafe()
 					return resolveSkipRevealChoice(foodName)
 				end
+				if matchesSkippedHatch then
+					ThrowMeta.skippedHatchModel = nil
+					if typeof(model) == "Instance" then
+						pcall(function()
+							if model.Parent then
+								model:Destroy()
+							end
+						end)
+					end
+					hideRevealSafe()
+					return nil
+				end
 				if typeof(model) ~= "Instance" then
 					return nil
 				end
+				ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
 				return Mod.origRevealPlayTree(result, model, foodName)
 			end) then
 				installedHooks.ThrowRevealController_PlayTree = true
@@ -6113,6 +6199,7 @@ function Fn.installGameHooks()
 					hideRevealSafe()
 					return resolveSkipRevealChoice(foodName)
 				end
+				ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
 				return Mod.origRevealPlay(result, targetPos, cframe, pos, foodName)
 			end) then
 				installedHooks.ThrowRevealController_Play = true
@@ -6126,7 +6213,7 @@ function Fn.installGameHooks()
 			Mod.origBalutHatchPlay = hatchPlayFn
 		end
 		if writeHookField(Mod.BalutHatch, "Play", function(...)
-			if isAlive() and State.skipThrowEnabled then
+			if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
 				if typeof(Mod.ThrowState) == "table" then
 					writeHookField(Mod.ThrowState, "Phase", "Reveal")
 				end
@@ -6135,12 +6222,11 @@ function Fn.installGameHooks()
 					pcall(stopFn)
 				end
 				local foodModel = select(2, ...)
-				if installedHooks.ThrowRevealController_PlayTree then
-					if foodModel ~= nil then
-						return foodModel
-					end
-					return true
+				if installedHooks.ThrowRevealController_PlayTree and typeof(foodModel) == "Instance" then
+					ThrowMeta.skippedHatchModel = foodModel
+					return foodModel
 				end
+				ThrowMeta.skippedHatchModel = nil
 				if typeof(foodModel) == "Instance" then
 					pcall(function()
 						if foodModel.Parent then
@@ -6620,6 +6706,17 @@ local function cleanup()
 	resetThrowRearmState()
 	ThrowMeta.hookedThrowGui = nil
 	State.hookedThrowChoices = nil
+	ThrowMeta.revealGen += 1
+	ThrowMeta.lastRevealFoodName = nil
+	if typeof(ThrowMeta.skippedHatchModel) == "Instance" then
+		local staleModel = ThrowMeta.skippedHatchModel
+		pcall(function()
+			if staleModel.Parent then
+				staleModel:Destroy()
+			end
+		end)
+	end
+	ThrowMeta.skippedHatchModel = nil
 
 	table.clear(SkipTrackSeenAt)
 	table.clear(ToolInfoCache)
@@ -6647,6 +6744,9 @@ local function cleanup()
 		writeHookField(Mod.ThrowTimingBar, "SectionAt", Mod.origSectionAt)
 	end
 	if typeof(Mod.ThrowRevealChoices) == "table" then
+		if Mod.origRevealHide then
+			writeHookField(Mod.ThrowRevealChoices, "Hide", Mod.origRevealHide)
+		end
 		if Mod.origRevealWait then
 			writeHookField(Mod.ThrowRevealChoices, "Wait", Mod.origRevealWait)
 		end
