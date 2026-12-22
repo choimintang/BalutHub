@@ -865,9 +865,11 @@ local ThrowMeta = {
 
 local HookedChoiceButtons = setmetatable({}, { __mode = "k" })
 local HookedThrowGuis = setmetatable({}, { __mode = "k" })
+local HookedRevealNodes = setmetatable({}, { __mode = "k" })
 local HookedChoicesNodes = setmetatable({}, { __mode = "k" })
 local ToolInfoCache = setmetatable({}, { __mode = "k" })
 local SkipTrackSeenAt = setmetatable({}, { __mode = "k" })
+local installedHooks = {}
 
 local THROW_KNOWN_PHASES = {
 	"Aiming",
@@ -1064,13 +1066,17 @@ local function getThrowGuiAndChoices()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	local throwGui = playerGui and playerGui:FindFirstChild("ThrowGui")
 	if not (throwGui and throwGui:IsA("ScreenGui")) then
-		return nil, nil
+		return nil, nil, nil
 	end
-	local choices = throwGui:FindFirstChild("Choices")
+	local reveal = throwGui:FindFirstChild("Reveal")
+	if not (reveal and reveal:IsA("GuiObject")) then
+		reveal = nil
+	end
+	local choices = (reveal and reveal:FindFirstChild("Choices")) or throwGui:FindFirstChild("Choices")
 	if not (choices and choices:IsA("GuiObject")) then
-		return throwGui, nil
+		return throwGui, nil, reveal
 	end
-	return throwGui, choices
+	return throwGui, choices, reveal
 end
 
 local function hookChoiceNode(node)
@@ -1540,6 +1546,9 @@ local Nav = {
 	lastJumpAt = 0,
 	lastRecomputeAt = 0,
 	avoidSide = 0,
+	stallCount = 0,
+	stallNudgePos = nil,
+	stallNudgeUntil = 0,
 	navGen = 0,
 }
 
@@ -1559,6 +1568,9 @@ function Fn.clearNav()
 	Nav.lastProgressAt = 0
 	Nav.lastRecomputeAt = 0
 	Nav.avoidSide = 0
+	Nav.stallCount = 0
+	Nav.stallNudgePos = nil
+	Nav.stallNudgeUntil = 0
 end
 
 function Fn.stopWalk(owner)
@@ -1763,6 +1775,9 @@ task.spawn(function()
 				if movedHoriz >= 1.25 then
 					Nav.lastProgressPos = root.Position
 					Nav.lastProgressAt = now
+					Nav.stallCount = 0
+					Nav.stallNudgePos = nil
+					Nav.stallNudgeUntil = 0
 				else
 					local stalledFor = now - Nav.lastProgressAt
 					if stalledFor >= 0.85 and now - Nav.lastJumpAt >= 0.85 then
@@ -1770,14 +1785,26 @@ task.spawn(function()
 						humanoid.Jump = true
 					end
 					if stalledFor >= 1.4 and not Nav.computing and (now - Nav.lastRecomputeAt >= 1.15) then
+						Nav.stallCount = math.min((Nav.stallCount or 0) + 1, 6)
 						Nav.lastProgressAt = now
+						if Nav.stallCount >= 2 then
+							local flatToGoal = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+							if flatToGoal.Magnitude > 1.0 then
+								local dir = flatToGoal.Unit
+								local side = if (Nav.stallCount % 2 == 0) then 1 else -1
+								Nav.stallNudgePos = Vector3.new(root.Position.X - dir.Z * side * 5.0, root.Position.Y, root.Position.Z + dir.X * side * 5.0)
+								Nav.stallNudgeUntil = now + 0.45
+							end
+						end
 						dispatchAsyncPath(Nav.navGen, root.Position, goal)
 					end
 				end
 			end
 
 			local desiredMovePos = nil
-			if distToGoal <= 9.5 and hasClearLineOfSight(character, root.Position, goal) then
+			if Nav.stallNudgePos and now < Nav.stallNudgeUntil then
+				desiredMovePos = Nav.stallNudgePos
+			elseif distToGoal <= 9.5 and hasClearLineOfSight(character, root.Position, goal) then
 				desiredMovePos = goal
 			elseif #Nav.waypoints > 0 and Nav.index <= #Nav.waypoints then
 				while Nav.index < #Nav.waypoints do
@@ -1897,6 +1924,9 @@ function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 		Nav.lastProgressPos = root.Position
 		Nav.lastProgressAt = now
 		Nav.avoidSide = 0
+		Nav.stallCount = 0
+		Nav.stallNudgePos = nil
+		Nav.stallNudgeUntil = 0
 
 		if flatDist > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos) then
 			dispatchAsyncPath(Nav.navGen, root.Position, targetPos)
@@ -2246,19 +2276,28 @@ function Fn.lookupFoodInfo(foodName)
 	local low = string.lower(foodName)
 	local lowNorm = string.lower(norm)
 
+	local function cacheLookupEntry(targetKey, entry)
+		local r = resolveRarityLabel(safeGet(entry, "Rarity") or safeGet(entry, "Tier") or safeGet(entry, "FoodRarity") or safeGet(entry, "Grade"))
+		if r then
+			local rank = Fn.getBalutRarityRank(r)
+			local fpower = safeGet(entry, "AttractionPower") or safeGet(entry, "Power")
+			local fodds = safeGet(entry, "Odds") or safeGet(entry, "Chance")
+			local powerNum = if isFiniteNumber(fpower) then fpower else 0
+			local oddsNum = if isFiniteNumber(fodds) then math.clamp(fodds, 0, 999999) else 0
+			local score = (rank * 1000000000) + (powerNum * 1000000) + oddsNum
+			recordFoodMetadata(targetKey, r, score, safeGet(entry, "Price"), true)
+		end
+	end
+
 	if typeof(Mod.FoodConfig) == "table" then
-		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find" }) do
+		for _, fnName in ipairs({ "Resolve", "Get", "GetFood", "GetItem", "Find" }) do
 			local getFn = safeGet(Mod.FoodConfig, fnName)
 			if typeof(getFn) == "function" then
 				for _, candidate in ipairs({ foodName, norm }) do
 					if candidate ~= "" then
 						local ok, food = pcall(getFn, candidate)
 						if ok and typeof(food) == "table" and not isSignalLike(food) then
-							local r = resolveRarityLabel(safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity") or safeGet(food, "Grade"))
-							if r then
-								local rank = Fn.getBalutRarityRank(r)
-								recordFoodMetadata(candidate, r, rank * 100000000, safeGet(food, "Price"), true)
-							end
+							cacheLookupEntry(candidate, food)
 							return food
 						end
 					end
@@ -2270,22 +2309,14 @@ function Fn.lookupFoodInfo(foodName)
 		if typeof(foods) == "table" and not isSignalLike(foods) then
 			local direct = safeGet(foods, foodName) or (norm ~= "" and safeGet(foods, norm))
 			if typeof(direct) == "table" and not isSignalLike(direct) then
-				local r = resolveRarityLabel(safeGet(direct, "Rarity") or safeGet(direct, "Tier") or safeGet(direct, "FoodRarity") or safeGet(direct, "Grade"))
-				if r then
-					local rank = Fn.getBalutRarityRank(r)
-					recordFoodMetadata(foodName, r, rank * 100000000, safeGet(direct, "Price"), true)
-				end
+				cacheLookupEntry(foodName, direct)
 				return direct
 			end
 			for k, v in pairs(foods) do
 				if typeof(v) == "table" and not isSignalLike(v) then
 					local vName = safeGet(v, "Name") or safeGet(v, "DisplayName") or safeGet(v, "Title") or (typeof(k) == "string" and k or nil)
 					if typeof(vName) == "string" and (string.lower(vName) == low or (lowNorm ~= "" and string.lower(normalizeFoodKey(vName)) == lowNorm)) then
-						local r = resolveRarityLabel(safeGet(v, "Rarity") or safeGet(v, "Tier") or safeGet(v, "FoodRarity") or safeGet(v, "Grade"))
-						if r then
-							local rank = Fn.getBalutRarityRank(r)
-							recordFoodMetadata(foodName, r, rank * 100000000, safeGet(v, "Price"), true)
-						end
+						cacheLookupEntry(foodName, v)
 						return v
 					end
 				end
@@ -2580,10 +2611,14 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 		return
 	end
 
+	local curChar = LocalPlayer.Character
+	local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
+	local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
 	local canChainAgain = (not forceGoBack)
 		and Fn.isThrowWorkActive()
 		and not Fn.hasInThrowOverride()
 		and Fn.isAfkThrowWindowOpen(now)
+		and heldAllowed
 		and (Fn.pickBestBalutTool() ~= nil)
 
 	local maxWait = if State.skipThrowEnabled then 3.0 else 4.0
@@ -2769,13 +2804,13 @@ function Fn.getBalutToolInfo(tool)
 	if rarity then
 		local rRank = Fn.getBalutRarityRank(rarity)
 		if Data.foodRarityMapLower[lowName] == nil then
-			recordFoodMetadata(foodName, rarity, rRank * 100000000, nil, true)
+			recordFoodMetadata(foodName, rarity, rRank * 1000000000, nil, true)
 		end
 		local score = Data.foodScoreMap[foodName]
 			or Data.foodScoreMapLower[lowName]
 			or (normName ~= "" and Data.foodScoreMap[normName])
 			or (lowNorm ~= "" and Data.foodScoreMapLower[lowNorm])
-			or (rRank * 100000000)
+			or (rRank * 1000000000)
 
 		resultInfo = {
 			tool = tool,
@@ -2818,6 +2853,28 @@ function Fn.isBalutToolAllowed(tool)
 		if info.rank > maxRank then
 			return false
 		end
+	end
+	return true
+end
+
+function Fn.isFoodNameAllowed(foodName, heldTool)
+	if Fn.shouldUseNightBestBalut() then
+		return true
+	end
+	local maxRank = Fn.getBalutRarityRank(State.dayMaxRarity)
+	if typeof(foodName) == "string" and foodName ~= "" then
+		local info = Fn.lookupFoodInfo(foodName)
+		if typeof(info) ~= "table" then
+			return false
+		end
+		local rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
+		if not rarity then
+			return false
+		end
+		return Fn.getBalutRarityRank(rarity) <= maxRank
+	end
+	if heldTool and Fn.isBalutTool(heldTool) then
+		return Fn.isBalutToolAllowed(heldTool)
 	end
 	return true
 end
@@ -3807,8 +3864,9 @@ function Fn.startSantaWatcher()
 	end)
 
 	task.spawn(function()
+		local lastErrAt = 0
 		while isAlive() do
-			pcall(function()
+			local okWatch, errWatch = pcall(function()
 				local f = Fn.getSantaGiftsFolder()
 				if f then
 					Fn.bindSantaFolder(f)
@@ -3820,6 +3878,10 @@ function Fn.startSantaWatcher()
 					end
 				end
 			end)
+			if not okWatch and (os.clock() - lastErrAt) >= 5 then
+				lastErrAt = os.clock()
+				warn("SantaWatcher: " .. tostring(errWatch))
+			end
 			task.wait(0.45)
 		end
 		SantaWatcherStarted = false
@@ -4777,7 +4839,7 @@ function Fn.runDailyRewardsCheck()
 	end
 	State.dailyRewardsBusy = true
 	local claimed = false
-	pcall(function()
+	local okDaily, errDaily = pcall(function()
 		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("DailyRewards", "GetStatus", "GetDailyRewardsStatus"))
 		if not isAlive() or not State.autoDailyRewardsEnabled then
 			return
@@ -4799,6 +4861,10 @@ function Fn.runDailyRewardsCheck()
 			Timers.dailyRewardsNextAt = os.clock() + 15
 		end
 	end)
+	if not okDaily then
+		Timers.dailyRewardsNextAt = os.clock() + 15
+		warn("DailyRewards: " .. tostring(errDaily))
+	end
 	State.dailyRewardsBusy = false
 	return claimed
 end
@@ -4815,7 +4881,7 @@ function Fn.runSimbangGabiCheck()
 	end
 	State.simbangBusy = true
 	local claimed = false
-	pcall(function()
+	local okSimbang, errSimbang = pcall(function()
 		local ok, status = Fn.invokeRemoteByName(Fn.getRemoteName("Pasko", "SimbangStatus", "SimbangGabiStatus"))
 		if not isAlive() or not State.autoSimbangGabiEnabled or not Fn.isPaskoSimbangActive() then
 			return
@@ -4839,6 +4905,10 @@ function Fn.runSimbangGabiCheck()
 			Timers.simbangNextAt = os.clock() + 15
 		end
 	end)
+	if not okSimbang then
+		Timers.simbangNextAt = os.clock() + 15
+		warn("SimbangGabi: " .. tostring(errSimbang))
+	end
 	State.simbangBusy = false
 	return claimed
 end
@@ -5065,7 +5135,7 @@ function Fn.runOfflineEarningsCheck()
 	end
 	State.offlineEarningsBusy = true
 	local claimed = false
-	local okCall = pcall(function()
+	local okCall, errCall = pcall(function()
 		local statusOk, status = Fn.invokeRemoteByName(statusName)
 		if not isAlive() or not State.autoOfflineEarningsEnabled then
 			return
@@ -5092,6 +5162,7 @@ function Fn.runOfflineEarningsCheck()
 	end)
 	if not okCall then
 		Timers.offlineEarningsNextAt = os.clock() + 15
+		warn("OfflineEarnings: " .. tostring(errCall))
 	end
 	State.offlineEarningsBusy = false
 	return claimed
@@ -5588,16 +5659,20 @@ function Fn.runEventGamesStep()
 		end
 	end
 	Timers.eventGameNextAt = os.clock() + (if evId == "Palayok" then 0.9 elseif evId == "Biik" then 0.75 elseif evId == "NocheBuena" or evId == "ParolParade" then 0.25 else 0.4)
+	local okEv, errEv = true, nil
 	if evId == "Bagyo" then
-		pcall(stepBagyo, root)
+		okEv, errEv = pcall(stepBagyo, root)
 	elseif evId == "BelenNight" then
-		pcall(stepBelenNight, root)
+		okEv, errEv = pcall(stepBelenNight, root)
 	elseif evId == "Biik" then
-		pcall(stepBiik, root)
+		okEv, errEv = pcall(stepBiik, root)
 	elseif evId == "Palayok" then
-		pcall(stepPalayok, root)
+		okEv, errEv = pcall(stepPalayok, root)
 	elseif evId == "NocheBuena" or evId == "ParolParade" then
-		pcall(stepTargetThrow, evId, character, humanoid, root)
+		okEv, errEv = pcall(stepTargetThrow, evId, character, humanoid, root)
+	end
+	if not okEv then
+		warn("EventGame " .. tostring(evId) .. ": " .. tostring(errEv))
 	end
 	if Nav.active and Nav.owner == "EventGame" then
 		Timers.eventGameNextAt = math.min(Timers.eventGameNextAt, os.clock() + 0.25)
@@ -5831,7 +5906,10 @@ function Fn.installGameHooks()
 						local prio = Fn.hasInThrowOverride()
 						local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
 						local hasTool = Fn.pickBestBalutTool() ~= nil
-						if work and not prio and afkOk and canThrowAgain ~= false and hasTool then
+						local curChar = LocalPlayer.Character
+						local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
+						local foodAllowed = Fn.isFoodNameAllowed(nil, heldTool)
+						if work and not prio and afkOk and canThrowAgain ~= false and hasTool and foodAllowed then
 							if Fn.waitThrowCooldown(true, canThrowAgain) then
 								local stamp = os.clock()
 								Timers.lastAgainAt = stamp
@@ -5920,6 +5998,59 @@ function Fn.installGameHooks()
 	end
 
 	if typeof(Mod.ThrowRevealController) == "table" then
+		local function isThrowStatePhase(targetPhase)
+			if typeof(Mod.ThrowState) ~= "table" then
+				return true
+			end
+			local isFn = safeGetFn(Mod.ThrowState, "Is")
+			if isFn then
+				local ok, matched = pcall(isFn, targetPhase)
+				if ok and typeof(matched) == "boolean" then
+					return matched
+				end
+			end
+			local p = safeGet(Mod.ThrowState, "Phase")
+			if typeof(p) == "string" and p ~= "" then
+				return p == targetPhase
+			end
+			return true
+		end
+
+		local function hideRevealSafe()
+			local hideFn = safeGetFn(Mod.ThrowRevealController, "Hide")
+			if hideFn then
+				pcall(hideFn)
+			end
+		end
+
+		local function resolveSkipRevealChoice(foodName)
+			task.wait(0.05)
+			if not isThrowStatePhase("Reveal") then
+				return nil
+			end
+			local work = Fn.isThrowWorkActive()
+			local prio = Fn.hasInThrowOverride()
+			local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
+			local hasTool = Fn.pickBestBalutTool() ~= nil
+			local curChar = LocalPlayer.Character
+			local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
+			local foodAllowed = Fn.isFoodNameAllowed(foodName, heldTool)
+			if isAlive() and work and not prio and afkOk and hasTool and foodAllowed then
+				if Fn.waitThrowCooldown(false, true) then
+					local stamp = os.clock()
+					Timers.lastAgainAt = stamp
+					Timers.lastThrowCdAt = stamp
+					resetThrowRearmState()
+					ThrowMeta.revealShownAt = 0
+					ThrowMeta.revealAgainTries = 0
+					return "again"
+				end
+			end
+			ThrowMeta.revealShownAt = 0
+			ThrowMeta.revealAgainTries = 0
+			return "back"
+		end
+
 		local playTreeFn = safeGetFn(Mod.ThrowRevealController, "PlayTree")
 		if playTreeFn and not installedHooks.ThrowRevealController_PlayTree then
 			if not Mod.origRevealPlayTree then
@@ -5927,6 +6058,9 @@ function Fn.installGameHooks()
 			end
 			if writeHookField(Mod.ThrowRevealController, "PlayTree", function(result, model, foodName)
 				if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+					if not model or not isThrowStatePhase("Reveal") then
+						return nil
+					end
 					if typeof(model) == "Instance" then
 						pcall(function()
 							if model.Parent then
@@ -5934,31 +6068,8 @@ function Fn.installGameHooks()
 							end
 						end)
 					end
-					if typeof(Mod.ThrowState) == "table" then
-						writeHookField(Mod.ThrowState, "Phase", "Reveal")
-					end
-					task.wait(0.05)
-					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
-						return nil
-					end
-					local work = Fn.isThrowWorkActive()
-					local prio = Fn.hasInThrowOverride()
-					local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
-					local hasTool = Fn.pickBestBalutTool() ~= nil
-					if isAlive() and work and not prio and afkOk and hasTool then
-						if Fn.waitThrowCooldown(false, true) then
-							local stamp = os.clock()
-							Timers.lastAgainAt = stamp
-							Timers.lastThrowCdAt = stamp
-							resetThrowRearmState()
-							ThrowMeta.revealShownAt = 0
-							ThrowMeta.revealAgainTries = 0
-							return "again"
-						end
-					end
-					ThrowMeta.revealShownAt = 0
-					ThrowMeta.revealAgainTries = 0
-					return "back"
+					hideRevealSafe()
+					return resolveSkipRevealChoice(foodName)
 				end
 				if typeof(model) ~= "Instance" then
 					return nil
@@ -5974,42 +6085,18 @@ function Fn.installGameHooks()
 			if not Mod.origRevealPlay then
 				Mod.origRevealPlay = playRevealFn
 			end
-			if writeHookField(Mod.ThrowRevealController, "Play", function(result, foodModel, cframe, pos, foodName)
+			if writeHookField(Mod.ThrowRevealController, "Play", function(result, targetPos, cframe, pos, foodName)
 				if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
-					if typeof(foodModel) == "Instance" then
-						pcall(function()
-							if foodModel.Parent then
-								foodModel:Destroy()
-							end
-						end)
+					if not isThrowStatePhase("Playing") then
+						return nil
 					end
 					if typeof(Mod.ThrowState) == "table" then
 						writeHookField(Mod.ThrowState, "Phase", "Reveal")
 					end
-					task.wait(0.05)
-					if typeof(Mod.ThrowState) == "table" and safeGet(Mod.ThrowState, "Phase") == "Idle" then
-						return nil
-					end
-					local work = Fn.isThrowWorkActive()
-					local prio = Fn.hasInThrowOverride()
-					local afkOk = Fn.isAfkThrowWindowOpen(os.clock())
-					local hasTool = Fn.pickBestBalutTool() ~= nil
-					if isAlive() and work and not prio and afkOk and hasTool then
-						if Fn.waitThrowCooldown(false, true) then
-							local stamp = os.clock()
-							Timers.lastAgainAt = stamp
-							Timers.lastThrowCdAt = stamp
-							resetThrowRearmState()
-							ThrowMeta.revealShownAt = 0
-							ThrowMeta.revealAgainTries = 0
-							return "again"
-						end
-					end
-					ThrowMeta.revealShownAt = 0
-					ThrowMeta.revealAgainTries = 0
-					return "back"
+					hideRevealSafe()
+					return resolveSkipRevealChoice(foodName)
 				end
-				return Mod.origRevealPlay(result, foodModel, cframe, pos, foodName)
+				return Mod.origRevealPlay(result, targetPos, cframe, pos, foodName)
 			end) then
 				installedHooks.ThrowRevealController_Play = true
 			end
@@ -7772,11 +7859,17 @@ task.spawn(function()
 							end
 							if Fn.getCash() >= candidate.price then
 								if Mod.BuyRolledFood then
-									pcall(function()
-										Mod.BuyRolledFood:InvokeServer(candidate.slotIndex)
+									local buyOk, buyErr = pcall(function()
+										return Mod.BuyRolledFood:InvokeServer(candidate.slotIndex)
 									end)
+									if not buyOk then
+										warn("BuyRolledFood: " .. tostring(buyErr))
+									end
 								else
-									Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Buy", "BuyRolledFood"), candidate.slotIndex)
+									local buyOk, buyErr = Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Buy", "BuyRolledFood"), candidate.slotIndex)
+									if not buyOk then
+										warn("BuyRolledFood: " .. tostring(buyErr))
+									end
 								end
 								task.wait(0.08)
 							end
