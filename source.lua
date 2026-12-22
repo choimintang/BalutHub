@@ -2334,7 +2334,7 @@ function Fn.lookupFoodInfo(foodName)
 				end
 			end
 		end
-		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find", "Resolve" }) do
+		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find" }) do
 			local getFn = safeGet(Mod.FoodConfig, fnName)
 			if typeof(getFn) == "function" then
 				for _, candidate in ipairs(candidates) do
@@ -6239,6 +6239,41 @@ function Fn.installGameHooks()
 			return Mod.origBalutHatchPlay(...)
 		end) then
 			installedHooks.BalutHatch_Play = true
+		end
+	end
+
+	local treeGrowPlayFn = typeof(Mod.TreeGrow) == "table" and safeGetFn(Mod.TreeGrow, "Play")
+	if treeGrowPlayFn and not installedHooks.TreeGrow_Play then
+		if not Mod.origTreeGrowPlay then
+			Mod.origTreeGrowPlay = treeGrowPlayFn
+		end
+		if writeHookField(Mod.TreeGrow, "Play", function(...)
+			if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+				if typeof(Mod.ThrowState) == "table" then
+					writeHookField(Mod.ThrowState, "Phase", "Reveal")
+				end
+				local stopCamFn = safeGetFn(Mod.TreeGrow, "StopCamera")
+				if stopCamFn then
+					pcall(stopCamFn)
+				end
+				local seedModel = select(2, ...)
+				if installedHooks.ThrowRevealController_PlayTree and typeof(seedModel) == "Instance" then
+					ThrowMeta.skippedHatchModel = seedModel
+					return seedModel
+				end
+				ThrowMeta.skippedHatchModel = nil
+				if typeof(seedModel) == "Instance" then
+					pcall(function()
+						if seedModel.Parent then
+							seedModel:Destroy()
+						end
+					end)
+				end
+				return nil
+			end
+			return Mod.origTreeGrowPlay(...)
+		end) then
+			installedHooks.TreeGrow_Play = true
 		end
 	end
 end
