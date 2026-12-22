@@ -143,6 +143,8 @@ local State = {
 	vendorWaitCashTarget = math.huge,
 	vendorLastNightState = nil,
 	vendorLastRemaining = 0,
+	vendorSessionGen = 0,
+	afkClaimBusy = false,
 	autoPresentEnabled = false,
 	christmasBusy = false,
 	autoBalutRainEnabled = false,
@@ -2324,7 +2326,7 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 	if typeof(food) ~= "table" then
 		return false
 	end
-	if safeGet(food, "EventOnly") or safeGet(food, "CreatorOnly") or safeGet(food, "Hidden") then
+	if safeGet(food, "EventOnly") or safeGet(food, "CreatorOnly") or safeGet(food, "Hidden") or safeGet(food, "RobuxOnly") then
 		return false
 	end
 	local rawPrice = safeGet(food, "Price") or (typeof(slotResult) == "table" and safeGet(slotResult, "Price"))
@@ -2395,6 +2397,7 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 end
 
 function Fn.resetVendorSession(sessionKey)
+	State.vendorSessionGen += 1
 	table.clear(State.vendorPurchasedCounts)
 	table.clear(State.vendorInitialStock)
 	table.clear(State.vendorSoldOutItems)
@@ -2915,6 +2918,13 @@ function Fn.enforceAllowedEquippedBalut(charOverride)
 	end
 
 	if bestTool.Parent ~= character and humanoid and backpack and bestTool.Parent == backpack then
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Tool") and child ~= bestTool and Fn.isBalutTool(child) and not Fn.isBalutToolAllowed(child) then
+				pcall(function()
+					child.Parent = backpack
+				end)
+			end
+		end
 		if (now - Timers.lastEquipAt) >= 0.16 then
 			Timers.lastEquipAt = now
 			pcall(function()
@@ -4675,6 +4685,15 @@ local function bindRewardValue(inst)
 		trackConnection(inst.Changed, function()
 			if isAlive() then
 				Timers.dailyRewardsNextAt = 0
+				if inst.Name == "BestArea" then
+					Timers.afkClaim = 0
+				end
+			end
+		end)
+	elseif inst.Name == "PlaytimeSessionStartedAt" then
+		trackConnection(inst.Changed, function()
+			if isAlive() then
+				Timers.afkClaim = 0
 			end
 		end)
 	elseif inst.Name == "SimbangGabiCount" or inst.Name == "SimbangGabiLastDay" then
@@ -4722,7 +4741,7 @@ function Fn.bindRewardWatchers()
 	end
 	RewardWatchStarted = true
 	if PlayerData then
-		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "SimbangGabiCount", "SimbangGabiLastDay", "TutorialCompleted" }) do
+		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "PlaytimeSessionStartedAt", "SimbangGabiCount", "SimbangGabiLastDay", "TutorialCompleted" }) do
 			bindRewardValue(PlayerData:FindFirstChild(name))
 		end
 		trackConnection(PlayerData.ChildAdded, bindRewardValue)
@@ -5080,43 +5099,56 @@ end
 
 function Fn.claimAfkPlaytimeRewards()
 	Fn.pingServerActive()
-	if os.clock() - Timers.afkClaim >= 6 then
-		Timers.afkClaim = os.clock()
-		local statusOk, status = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "GetStatus", "GetPlaytimeRewardsStatus"))
-		if statusOk and typeof(status) == "table" and typeof(status.StartedAt) == "number" then
-			local claimedSet = {}
-			if typeof(status.ClaimedTiers) == "table" then
-				for _, tierIdx in ipairs(status.ClaimedTiers) do
-					if typeof(tierIdx) == "number" then
-						claimedSet[tierIdx] = true
+	if State.afkClaimBusy or os.clock() - Timers.afkClaim < 6 then
+		return
+	end
+	State.afkClaimBusy = true
+	Timers.afkClaim = os.clock()
+	task.spawn(function()
+		local okRun, errRun = pcall(function()
+			local statusOk, status = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "GetStatus", "GetPlaytimeRewardsStatus"))
+			if not isAlive() or not State.fullAfkEnabled then
+				return
+			end
+			if statusOk and typeof(status) == "table" and isFiniteNumber(status.StartedAt) then
+				local claimedSet = {}
+				if typeof(status.ClaimedTiers) == "table" then
+					for _, tierIdx in ipairs(status.ClaimedTiers) do
+						if isFiniteNumber(tierIdx) then
+							claimedSet[tierIdx] = true
+						end
 					end
 				end
-			end
-			local elapsed = if typeof(status.ElapsedSeconds) == "number"
-				then status.ElapsedSeconds
-				else math.max(0, Workspace:GetServerTimeNow() - status.StartedAt)
-			local tiers = (typeof(Mod.PlaytimeRewardsConfig) == "table" and safeGet(Mod.PlaytimeRewardsConfig, "Tiers")) or {}
-			if typeof(tiers) == "table" then
-				for tierIdx, tierDef in pairs(tiers) do
-					if not isAlive() or not State.fullAfkEnabled then
-						break
-					end
-					local idx = if typeof(tierIdx) == "number" then tierIdx else tonumber(tierIdx)
-					if not idx or claimedSet[idx] then
-						continue
-					end
-					local mins = typeof(tierDef) == "table" and safeGet(tierDef, "Minutes")
-					local needSec = if typeof(mins) == "number" then (mins * 60) else math.huge
-					if elapsed >= needSec then
-						local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "Claim", "ClaimPlaytimeReward"), idx)
-						if claimOk and claimRes ~= false then
-							task.wait(0.3)
+				local elapsed = if isFiniteNumber(status.ElapsedSeconds)
+					then status.ElapsedSeconds
+					else math.max(0, Workspace:GetServerTimeNow() - status.StartedAt)
+				local tiers = (typeof(Mod.PlaytimeRewardsConfig) == "table" and safeGet(Mod.PlaytimeRewardsConfig, "Tiers")) or {}
+				if typeof(tiers) == "table" then
+					for tierIdx, tierDef in pairs(tiers) do
+						if not isAlive() or not State.fullAfkEnabled then
+							break
+						end
+						local idx = if isFiniteNumber(tierIdx) then tierIdx else tonumber(tierIdx)
+						if not isFiniteNumber(idx) or claimedSet[idx] then
+							continue
+						end
+						local mins = typeof(tierDef) == "table" and safeGet(tierDef, "Minutes")
+						local needSec = if isFiniteNumber(mins) then (mins * 60) else math.huge
+						if elapsed >= needSec then
+							local claimOk, claimRes = Fn.invokeRemoteByName(Fn.getRemoteName("PlaytimeRewards", "Claim", "ClaimPlaytimeReward"), idx)
+							if claimOk and claimRes ~= false then
+								task.wait(0.3)
+							end
 						end
 					end
 				end
 			end
+		end)
+		State.afkClaimBusy = false
+		if not okRun then
+			warn(errRun)
 		end
-	end
+	end)
 end
 
 local function getActiveEventGameId()
@@ -5599,6 +5631,11 @@ function Fn.installGameHooks()
 				end
 				if not Fn.isThrowWorkActive() then
 					return Mod.origWaitForPress(...)
+				end
+				local curChar = LocalPlayer.Character
+				local curHeld = curChar and curChar:FindFirstChildWhichIsA("Tool")
+				if curHeld and Fn.isBalutTool(curHeld) and not Fn.isBalutToolAllowed(curHeld) then
+					return false
 				end
 				return true
 			end
@@ -6771,7 +6808,13 @@ do
 			local selected = if typeof(opt) == "table" then opt[1] else opt
 			if typeof(selected) == "string" and selected ~= "" then
 				State.dayMaxRarity = selected
-				Fn.enforceAllowedEquippedBalut()
+				Timers.lastEquipAt = 0
+				local curChar = LocalPlayer.Character
+				local curHeld = curChar and curChar:FindFirstChildWhichIsA("Tool")
+				if curHeld and Fn.isBalutTool(curHeld) and not Fn.isBalutToolAllowed(curHeld) then
+					Fn.abortAimStance()
+				end
+				Fn.enforceAllowedEquippedBalut(curChar)
 				Fn.updateStatusReadout()
 			end
 		end,
@@ -6783,7 +6826,13 @@ do
 		Flag = "NightUseBestBalut",
 		Callback = function(enabled)
 			State.nightUseBestBalut = enabled
-			Fn.enforceAllowedEquippedBalut()
+			Timers.lastEquipAt = 0
+			local curChar = LocalPlayer.Character
+			local curHeld = curChar and curChar:FindFirstChildWhichIsA("Tool")
+			if not enabled and curHeld and Fn.isBalutTool(curHeld) and not Fn.isBalutToolAllowed(curHeld) then
+				Fn.abortAimStance()
+			end
+			Fn.enforceAllowedEquippedBalut(curChar)
 			Fn.updateStatusReadout()
 		end,
 	})
@@ -7818,7 +7867,11 @@ task.spawn(function()
 
 				if now - Timers.nightVendorCheck >= 1.1 then
 					Timers.nightVendorCheck = now
+					local sessionGen = State.vendorSessionGen
 					local infoOk, vendorInfo = Fn.invokeRemoteByName("VendorInfo")
+					if sessionGen ~= State.vendorSessionGen then
+						continue
+					end
 
 					if infoOk and typeof(vendorInfo) == "table" then
 						if vendorInfo.Active == false then
@@ -7848,6 +7901,7 @@ task.spawn(function()
 							local minUnaffordablePrice = math.huge
 							local boughtAny = false
 							local aborted = false
+							local outOfRange = false
 
 							local function inspectEntry(k, entry)
 								local parsed = extractVendorEntryData(k, entry)
@@ -7887,7 +7941,7 @@ task.spawn(function()
 							end)
 
 							for _, item in ipairs(candidates) do
-								if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
+								if sessionGen ~= State.vendorSessionGen or not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
 									aborted = true
 									break
 								end
@@ -7895,6 +7949,7 @@ task.spawn(function()
 								local curRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 								local curFlatDist = if curRoot and vendorRoot.Parent then (Vector3.new(curRoot.Position.X - vendorRoot.Position.X, 0, curRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
 								if not curRoot or not vendorRoot.Parent or curFlatDist > (buyDist + 4) or math.abs(curRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
+									outOfRange = true
 									unboughtMatchingRemaining += 1
 									break
 								end
@@ -7907,13 +7962,14 @@ task.spawn(function()
 								local attempts = 0
 								local maxAttempts = math.min(left, if item.hasStock then 25 else 10)
 								while attempts < maxAttempts and left > 0 do
-									if not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
+									if sessionGen ~= State.vendorSessionGen or not isAlive() or not State.autoNightVendorEnabled or not Fn.isVendorWindowOpen() or State.christmasBusy or State.santaWishBusy or State.aguinaldoBusy or State.eventGamesBusy or Fn.isUlanActive() or State.vendorNightDone then
 										aborted = true
 										break
 									end
 									local stepRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
 									local stepDist = if stepRoot and vendorRoot.Parent then (Vector3.new(stepRoot.Position.X - vendorRoot.Position.X, 0, stepRoot.Position.Z - vendorRoot.Position.Z)).Magnitude else math.huge
 									if not stepRoot or not vendorRoot.Parent or stepDist > maxBuyDist or math.abs(stepRoot.Position.Y - vendorRoot.Position.Y) > 8.0 then
+										outOfRange = true
 										unboughtMatchingRemaining += 1
 										break
 									end
@@ -7929,6 +7985,10 @@ task.spawn(function()
 
 									local buyOk, buyRes, buyMsg = Fn.invokeRemoteByName("VendorBuy", item.name)
 									task.wait(0.1)
+									if sessionGen ~= State.vendorSessionGen then
+										aborted = true
+										break
+									end
 									local cashAfter = Fn.getCash()
 									local outcome, newStock = interpretVendorBuyResponse(buyOk, buyRes, buyMsg, item.name, left, cashBefore, cashAfter)
 
@@ -7966,7 +8026,7 @@ task.spawn(function()
 										break
 									end
 								end
-								if State.vendorNightDone then
+								if State.vendorNightDone or outOfRange or aborted then
 									break
 								end
 							end
@@ -7978,6 +8038,11 @@ task.spawn(function()
 								State.vendorRetryAfter = 0
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
+							elseif outOfRange then
+								State.vendorRetryAfter = 0
+								State.vendorWaitCashTarget = math.huge
+								Timers.nightVendorCheck = 0
+								State.vendorBusy = true
 							elseif boughtAny then
 								State.vendorRetryAfter = 0
 								State.vendorWaitCashTarget = math.huge
