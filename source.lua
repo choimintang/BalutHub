@@ -138,6 +138,7 @@ local State = {
 	vendorInitialStock = {},
 	vendorSoldOutItems = {},
 	vendorFailCounts = {},
+	vendorInactiveHits = 0,
 	vendorRetryAfter = 0,
 	vendorWaitCashTarget = math.huge,
 	vendorLastNightState = nil,
@@ -1354,9 +1355,9 @@ end
 function Fn.getCash()
 	local mantissa = LocalPlayer:GetAttribute("CashMantissa")
 	local exponent = LocalPlayer:GetAttribute("CashExponent")
-	if typeof(mantissa) == "number" and typeof(exponent) == "number" and mantissa == mantissa and exponent == exponent then
+	if isFiniteNumber(mantissa) and isFiniteNumber(exponent) then
 		local total = mantissa * (10 ^ exponent)
-		if total == total then
+		if total == total and total >= 0 then
 			return total
 		end
 	end
@@ -1660,10 +1661,27 @@ local function hasClearLineOfSight(character, fromPos, toPos)
 		return true
 	end
 	local dir = flat.Unit * math.max(0.5, flat.Magnitude - 2.5)
-	losRayParams.FilterDescendantsInstances = { character }
 	local origin = fromPos + Vector3.new(0, 2.5, 0)
-	local hit = Workspace:Raycast(origin, dir, losRayParams)
-	return hit == nil or not hit.Instance.CanCollide
+	local filter = { character }
+	for _ = 1, 6 do
+		losRayParams.FilterDescendantsInstances = filter
+		local okHit, hit = pcall(Workspace.Raycast, Workspace, origin, dir, losRayParams)
+		if not okHit then
+			return false
+		end
+		if hit == nil then
+			return true
+		end
+		if hit.Instance and hit.Instance.CanCollide then
+			return false
+		end
+		if hit.Instance then
+			table.insert(filter, hit.Instance)
+		else
+			return true
+		end
+	end
+	return false
 end
 
 local function computeStartWaypointIndex(wps, curPos)
@@ -2492,6 +2510,7 @@ function Fn.resetVendorSession(sessionKey)
 	table.clear(State.vendorInitialStock)
 	table.clear(State.vendorSoldOutItems)
 	table.clear(State.vendorFailCounts)
+	State.vendorInactiveHits = 0
 	State.vendorNightDone = false
 	State.vendorRestockKey = ""
 	State.vendorRetryAfter = 0
@@ -3217,7 +3236,7 @@ local VendorChangedHooked = false
 
 function Fn.getVendorRemainingSeconds()
 	local rem = Workspace:GetAttribute("VendorRemainingSeconds")
-	if typeof(rem) == "number" then
+	if isFiniteNumber(rem) then
 		return rem
 	end
 	return 0
@@ -3626,7 +3645,7 @@ end
 function Fn.getSantaGiftLandTime(part)
 	local dropAt = part:GetAttribute("DropAt")
 	local fallTime = part:GetAttribute("FallTime")
-	if typeof(dropAt) == "number" and typeof(fallTime) == "number" then
+	if isFiniteNumber(dropAt) and isFiniteNumber(fallTime) then
 		return dropAt + fallTime
 	end
 	return 0
@@ -3640,7 +3659,7 @@ function Fn.findChristmasWorldTargets(sessionSkipped)
 	end
 
 	local rawLifetime = typeof(Mod.SantaConfig) == "table" and safeGet(Mod.SantaConfig, "LIFETIME")
-	local lifetime = if typeof(rawLifetime) == "number" then rawLifetime else 45
+	local lifetime = if isFiniteNumber(rawLifetime) and rawLifetime > 0 then rawLifetime else 45
 	local now = Workspace:GetServerTimeNow()
 	local clockNow = os.clock()
 
@@ -3827,7 +3846,7 @@ function Fn.collectChristmasWorldTargets()
 				Fn.walkToSantaTarget(target.part, stopRange, walkMax)
 			end
 
-			if not isAlive() or not State.autoPresentEnabled then
+			if not isAlive() or not State.autoPresentEnabled or Fn.isUlanActive() then
 				break
 			end
 			if not target.part.Parent or Fn.isSantaGiftOpened(target.part) then
@@ -3984,6 +4003,8 @@ end
 
 local ActiveUlanDrops = {}
 local UlanCatchTimes = {}
+local UlanCaughtAt = {}
+local lastUlanPollErrAt = 0
 local ulanPolling = false
 local lastUlanDropKey = nil
 local HookedUlanRemotes = setmetatable({}, { __mode = "k" })
@@ -4043,7 +4064,9 @@ end
 
 local function removeUlanDropById(id)
 	if id ~= nil then
-		ActiveUlanDrops[tostring(id)] = nil
+		local key = tostring(id)
+		ActiveUlanDrops[key] = nil
+		UlanCaughtAt[key] = os.clock()
 	end
 end
 
@@ -4144,6 +4167,7 @@ function Fn.catchUlanDrops()
 
 	if not isUlanEventRunning() then
 		table.clear(ActiveUlanDrops)
+		table.clear(UlanCaughtAt)
 		lastUlanDropKey = nil
 		Fn.stopWalk("BalutRain")
 		return 0
@@ -4193,17 +4217,25 @@ function Fn.catchUlanDrops()
 		ulanPolling = true
 		Timers.ulanPoll = pollStart
 		task.spawn(function()
-			pcall(function()
+			local okPoll, errPoll = pcall(function()
 				local ok, drops = Fn.invokeRemoteByName(rem.getDrops)
 				if not isAlive() or not State.autoBalutRainEnabled or not isUlanEventRunning() then
 					return
+				end
+				for ck, ts in pairs(UlanCaughtAt) do
+					if (pollStart - ts) >= 30 then
+						UlanCaughtAt[ck] = nil
+					end
 				end
 				if ok and typeof(drops) == "table" then
 					local validKeys = {}
 					for _, tuple in ipairs(drops) do
 						if typeof(tuple) == "table" and tuple[1] ~= nil and typeof(tuple[2]) == "Vector3" then
-							validKeys[tostring(tuple[1])] = true
-							registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
+							local dropKey = tostring(tuple[1])
+							if (UlanCaughtAt[dropKey] or 0) < pollStart then
+								validKeys[dropKey] = true
+								registerUlanDrop(tuple[1], tuple[2], tuple[3], tuple[4])
+							end
 						end
 					end
 					for k, drop in pairs(ActiveUlanDrops) do
@@ -4213,13 +4245,17 @@ function Fn.catchUlanDrops()
 					end
 				end
 			end)
+			if not okPoll and (os.clock() - lastUlanPollErrAt) >= 5 then
+				lastUlanPollErrAt = os.clock()
+				warn("UlanGetDrops: " .. tostring(errPoll))
+			end
 			ulanPolling = false
 		end)
 	end
 
 	local pickupRadius = getUlanConfigValues()
 	local rawServerRad = typeof(Mod.UlanNgBalutConfig) == "table" and safeGet(Mod.UlanNgBalutConfig, "SERVER_RADIUS")
-	local serverRadius = if typeof(rawServerRad) == "number" then rawServerRad else 18
+	local serverRadius = if isFiniteNumber(rawServerRad) and rawServerRad > 0 then rawServerRad else 18
 	local catchRadius = math.max(pickupRadius, serverRadius - 2)
 
 	now = Workspace:GetServerTimeNow()
@@ -4230,7 +4266,7 @@ function Fn.catchUlanDrops()
 		end
 	end
 	local rawMaxRate = typeof(Mod.UlanNgBalutConfig) == "table" and safeGet(Mod.UlanNgBalutConfig, "MAX_CATCHES_PER_SECOND")
-	local maxPerSec = if typeof(rawMaxRate) == "number" and rawMaxRate > 0 then math.floor(rawMaxRate) else 8
+	local maxPerSec = if isFiniteNumber(rawMaxRate) and rawMaxRate > 0 then math.floor(rawMaxRate) else 8
 	local caught = 0
 	local bestDrop = nil
 	local bestKey = nil
@@ -4817,7 +4853,7 @@ function Fn.runSantaWishStep()
 	end)
 
 	Fn.stopWalk("SantaWish")
-	if unequippedFromBase then
+	if unequippedFromBase and isAlive() then
 		Fn.fireEquipBestPets()
 	end
 	if State.currentAction == "Santa Wish" then
@@ -4922,9 +4958,14 @@ function Fn.bindRewardWatchers()
 			end
 		end)
 	end
+	local hookedActiveEvents = setmetatable({}, { __mode = "k" })
 	local function hookActiveEvents(folder)
-		if not folder then
+		if not folder or hookedActiveEvents[folder] then
 			return
+		end
+		hookedActiveEvents[folder] = true
+		if folder:FindFirstChild(Fn.getPaskoEventId()) ~= nil then
+			Timers.simbangNextAt = 0
 		end
 		trackConnection(folder.ChildAdded, function(child)
 			if isAlive() and child.Name == Fn.getPaskoEventId() then
@@ -5072,6 +5113,13 @@ function Fn.runAguinaldoStep()
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not (character and humanoid and root and humanoid.Health > 0) then
+		if State.eventGamesBusy then
+			State.eventGamesBusy = false
+			Fn.stopWalk("EventGame")
+			if string.sub(State.currentAction, 1, 7) == "Event: " then
+				Fn.updateStatusReadout("Idle")
+			end
+		end
 		return false
 	end
 	local aguinaldoCfg = typeof(Mod.PaskoConfig) == "table" and safeGet(Mod.PaskoConfig, "AGUINALDO")
@@ -5531,7 +5579,7 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 	local mode = typeof(modes) == "table" and safeGet(modes, eventId)
 	local slots = typeof(mode) == "table" and tonumber(safeGet(mode, "Slots"))
 	local getFn = safeGetFn(cfg, "Get")
-	if not slots or slots < 1 or not getFn then
+	if not isFiniteNumber(slots) or slots < 1 or not getFn then
 		return nil, 0
 	end
 	local okNow, serverNow = pcall(function()
@@ -5554,12 +5602,12 @@ local function pickTargetThrowSlot(eventId, cfg, activeFolder)
 	local bestEnds = math.huge
 	for slot = 1, math.floor(slots) do
 		local downUntil = activeFolder:GetAttribute("Down" .. slot)
-		local downAt = if typeof(downUntil) == "number" then downUntil else 0
+		local downAt = if isFiniteNumber(downUntil) then downUntil else 0
 		if downAt <= serverNow then
 			local okInfo, info = pcall(getFn, eventId, slot, hitTime)
-				if okInfo and typeof(info) == "table" and info.Visible == true then
-					local points = if typeof(info.Points) == "number" then info.Points elseif eventId == "ParolParade" and info.Gold == true then 5 elseif eventId == "NocheBuena" and info.Gold == true then 3 else 1
-					local ends = if typeof(info.Ends) == "number" then info.Ends else math.huge
+			if okInfo and typeof(info) == "table" and info.Visible == true then
+				local points = if isFiniteNumber(info.Points) then info.Points elseif eventId == "ParolParade" and info.Gold == true then 5 elseif eventId == "NocheBuena" and info.Gold == true then 3 else 1
+				local ends = if isFiniteNumber(info.Ends) then info.Ends else math.huge
 				if points > bestPoints or (points == bestPoints and ends < bestEnds) then
 					bestSlot = slot
 					bestPoints = points
@@ -5712,7 +5760,7 @@ local function stepTargetThrow(eventId, character, humanoid, root)
 		return
 	end
 	local rawCd = tonumber(safeGet(cfg, "COOLDOWN"))
-	local cooldown = rawCd or 1
+	local cooldown = if isFiniteNumber(rawCd) and rawCd > 0 then rawCd else 1
 	local sent = fireEventGameAction(eventId, "Throw", slot, true)
 	Timers.eventGameNextAt = os.clock() + (if sent then (math.max(cooldown, 1) + 0.2) else 0.5)
 end
@@ -5743,6 +5791,13 @@ function Fn.runEventGamesStep()
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not (character and humanoid and root and humanoid.Health > 0) then
+		if State.eventGamesBusy then
+			State.eventGamesBusy = false
+			Fn.stopWalk("EventGame")
+			if string.sub(State.currentAction, 1, 7) == "Event: " then
+				Fn.updateStatusReadout("Idle")
+			end
+		end
 		return false
 	end
 	local now = os.clock()
@@ -6245,6 +6300,16 @@ function Fn.installGameHooks()
 						ThrowMeta.skippedHatchModel = nil
 					end
 					if not model or not isThrowStatePhase("Reveal") then
+						if typeof(model) == "Instance" then
+							pcall(function()
+								if model.Parent then
+									model:Destroy()
+								end
+							end)
+						end
+						if matchesSkippedHatch then
+							hideRevealSafe()
+						end
 						return nil
 					end
 					if typeof(model) == "Instance" then
@@ -6319,6 +6384,14 @@ function Fn.installGameHooks()
 				end
 				local foodModel = select(2, ...)
 				if installedHooks.ThrowRevealController_PlayTree and typeof(foodModel) == "Instance" then
+					if typeof(ThrowMeta.skippedHatchModel) == "Instance" and ThrowMeta.skippedHatchModel ~= foodModel then
+						local prevModel = ThrowMeta.skippedHatchModel
+						pcall(function()
+							if prevModel.Parent then
+								prevModel:Destroy()
+							end
+						end)
+					end
 					ThrowMeta.skippedHatchModel = foodModel
 					return foodModel
 				end
@@ -6354,6 +6427,14 @@ function Fn.installGameHooks()
 				end
 				local seedModel = select(2, ...)
 				if installedHooks.ThrowRevealController_PlayTree and typeof(seedModel) == "Instance" then
+					if typeof(ThrowMeta.skippedHatchModel) == "Instance" and ThrowMeta.skippedHatchModel ~= seedModel then
+						local prevModel = ThrowMeta.skippedHatchModel
+						pcall(function()
+							if prevModel.Parent then
+								prevModel:Destroy()
+							end
+						end)
+					end
 					ThrowMeta.skippedHatchModel = seedModel
 					return seedModel
 				end
@@ -6872,6 +6953,7 @@ local function cleanup()
 	table.clear(HookedChoicesNodes)
 	table.clear(ActiveUlanDrops)
 	table.clear(UlanCatchTimes)
+	table.clear(UlanCaughtAt)
 	lastUlanDropKey = nil
 	ThrowMeta.lastAimPress = 0
 	Fn.stopWalk()
@@ -7109,12 +7191,14 @@ do
 		Flag = "AutoThrow",
 		Callback = function(enabled)
 			State.autoThrowEnabled = enabled
-			Timers.lastAgainAt = 0
-			Timers.lastThrowActiveAt = 0
-			Timers.lastThrowStartAt = 0
-			Timers.lastThrowCdAt = 0
-			ThrowMeta.lastPhase = "Idle"
-			resetThrowRearmState()
+			if Fn.getThrowPhase() == "Idle" then
+				Timers.lastAgainAt = 0
+				Timers.lastThrowActiveAt = 0
+				Timers.lastThrowStartAt = 0
+				Timers.lastThrowCdAt = 0
+				ThrowMeta.lastPhase = "Idle"
+				resetThrowRearmState()
+			end
 			if enabled then
 				Fn.enforceAllowedEquippedBalut()
 			else
@@ -7132,12 +7216,14 @@ do
 		Callback = function(enabled)
 			State.autoThrowWhenNightEnabled = enabled
 			if enabled and Fn.isNightActive() then
-				Timers.lastAgainAt = 0
-				Timers.lastThrowActiveAt = 0
-				Timers.lastThrowStartAt = 0
-				Timers.lastThrowCdAt = 0
-				ThrowMeta.lastPhase = "Idle"
-				resetThrowRearmState()
+				if Fn.getThrowPhase() == "Idle" then
+					Timers.lastAgainAt = 0
+					Timers.lastThrowActiveAt = 0
+					Timers.lastThrowStartAt = 0
+					Timers.lastThrowCdAt = 0
+					ThrowMeta.lastPhase = "Idle"
+					resetThrowRearmState()
+				end
 				Fn.enforceAllowedEquippedBalut()
 				Fn.updateStatusReadout("Auto Throw (Night)")
 			elseif not enabled and not Fn.isThrowWorkActive() then
@@ -7450,7 +7536,7 @@ local function handleNightStateTransition()
 	_nightVendorCache.missAt = 0
 	if isNight then
 		Fn.resetVendorSession("night_" .. tostring(math.floor(os.clock())))
-		if State.autoThrowWhenNightEnabled then
+		if State.autoThrowWhenNightEnabled and Fn.getThrowPhase() == "Idle" then
 			Timers.lastAgainAt = 0
 			Timers.lastThrowActiveAt = 0
 			Timers.lastThrowStartAt = 0
@@ -8261,11 +8347,17 @@ task.spawn(function()
 
 					if infoOk and typeof(vendorInfo) == "table" then
 						if vendorInfo.Active == false then
-							State.vendorNightDone = true
+							State.vendorInactiveHits = (State.vendorInactiveHits or 0) + 1
+							if State.vendorInactiveHits >= 3 then
+								State.vendorNightDone = true
+							else
+								State.vendorRetryAfter = os.clock() + 5.0
+							end
 							State.vendorBusy = false
 							Fn.stopWalk("NightVendor")
 							continue
 						end
+						State.vendorInactiveHits = 0
 
 						local restockKey = extractVendorRestockKey(vendorInfo)
 						if restockKey ~= "" and restockKey ~= State.vendorRestockKey then
@@ -8284,6 +8376,7 @@ task.spawn(function()
 							local candidates = {}
 							local unboughtMatchingRemaining = 0
 							local unaffordableMatching = 0
+							local failedMatching = 0
 							local minUnaffordablePrice = math.huge
 							local boughtAny = false
 							local aborted = false
@@ -8302,6 +8395,9 @@ task.spawn(function()
 									return
 								end
 								if (State.vendorFailCounts[parsed.itemKey] or 0) >= 2 then
+									if parsed.avail > 0 then
+										failedMatching += 1
+									end
 									return
 								end
 								if parsed.avail <= 0 then
@@ -8435,8 +8531,13 @@ task.spawn(function()
 								Timers.nightVendorCheck = os.clock() - 0.65
 								State.vendorBusy = true
 							elseif unboughtMatchingRemaining == 0 and unaffordableMatching == 0 then
-								State.vendorNightDone = true
-								State.vendorWaitCashTarget = math.huge
+								if failedMatching > 0 then
+									State.vendorWaitCashTarget = math.huge
+									State.vendorRetryAfter = os.clock() + 30.0
+								else
+									State.vendorNightDone = true
+									State.vendorWaitCashTarget = math.huge
+								end
 								State.vendorBusy = false
 								Fn.stopWalk("NightVendor")
 							elseif unaffordableMatching > 0 and unboughtMatchingRemaining == 0 then
