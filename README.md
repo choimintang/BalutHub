@@ -15,7 +15,7 @@ Rayfield UI with one-click Full AFK cycles, bench / buy / throw automation, nigh
 ## Loadstring
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/choimintang/BalutHub/main/source.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/choimintang/BalutHub/refs/heads/main/source.lua"))()
 ```
 
 **Requirements**
