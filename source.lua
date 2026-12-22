@@ -2290,14 +2290,31 @@ function Fn.lookupFoodInfo(foodName)
 	end
 
 	if typeof(Mod.FoodConfig) == "table" then
-		for _, fnName in ipairs({ "Resolve", "Get", "GetFood", "GetItem", "Find" }) do
+		local legacyMap = safeGet(Mod.FoodConfig, "LEGACY")
+		local candidates = { foodName }
+		if norm ~= "" and norm ~= foodName then
+			table.insert(candidates, norm)
+		end
+		if typeof(legacyMap) == "table" then
+			local legacyExact = safeGet(legacyMap, foodName)
+			if typeof(legacyExact) == "string" and legacyExact ~= "" then
+				table.insert(candidates, legacyExact)
+			end
+			if norm ~= "" then
+				local legacyNorm = safeGet(legacyMap, norm)
+				if typeof(legacyNorm) == "string" and legacyNorm ~= "" and legacyNorm ~= legacyExact then
+					table.insert(candidates, legacyNorm)
+				end
+			end
+		end
+		for _, fnName in ipairs({ "Get", "GetFood", "GetItem", "Find" }) do
 			local getFn = safeGet(Mod.FoodConfig, fnName)
 			if typeof(getFn) == "function" then
-				for _, candidate in ipairs({ foodName, norm }) do
-					if candidate ~= "" then
+				for _, candidate in ipairs(candidates) do
+					if typeof(candidate) == "string" and candidate ~= "" then
 						local ok, food = pcall(getFn, candidate)
 						if ok and typeof(food) == "table" and not isSignalLike(food) then
-							cacheLookupEntry(candidate, food)
+							cacheLookupEntry(foodName, food)
 							return food
 						end
 					end
