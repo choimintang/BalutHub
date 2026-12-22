@@ -962,12 +962,12 @@ end
 
 function Fn.forceRecoverStuckThrow(phase)
 	if phase == "Playing" or phase == "Reveal" or phase == "Revealing" then
-		local finishName = Fn.getRemoteName("Throw", "Finish", nil)
+		local finishName = Fn.getRemoteName("Throw", "Finish", "FinishThrow")
 		if finishName then
 			Fn.fireRemoteByName(finishName, nil)
 		end
 	end
-	local enterName = Fn.getRemoteName("Throw", "Enter", nil)
+	local enterName = Fn.getRemoteName("Throw", "Enter", "EnterThrow")
 	if enterName then
 		Fn.fireRemoteByName(enterName, nil)
 	end
@@ -2295,7 +2295,7 @@ function Fn.getAvailableRollUpgrade()
 	return nil, nil
 end
 
-function Fn.lookupFoodInfo(foodName)
+function Fn.lookupFoodInfo(foodName, allowFuzzy)
 	if typeof(foodName) ~= "string" or foodName == "" then
 		return nil
 	end
@@ -2381,16 +2381,17 @@ function Fn.lookupFoodInfo(foodName)
 		}
 	end
 
-	for _, known in ipairs(Data.knownFoodKeysDesc) do
-		local esc = known.lower:gsub("([^%w])", "%%%1")
-		local pat = "%f[%w]" .. esc .. "%f[%W]"
-		if low:find(pat) or (lowNorm ~= "" and lowNorm:find(pat)) then
-			recordFoodMetadata(foodName, known.rarity, known.score, Data.foodPriceMapLower[known.lower], true)
-			return {
-				Name = if norm ~= "" then norm else foodName,
-				Rarity = known.rarity,
-				Price = Data.foodPriceMapLower[known.lower] or 0,
-			}
+	if allowFuzzy == true then
+		for _, known in ipairs(Data.knownFoodKeysDesc) do
+			local esc = known.lower:gsub("([^%w])", "%%%1")
+			local pat = "%f[%w]" .. esc .. "%f[%W]"
+			if low:find(pat) or (lowNorm ~= "" and lowNorm:find(pat)) then
+				return {
+					Name = if norm ~= "" then norm else foodName,
+					Rarity = known.rarity,
+					Price = Data.foodPriceMapLower[known.lower] or 0,
+				}
+			end
 		end
 	end
 
@@ -5943,7 +5944,11 @@ function Fn.installGameHooks()
 				local prio = Fn.hasInThrowOverride()
 				local afkOk = Fn.isAfkThrowWindowOpen(t)
 				local hasTool = Fn.pickBestBalutTool() ~= nil
-				if not (work and not prio and afkOk and hasTool and (not requireCanAgain or canThrowAgain ~= false)) then
+				local curChar = LocalPlayer.Character
+				local heldTool = curChar and curChar:FindFirstChildWhichIsA("Tool")
+				local heldAllowed = not (heldTool and Fn.isBalutTool(heldTool) and not Fn.isBalutToolAllowed(heldTool))
+				local foodAllowed = heldAllowed and Fn.isFoodNameAllowed(ThrowMeta.lastRevealFoodName, heldTool)
+				if not (work and not prio and afkOk and hasTool and foodAllowed and (not requireCanAgain or canThrowAgain ~= false)) then
 					return false
 				end
 				if t >= deadline then
@@ -6003,6 +6008,8 @@ function Fn.installGameHooks()
 								local stamp = os.clock()
 								Timers.lastAgainAt = stamp
 								Timers.lastThrowCdAt = stamp
+								Timers.lastThrowStartAt = stamp
+								ThrowMeta.nonIdleSince = stamp
 								resetThrowRearmState()
 								ThrowMeta.revealShownAt = 0
 								ThrowMeta.revealAgainTries = 0
@@ -6122,6 +6129,8 @@ function Fn.installGameHooks()
 					local stamp = os.clock()
 					Timers.lastAgainAt = stamp
 					Timers.lastThrowCdAt = stamp
+					Timers.lastThrowStartAt = stamp
+					ThrowMeta.nonIdleSince = stamp
 					resetThrowRearmState()
 					ThrowMeta.revealShownAt = 0
 					ThrowMeta.revealAgainTries = 0
@@ -6213,7 +6222,7 @@ function Fn.installGameHooks()
 			Mod.origBalutHatchPlay = hatchPlayFn
 		end
 		if writeHookField(Mod.BalutHatch, "Play", function(...)
-			if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+			if isAlive() and State.skipThrowEnabled and installedHooks.ThrowRevealController_PlayTree and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
 				if typeof(Mod.ThrowState) == "table" then
 					writeHookField(Mod.ThrowState, "Phase", "Reveal")
 				end
@@ -6248,7 +6257,7 @@ function Fn.installGameHooks()
 			Mod.origTreeGrowPlay = treeGrowPlayFn
 		end
 		if writeHookField(Mod.TreeGrow, "Play", function(...)
-			if isAlive() and State.skipThrowEnabled and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+			if isAlive() and State.skipThrowEnabled and installedHooks.ThrowRevealController_PlayTree and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
 				if typeof(Mod.ThrowState) == "table" then
 					writeHookField(Mod.ThrowState, "Phase", "Reveal")
 				end
@@ -6684,6 +6693,9 @@ local function syncGameData()
 						local ok, res = pcall(dynRequire, m)
 						if isAlive() and ok and typeof(res) == "table" then
 							Mod[modName] = res
+							if modName == "TreeGrow" then
+								Fn.installGameHooks()
+							end
 						end
 					end)
 				end
@@ -6810,6 +6822,9 @@ local function cleanup()
 	end
 	if typeof(Mod.BalutHatch) == "table" and Mod.origBalutHatchPlay then
 		writeHookField(Mod.BalutHatch, "Play", Mod.origBalutHatchPlay)
+	end
+	if typeof(Mod.TreeGrow) == "table" and Mod.origTreeGrowPlay then
+		writeHookField(Mod.TreeGrow, "Play", Mod.origTreeGrowPlay)
 	end
 	if typeof(Mod.ThrowRevealController) == "table" then
 		if Mod.origRevealPlayTree then
@@ -7844,12 +7859,15 @@ task.spawn(function()
 				if ThrowMeta.lastPhase == "Idle" then
 					Timers.lastThrowStartAt = nowClk
 					ThrowMeta.nonIdleSince = nowClk
+				elseif (ThrowMeta.lastPhase == "Reveal" or ThrowMeta.lastPhase == "Revealing") and throwPhase ~= "Reveal" and throwPhase ~= "Revealing" then
+					Timers.lastThrowStartAt = nowClk
+					ThrowMeta.nonIdleSince = nowClk
 				elseif ThrowMeta.nonIdleSince == 0 then
 					ThrowMeta.nonIdleSince = nowClk
 				end
 				local rawMaxSeq = typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "MAX_SEQUENCE_TIME")
 				local maxSeqTime = if isFiniteNumber(rawMaxSeq) and rawMaxSeq > 0 then math.max(15, rawMaxSeq) else 60
-				if (nowClk - ThrowMeta.nonIdleSince) >= maxSeqTime then
+				if (nowClk - ThrowMeta.nonIdleSince) >= maxSeqTime and (nowClk - (Timers.lastAgainAt or 0)) >= 1.5 then
 					Fn.forceRecoverStuckThrow(throwPhase)
 					Fn.updateStatusReadout("Recovered Stuck Throw")
 				else
