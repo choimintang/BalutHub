@@ -375,6 +375,7 @@ local Data = {
 	foodPriceMapLower = {},
 	gameRarityOrder = nil,
 	foodMetaVersion = 0,
+	knownFoodKeysDirty = false,
 }
 
 local function rebuildBalutRarityTables()
@@ -524,6 +525,7 @@ local function rebuildKnownFoodKeys()
 	table.sort(Data.knownFoodKeysDesc, function(a, b)
 		return #a.lower > #b.lower
 	end)
+	Data.knownFoodKeysDirty = false
 end
 
 local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherScore)
@@ -577,7 +579,7 @@ local function recordFoodMetadata(keyName, rStr, score, price, preserveHigherSco
 	end
 
 	if changed then
-		rebuildKnownFoodKeys()
+		Data.knownFoodKeysDirty = true
 		Data.foodMetaVersion += 1
 	end
 end
@@ -715,7 +717,7 @@ local function parseConfigTable(modName, cfg)
 	end
 	local lower = string.lower(modName)
 
-	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") and not lower:find("ulan") then
+	if (lower:find("food") or lower:find("balut") or lower:find("seed")) and not lower:find("roll") and not lower:find("ulan") and not lower:find("balutrun") then
 		local foodUpdated = false
 		for _, orderKey in ipairs({ "RarityOrder", "Rarities", "RARITIES", "RarityList", "Tiers" }) do
 			local order = safeGet(cfg, orderKey)
@@ -776,8 +778,10 @@ local function parseConfigTable(modName, cfg)
 		if typeof(sections) == "table" and #sections > 0 then
 			Data.PERFECT_SECTION = #sections
 		end
-		table.clear(Mod.throwTimerSnapshots)
-		captureThrowTimerSnapshots(cfg)
+		if not State.appliedSkipActive then
+			table.clear(Mod.throwTimerSnapshots)
+			captureThrowTimerSnapshots(cfg)
+		end
 	end
 
 	if lower == "pullupbarconfig" then
@@ -828,10 +832,10 @@ local function setLiveStatus(text)
 		return
 	end
 	local now = os.clock()
-	if text == lastStatusText and (now - lastStatusUpdate) < 0.85 then
+	if text == lastStatusText then
 		return
 	end
-	if (now - lastStatusUpdate) < 0.14 then
+	if (now - lastStatusUpdate) < 0.25 then
 		return
 	end
 	lastStatusText = text
@@ -1749,6 +1753,7 @@ local function dispatchAsyncPath(gen, fromPos, toPos)
 	if Nav.computing then
 		return
 	end
+	Nav.lastRecomputeAt = os.clock()
 	Nav.computing = true
 	task.spawn(function()
 		local wps = computeAgentPath(fromPos, toPos)
@@ -1881,6 +1886,8 @@ task.spawn(function()
 					humanoid.Jump = true
 				end
 				Nav.lastMoveTarget = nil
+				Nav.lastProgressPos = nil
+				Nav.lastProgressAt = now
 				task.wait(0.1)
 				continue
 			end
@@ -1959,7 +1966,7 @@ function Fn.stepWalkTo(targetPos, stopRange, owner, priority)
 		Nav.stallNudgePos = nil
 		Nav.stallNudgeUntil = 0
 
-		if flatDist > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos) then
+		if (flatDist > 9.5 or not hasClearLineOfSight(character, root.Position, targetPos)) and (now - Nav.lastRecomputeAt >= 0.25) then
 			dispatchAsyncPath(Nav.navGen, root.Position, targetPos)
 		end
 	end
@@ -2386,6 +2393,9 @@ function Fn.lookupFoodInfo(foodName, allowFuzzy)
 	end
 
 	if allowFuzzy == true then
+		if Data.knownFoodKeysDirty then
+			rebuildKnownFoodKeys()
+		end
 		for _, known in ipairs(Data.knownFoodKeysDesc) do
 			local esc = known.lower:gsub("([^%w])", "%%%1")
 			local pat = "%f[%w]" .. esc .. "%f[%W]"
@@ -2760,7 +2770,7 @@ function Fn.getBalutToolInfo(tool)
 		and cached.toolName == toolName
 		and cached.attrName == rawAttrName
 		and cached.attrRarity == rawAttrRarity
-		and (cached.info.rarity ~= nil or (os.clock() - (cached.at or 0)) < 0.75) then
+		and (cached.info.rarity ~= nil or (os.clock() - (cached.at or 0)) < 5.0) then
 		return cached.info
 	end
 
@@ -4886,11 +4896,31 @@ function Fn.bindRewardWatchers()
 		return
 	end
 	RewardWatchStarted = true
-	if PlayerData then
-		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "PlaytimeSessionStartedAt", "SimbangGabiCount", "SimbangGabiLastDay", "TutorialCompleted" }) do
-			bindRewardValue(PlayerData:FindFirstChild(name))
+	local function hookPlayerData(pd)
+		if not pd then
+			return
 		end
-		trackConnection(PlayerData.ChildAdded, bindRewardValue)
+		for _, name in ipairs({ "DailyRewardStreak", "DailyRewardLastClaimAt", "BestArea", "PlaytimeSessionStartedAt", "SimbangGabiCount", "SimbangGabiLastDay", "TutorialCompleted" }) do
+			bindRewardValue(pd:FindFirstChild(name))
+		end
+		trackConnection(pd.ChildAdded, bindRewardValue)
+	end
+	PlayerData = PlayerData or LocalPlayer:FindFirstChild("PlayerData")
+	if PlayerData then
+		hookPlayerData(PlayerData)
+	else
+		local pdConn
+		pdConn = trackConnection(LocalPlayer.ChildAdded, function(child)
+			if isAlive() and child.Name == "PlayerData" then
+				PlayerData = child
+				if pdConn and typeof(pdConn.Disconnect) == "function" then
+					pcall(function()
+						pdConn:Disconnect()
+					end)
+				end
+				hookPlayerData(child)
+			end
+		end)
 	end
 	local function hookActiveEvents(folder)
 		if not folder then
@@ -5163,6 +5193,7 @@ local function getOfflineRemoteName(key)
 		return nil
 	end)
 	if ok and typeof(mod) == "table" then
+		Mod.RemoteConfig = mod
 		local sec = typeof(mod.OfflineEarnings) == "table" and mod.OfflineEarnings or nil
 		local ent = sec and typeof(sec[key]) == "table" and sec[key] or nil
 		if ent and typeof(ent.Name) == "string" and ent.Name ~= "" then
@@ -5739,11 +5770,24 @@ function Fn.runEventGamesStep()
 			State.eventGamesBusy = false
 			return false
 		end
+		if Fn.isOnBench() then
+			Timers.eventGameNextAt = os.clock() + 0.25
+			return true
+		end
 		character = LocalPlayer.Character
 		humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (character and humanoid and root and humanoid.Health > 0) then
 			State.eventGamesBusy = false
+			return false
+		end
+	end
+	if evId == "NocheBuena" or evId == "ParolParade" then
+		local held = character:FindFirstChildWhichIsA("Tool")
+		if not (held and Fn.isBalutTool(held)) and pickFallbackBalutTool() == nil then
+			State.eventGamesBusy = false
+			Fn.stopWalk("EventGame")
+			Timers.eventGameNextAt = os.clock() + 1.5
 			return false
 		end
 	end
@@ -6027,6 +6071,7 @@ function Fn.installGameHooks()
 				end
 				if writeHookField(Mod.ThrowRevealChoices, "Wait", function(canThrowAgain)
 					if isAlive() and (Fn.isThrowWorkActive() or State.autoGoBackEnabled or State.vendorBusy) then
+						ThrowMeta.revealGen += 1
 						local myRevealGen = ThrowMeta.revealGen
 						if not State.skipThrowEnabled then
 							task.wait(0.08)
@@ -6152,6 +6197,7 @@ function Fn.installGameHooks()
 
 		local function resolveSkipRevealChoice(foodName)
 			ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+			ThrowMeta.revealGen += 1
 			local myRevealGen = ThrowMeta.revealGen
 			task.wait(0.05)
 			if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
@@ -6397,10 +6443,23 @@ function Fn.resetConfigToDefaults()
 	State.autoEventGamesEnabled = false
 	State.eventGamesBusy = false
 	State.belenCarryIdx = nil
+	State.rearmDirIndex = 0
+	ThrowMeta.revealGen += 1
+	ThrowMeta.lastRevealFoodName = nil
+	Timers.equipBest = 0
+	Timers.afkPing = 0
+	Timers.afkClaim = 0
+	Timers.upgradeRoll = 0
+	Timers.nightVendorCheck = 0
+	Timers.lastThrowCdAt = 0
+	Timers.ulanPoll = 0
+	Timers.lastEquipAt = 0
+	Timers.lastEventCutsceneSkip = 0
 	Timers.dailyRewardsNextAt = 0
 	Timers.simbangNextAt = 0
 	Timers.offlineEarningsNextAt = 0
 	Timers.eventGameNextAt = 0
+	table.clear(Cache)
 	resetThrowRearmState()
 
 	Fn.clearNav()
@@ -6545,7 +6604,7 @@ local function syncGameData()
 		for _, child in ipairs(configsFolder:GetDescendants()) do
 			if child:IsA("ModuleScript") then
 				local cl = string.lower(child.Name)
-				if (cl:find("food") or cl:find("balut") or cl:find("seed")) and not cl:find("roll") and not cl:find("ulan") and Mod[child.Name] == nil then
+				if (cl:find("food") or cl:find("balut") or cl:find("seed")) and not cl:find("roll") and not cl:find("ulan") and not cl:find("balutrun") and Mod[child.Name] == nil then
 					local ok, res = pcall(dynRequire, child)
 					if ok and typeof(res) == "table" then
 						Mod[child.Name] = res
@@ -7490,7 +7549,8 @@ do
 				lastPollErrAt = os.clock()
 				warn(errPoll)
 			end
-			task.wait(0.08)
+			local fastPoll = State.skipThrowEnabled or Fn.isThrowWorkActive() or State.vendorBusy or ThrowMeta.lastPhase ~= "Idle"
+			task.wait(if fastPoll then 0.08 else 0.25)
 		end
 	end)
 
@@ -7978,7 +8038,7 @@ task.spawn(function()
 
 		local allowBuy = Fn.isBuyBalutsWorkActive() and (if State.fullAfkEnabled then not Fn.isThrowWorkActive() else (not Fn.isThrowWorkActive() or Fn.pickBestBalutTool() == nil))
 		local upKey = nil
-		if State.autoUpgradeRollEnabled and (not State.fullAfkEnabled or State.afkPhase == "Buy") and (os.clock() - Timers.upgradeRoll >= 1.2) then
+		if State.autoUpgradeRollEnabled and (not State.fullAfkEnabled or State.afkPhase == "Buy") and os.clock() >= Timers.upgradeRoll then
 			upKey = Fn.getAvailableRollUpgrade()
 		end
 		local allowUpgrade = upKey ~= nil and (allowBuy or (not Fn.isThrowWorkActive() and not Fn.isBenchWorkActive()))
@@ -8010,8 +8070,8 @@ task.spawn(function()
 					task.wait(0.18)
 				else
 					Fn.stopWalk("Roll")
-					if upKey and (os.clock() - Timers.upgradeRoll >= 1.2) then
-						Timers.upgradeRoll = os.clock()
+					if upKey and os.clock() >= Timers.upgradeRoll then
+						Timers.upgradeRoll = os.clock() + 1.2
 						Fn.updateStatusReadout("Upgrading " .. tostring(upKey))
 						local upOk, upRes = false, nil
 						if Mod.UpgradeFoodRoll then
@@ -8022,7 +8082,7 @@ task.spawn(function()
 							upOk, upRes = Fn.invokeRemoteByName(Fn.getRemoteName("Food", "Upgrade", "UpgradeFoodRoll"), upKey)
 						end
 						if not upOk or upRes == false then
-							Timers.upgradeRoll = os.clock() + 4.0
+							Timers.upgradeRoll = os.clock() + 5.2
 						end
 						task.wait(0.12)
 						if not isAlive() or Fn.hasActivePriorityOverride() then
@@ -8180,8 +8240,8 @@ task.spawn(function()
 
 				local rawCfgDist = typeof(Mod.NightMarketConfig) == "table" and safeGet(Mod.NightMarketConfig, "BUY_DISTANCE")
 				local cfgDist = if isFiniteNumber(rawCfgDist) and rawCfgDist > 0 then rawCfgDist else 45
-				local buyDist = if cfgDist > 4 then math.clamp(cfgDist - 8, 4, cfgDist) else math.max(1, cfgDist)
-				local maxBuyDist = if cfgDist > 1 then math.min(buyDist + 4, cfgDist - 1) else cfgDist
+				local buyDist = if cfgDist > 12 then cfgDist - 8 else math.max(0.5, cfgDist * 0.65)
+				local maxBuyDist = if cfgDist > 2 then math.min(buyDist + 4, cfgDist - 1) else cfgDist
 				local flatDist = (Vector3.new(root.Position.X - vendorRoot.Position.X, 0, root.Position.Z - vendorRoot.Position.Z)).Magnitude
 				if flatDist > buyDist or math.abs(root.Position.Y - vendorRoot.Position.Y) > 8.0 then
 					Fn.stepWalkTo(vendorRoot.Position, buyDist, "NightVendor", 80)
