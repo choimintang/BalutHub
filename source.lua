@@ -2668,8 +2668,11 @@ function Fn.triggerThrowGuiAction(forceGoBack)
 		and lastFoodAllowed
 		and (Fn.pickBestBalutTool() ~= nil)
 
-	local maxWait = if State.skipThrowEnabled then 3.0 else 4.0
-	local againStuck = ThrowMeta.revealAgainTries >= 12 or (now - ThrowMeta.revealShownAt) >= maxWait
+	local rawMinInt = typeof(Mod.ThrowConfig) == "table" and safeGet(Mod.ThrowConfig, "MIN_THROW_INTERVAL")
+	local minInt = if isFiniteNumber(rawMinInt) and rawMinInt > 0 then rawMinInt else 3
+	local maxWait = math.max(if State.skipThrowEnabled then 3.0 else 4.0, minInt + 1.5)
+	local maxAgainTries = math.max(12, math.ceil(maxWait / minClickGap) + 2)
+	local againStuck = ThrowMeta.revealAgainTries >= maxAgainTries or (now - ThrowMeta.revealShownAt) >= maxWait
 	local againNode = choices:FindFirstChild("ThrowAgain")
 	local backNode = choices:FindFirstChild("GoBack")
 	local node = nil
@@ -2772,18 +2775,35 @@ function Fn.getBalutToolInfo(tool)
 		or Data.foodRarityMapLower[lowName]
 		or (normName ~= "" and Data.foodRarityMap[normName])
 		or (lowNorm ~= "" and Data.foodRarityMapLower[lowNorm])
+	local rarityFromTrusted = rarity ~= nil
 
 	if not rarity then
 		local info = Fn.lookupFoodInfo(foodName)
 		if typeof(info) == "table" then
-			rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
+			local resolvedInfo = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
+			if resolvedInfo then
+				rarity = resolvedInfo
+				rarityFromTrusted = true
+			end
 		end
 	end
 
 	if not rarity and normName ~= "" and normName ~= foodName then
 		local infoNorm = Fn.lookupFoodInfo(normName)
 		if typeof(infoNorm) == "table" then
-			rarity = resolveRarityLabel(safeGet(infoNorm, "Rarity") or safeGet(infoNorm, "Tier") or safeGet(infoNorm, "FoodRarity") or safeGet(infoNorm, "Grade"))
+			local resolvedNorm = resolveRarityLabel(safeGet(infoNorm, "Rarity") or safeGet(infoNorm, "Tier") or safeGet(infoNorm, "FoodRarity") or safeGet(infoNorm, "Grade"))
+			if resolvedNorm then
+				rarity = resolvedNorm
+				rarityFromTrusted = true
+			end
+		end
+	end
+
+	if not rarity then
+		local resolvedAttr = resolveRarityLabel(rawAttrRarity, false)
+		if resolvedAttr then
+			rarity = resolvedAttr
+			rarityFromTrusted = true
 		end
 	end
 
@@ -2798,10 +2818,12 @@ function Fn.getBalutToolInfo(tool)
 					local resolved = resolveRarityLabel(attrVal, false)
 					if resolved then
 						rarity = resolved
+						rarityFromTrusted = true
 						break
 					end
 				elseif typeof(attrVal) == "string" and Data.BALUT_RARITY_BY_LOWER[string.lower(attrVal)] then
 					rarity = Data.BALUT_RARITY_BY_LOWER[string.lower(attrVal)]
+					rarityFromTrusted = true
 					break
 				end
 			end
@@ -2816,6 +2838,7 @@ function Fn.getBalutToolInfo(tool)
 					local resolved = resolveRarityLabel(child.Value, false)
 					if resolved then
 						rarity = resolved
+						rarityFromTrusted = true
 						break
 					end
 				end
@@ -2837,12 +2860,21 @@ function Fn.getBalutToolInfo(tool)
 	end
 
 	if not rarity then
-		local searchStr = string.lower(foodName .. " " .. toolName .. " " .. (tool.ToolTip or ""))
-		for _, kw in ipairs(Data.rarityKeywordsDesc) do
-			local esc = kw.lower:gsub("([^%w])", "%%%1")
-			local pat = (if kw.lower:match("^%w") then "%f[%w]" else "") .. esc .. (if kw.lower:match("%w$") then "%f[%W]" else "")
-			if searchStr:find(pat) then
-				rarity = kw.name
+		for _, textCandidate in ipairs({
+			string.lower(foodName .. " " .. toolName),
+			string.lower(tool.ToolTip or ""),
+		}) do
+			if textCandidate ~= "" then
+				for _, kw in ipairs(Data.rarityKeywordsDesc) do
+					local esc = kw.lower:gsub("([^%w])", "%%%1")
+					local pat = (if kw.lower:match("^%w") then "%f[%w]" else "") .. esc .. (if kw.lower:match("%w$") then "%f[%W]" else "")
+					if textCandidate:find(pat) then
+						rarity = kw.name
+						break
+					end
+				end
+			end
+			if rarity then
 				break
 			end
 		end
@@ -2851,7 +2883,7 @@ function Fn.getBalutToolInfo(tool)
 	local resultInfo
 	if rarity then
 		local rRank = Fn.getBalutRarityRank(rarity)
-		if Data.foodRarityMapLower[lowName] == nil then
+		if rarityFromTrusted and Data.foodRarityMapLower[lowName] == nil then
 			recordFoodMetadata(foodName, rarity, rRank * 1000000000, nil, true)
 		end
 		local score = Data.foodScoreMap[foodName]
