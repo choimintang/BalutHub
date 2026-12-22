@@ -673,8 +673,6 @@ local function extractFoodEntriesFromTable(tbl, depth, seen)
 				or safeGet(entry, "Tier")
 				or safeGet(entry, "FoodRarity")
 				or safeGet(entry, "Grade")
-				or safeGet(entry, "Category")
-				or safeGet(entry, "Class")
 			local fname = safeGet(entry, "Name")
 				or safeGet(entry, "DisplayName")
 				or safeGet(entry, "Title")
@@ -787,6 +785,10 @@ local function parseConfigTable(modName, cfg)
 		local retryDelay = typeof(x2Boost) == "table" and safeGet(x2Boost, "RETRY_DELAY")
 		if typeof(retryDelay) == "number" and retryDelay > 0 then
 			Data.X2_RETRY_DELAY = retryDelay
+		end
+		local retryTol = typeof(x2Boost) == "table" and safeGet(x2Boost, "SERVER_COOLDOWN_TOLERANCE")
+		if isFiniteNumber(retryTol) and retryTol >= 0 then
+			Data.X2_COOLDOWN_TOLERANCE = retryTol
 		end
 		local ringOff = safeGet(cfg, "RANGE_RING_HEIGHT_OFFSET")
 		if typeof(ringOff) == "number" then
@@ -1634,8 +1636,10 @@ local function computeAgentPath(fromPos, toPos)
 		path:ComputeAsync(fromPos, toPos)
 	end)
 	if computed and path.Status == Enum.PathStatus.Success then
-		local wps = path:GetWaypoints()
-		if #wps > 0 then
+		local okWps, wps = pcall(function()
+			return path:GetWaypoints()
+		end)
+		if okWps and typeof(wps) == "table" and #wps > 0 then
 			return wps
 		end
 	end
@@ -2414,7 +2418,7 @@ function Fn.shouldBuyRolledFood(food, slotResult)
 		or safeGet(food, "Tier")
 		or safeGet(food, "FoodRarity")
 		or (typeof(slotResult) == "table" and (safeGet(slotResult, "Rarity") or safeGet(slotResult, "Tier")))
-	local resolvedRarity = resolveRarityLabel(rarity)
+	local resolvedRarity = resolveRarityLabel(rarity, false)
 	if not resolvedRarity then
 		return false
 	end
@@ -2463,7 +2467,7 @@ function Fn.shouldBuyVendorFood(food, fallbackName)
 		end
 	end
 	local rawRarity = safeGet(food, "Rarity") or safeGet(food, "Tier") or safeGet(food, "FoodRarity")
-	local resolvedRarity = resolveRarityLabel(rawRarity)
+	local resolvedRarity = resolveRarityLabel(rawRarity, false)
 	if not resolvedRarity then
 		return false
 	end
@@ -2947,7 +2951,7 @@ function Fn.isFoodNameAllowed(foodName, heldTool)
 		if typeof(info) ~= "table" then
 			return false
 		end
-		local rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"))
+		local rarity = resolveRarityLabel(safeGet(info, "Rarity") or safeGet(info, "Tier") or safeGet(info, "FoodRarity") or safeGet(info, "Grade"), false)
 		if not rarity then
 			return false
 		end
@@ -3523,8 +3527,8 @@ local function extractVendorEntryData(key, entry)
 	local mergedFood = {
 		Name = itemName,
 		Price = if isFiniteNumber(entryPrice) then entryPrice elseif isFiniteNumber(basePrice) then basePrice else 0,
-		Rarity = resolveRarityLabel(entryRarity)
-			or (typeof(baseFood) == "table" and resolveRarityLabel(safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity")))
+		Rarity = resolveRarityLabel(entryRarity, false)
+			or (typeof(baseFood) == "table" and resolveRarityLabel(safeGet(baseFood, "Rarity") or safeGet(baseFood, "Tier") or safeGet(baseFood, "FoodRarity"), false))
 			or nil,
 		Hidden = entryHidden or (typeof(baseFood) == "table" and safeGet(baseFood, "Hidden") == true),
 		RobuxOnly = entryRobux or (typeof(baseFood) == "table" and safeGet(baseFood, "RobuxOnly") == true),
@@ -5597,17 +5601,22 @@ local function pickFallbackBalutTool()
 	local character = LocalPlayer.Character
 	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local bestTool = nil
+	local bestIsSeed = false
 	local bestRank = math.huge
 	local bestScore = math.huge
 	for _, container in ipairs({ character, backpack }) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
 				if child:IsA("Tool") and Fn.isBalutTool(child) then
+					local isSeed = child:GetAttribute("SeedTool") == true
 					local info = Fn.getBalutToolInfo(child)
 					local rank = if info and typeof(info.rank) == "number" then info.rank else math.huge
 					local score = if info and typeof(info.score) == "number" then info.score else 0
-					if bestTool == nil or rank < bestRank or (rank == bestRank and score < bestScore) then
+					if bestTool == nil
+						or (isSeed and not bestIsSeed)
+						or (isSeed == bestIsSeed and (rank < bestRank or (rank == bestRank and score < bestScore))) then
 						bestTool = child
+						bestIsSeed = isSeed
 						bestRank = rank
 						bestScore = score
 					end
@@ -7494,33 +7503,55 @@ do
 		end
 	end)
 
-	if OnPullUpBar then
-		trackConnection(OnPullUpBar.Changed, function()
-			if not isAlive() then
-				return
-			end
-			if Fn.isOnPullUpBar() then
-				Fn.stopWalk("Bench")
+	local boundBarObj = nil
+	local boundX2Obj = nil
+	local function bindPullUpValue(inst)
+		if not isAlive() or not (inst and inst:IsA("ValueBase")) then
+			return
+		end
+		local rawOn = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "ON_PULL_UP_BAR_VALUE")
+		local rawX2 = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "X2_ACTIVE_VALUE")
+		local onName = if typeof(rawOn) == "string" and rawOn ~= "" then rawOn else "OnPullUpBar"
+		local x2Name = if typeof(rawX2) == "string" and rawX2 ~= "" then rawX2 else "PullUpBarX2Active"
+		if inst.Name == onName and inst ~= boundBarObj then
+			boundBarObj = inst
+			OnPullUpBar = inst
+			trackConnection(inst.Changed, function()
+				if not isAlive() then
+					return
+				end
+				if Fn.isOnPullUpBar() then
+					Fn.stopWalk("Bench")
+					local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
+					local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
+					if Fn.isBenchWorkActive() and not Fn.hasActivePriorityOverride() and not buyBlocking and not throwBlocking then
+						Fn.tryClickX2()
+					end
+				end
+			end)
+		elseif inst.Name == x2Name and inst ~= boundX2Obj then
+			boundX2Obj = inst
+			PullUpBarX2Active = inst
+			trackConnection(inst.Changed, function()
+				if not isAlive() or Fn.isPullUpBarX2Active() then
+					return
+				end
 				local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
 				local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
 				if Fn.isBenchWorkActive() and not Fn.hasActivePriorityOverride() and not buyBlocking and not throwBlocking then
 					Fn.tryClickX2()
 				end
-			end
-		end)
+			end)
+		end
 	end
-
-	if PullUpBarX2Active then
-		trackConnection(PullUpBarX2Active.Changed, function()
-			if not isAlive() or Fn.isPullUpBarX2Active() then
-				return
-			end
-			local buyBlocking = Fn.isBuyBalutsWorkActive() and (State.fullAfkEnabled or Fn.getRollStationPosition() ~= nil)
-			local throwBlocking = Fn.isThrowWorkActive() and (State.fullAfkEnabled or Fn.pickBestBalutTool() ~= nil)
-			if Fn.isBenchWorkActive() and not Fn.hasActivePriorityOverride() and not buyBlocking and not throwBlocking then
-				Fn.tryClickX2()
-			end
-		end)
+	bindPullUpValue(OnPullUpBar)
+	bindPullUpValue(PullUpBarX2Active)
+	if PlayerData then
+		local rawOn = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "ON_PULL_UP_BAR_VALUE")
+		local rawX2 = typeof(Mod.PullUpBarConfig) == "table" and safeGet(Mod.PullUpBarConfig, "X2_ACTIVE_VALUE")
+		bindPullUpValue(PlayerData:FindFirstChild(if typeof(rawOn) == "string" and rawOn ~= "" then rawOn else "OnPullUpBar"))
+		bindPullUpValue(PlayerData:FindFirstChild(if typeof(rawX2) == "string" and rawX2 ~= "" then rawX2 else "PullUpBarX2Active"))
+		trackConnection(PlayerData.ChildAdded, bindPullUpValue)
 	end
 
 	trackConnection(Workspace:GetAttributeChangedSignal("IsNight"), handleNightStateTransition)
@@ -7947,7 +7978,7 @@ task.spawn(function()
 
 		local allowBuy = Fn.isBuyBalutsWorkActive() and (if State.fullAfkEnabled then not Fn.isThrowWorkActive() else (not Fn.isThrowWorkActive() or Fn.pickBestBalutTool() == nil))
 		local upKey = nil
-		if State.autoUpgradeRollEnabled and (not State.fullAfkEnabled or State.afkPhase == "Buy") then
+		if State.autoUpgradeRollEnabled and (not State.fullAfkEnabled or State.afkPhase == "Buy") and (os.clock() - Timers.upgradeRoll >= 1.2) then
 			upKey = Fn.getAvailableRollUpgrade()
 		end
 		local allowUpgrade = upKey ~= nil and (allowBuy or (not Fn.isThrowWorkActive() and not Fn.isBenchWorkActive()))
@@ -8035,7 +8066,7 @@ task.spawn(function()
 											or safeGet(target, "FoodRarity")
 											or safeGet(slotResult, "Rarity")
 											or safeGet(slotResult, "Tier")
-										local rarity = resolveRarityLabel(rawRarity)
+										local rarity = resolveRarityLabel(rawRarity, false)
 										local rank = if rarity then Fn.getBalutRarityRank(rarity) else 1
 										table.insert(buyCandidates, {
 											slotIndex = slotIndex,
