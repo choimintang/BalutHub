@@ -6133,7 +6133,7 @@ function Fn.installGameHooks()
 						else
 							task.wait()
 						end
-						if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+						if not isAlive() or myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
 							return nil
 						end
 						local work = Fn.isThrowWorkActive()
@@ -6156,7 +6156,7 @@ function Fn.installGameHooks()
 								ThrowMeta.revealAgainTries = 0
 								return "again"
 							end
-							if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+							if not isAlive() or myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
 								return nil
 							end
 						end
@@ -6246,7 +6246,14 @@ function Fn.installGameHooks()
 		local function hideRevealSafe()
 			local hideFn = safeGetFn(Mod.ThrowRevealController, "Hide")
 			if hideFn then
-				pcall(hideFn)
+				local okHide = pcall(hideFn)
+				if okHide then
+					return
+				end
+			end
+			local choicesHideFn = typeof(Mod.ThrowRevealChoices) == "table" and safeGetFn(Mod.ThrowRevealChoices, "Hide")
+			if choicesHideFn then
+				pcall(choicesHideFn)
 			end
 		end
 
@@ -6255,7 +6262,7 @@ function Fn.installGameHooks()
 			ThrowMeta.revealGen += 1
 			local myRevealGen = ThrowMeta.revealGen
 			task.wait(0.05)
-			if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+			if not isAlive() or myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
 				return nil
 			end
 			local work = Fn.isThrowWorkActive()
@@ -6278,7 +6285,7 @@ function Fn.installGameHooks()
 					ThrowMeta.revealAgainTries = 0
 					return "again"
 				end
-				if myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
+				if not isAlive() or myRevealGen ~= ThrowMeta.revealGen or not isThrowStatePhase("Reveal") then
 					return nil
 				end
 			end
@@ -6337,7 +6344,9 @@ function Fn.installGameHooks()
 				if typeof(model) ~= "Instance" then
 					return nil
 				end
-				ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+				if isAlive() and isThrowStatePhase("Reveal") then
+					ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+				end
 				return Mod.origRevealPlayTree(result, model, foodName)
 			end) then
 				installedHooks.ThrowRevealController_PlayTree = true
@@ -6360,7 +6369,9 @@ function Fn.installGameHooks()
 					hideRevealSafe()
 					return resolveSkipRevealChoice(foodName)
 				end
-				ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+				if isAlive() and isThrowStatePhase("Playing") then
+					ThrowMeta.lastRevealFoodName = if typeof(foodName) == "string" and foodName ~= "" then foodName else nil
+				end
 				return Mod.origRevealPlay(result, targetPos, cframe, pos, foodName)
 			end) then
 				installedHooks.ThrowRevealController_Play = true
